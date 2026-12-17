@@ -234,14 +234,15 @@ void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a,
 }
 
 // Keep "." and ".." to match FindFirstFileW.
-void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out) {
+bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out) {
 	auto real_path = get_internal_name(path);
 
 	DIR* dir = opendir(real_path.string().c_str());
 	if (dir == nullptr) {
-		return;
+		return false;
 	}
 
+	errno = 0;
 	for (const dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
 		sys_dir_entry_t r {};
 
@@ -257,22 +258,25 @@ void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 
 		out.push_back(r);
 	}
+	const bool ok = errno == 0;
 
 	closedir(dir);
+	return ok;
 }
 
 // Enumerate the directory the open descriptor already refers to, so a pathname that was
 // replaced after the open does not change the listing.
-void SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
+bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
 	const int fd = dup(fileno(f.f));
 	if (fd < 0) {
-		return;
+		return false;
 	}
 	DIR* dir = fdopendir(fd);
 	if (dir == nullptr) {
 		close(fd);
-		return;
+		return false;
 	}
+	errno = 0;
 	for (const dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
 		sys_dir_entry_t r {};
 		r.name = entry->d_name;
@@ -284,7 +288,9 @@ void SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
 		}
 		out.push_back(r);
 	}
+	const bool ok = errno == 0;
 	closedir(dir);
+	return ok;
 }
 
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst) {

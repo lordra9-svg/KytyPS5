@@ -1010,6 +1010,22 @@ void TestUtimes() {
             stat.st_mtim.tv_sec == 1700000000 && stat.st_mtim.tv_nsec == 654321000,
         "sceKernelUtimes preserves microseconds");
 
+  const auto mount_root = FileSystem::GetRealFilename("/savedata0");
+  const auto outside = mount_root.parent_path() / (mount_root.filename().string() + "-utimes-outside.dat");
+  Common::File outside_file;
+  Check(outside_file.Create(outside), "create outside utimes fixture");
+  outside_file.Close();
+  SetUnixWriteTime(outside, 1600000000000000000);
+  const auto outside_before = Common::File::GetTimes(outside);
+  const std::string escaped = "/savedata0/../" + outside.filename().string();
+  const auto outside_after_check = utimes(escaped.c_str(), times);
+  const auto outside_after = Common::File::GetTimes(outside);
+  Check(outside_after_check == Kernel::KERNEL_ERROR_ENOENT && outside_before && outside_after &&
+            outside_before->access_ns == outside_after->access_ns &&
+            outside_before->write_ns == outside_after->write_ns,
+        "sceKernelUtimes rejects traversal outside the guest namespace");
+  Check(Common::File::DeleteFile(outside), "remove outside utimes fixture");
+
   const Kernel::KernelTimeval overflow_access[2] {{10413792000, 123456}, {1700000000, 0}};
   const Kernel::KernelTimeval overflow_modify[2] {{1600000000, 0}, {10413792000, 0}};
   Check(utimes(Path, overflow_access) == Kernel::KERNEL_ERROR_EOVERFLOW &&
@@ -1023,6 +1039,10 @@ void TestUtimes() {
   Check(utimes(DirPath, times) == OK && FileSystem::KernelStat(DirPath, &stat) == OK &&
             stat.st_mtim.tv_sec == 1700000000,
         "sceKernelUtimes updates directory times");
+  const std::string contained = std::string(DirPath) + "/../utimes-save.dat";
+  Check(utimes(contained.c_str(), times) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
+            stat.st_mtim.tv_sec == 1700000000,
+        "sceKernelUtimes resolves parent components inside the guest namespace");
   update_current(DirPath, "sceKernelUtimes without times updates directories");
   Check(FileSystem::KernelRmdir(DirPath) == OK, "remove utimes directory fixture");
 

@@ -89,7 +89,7 @@ public:
 	static bool DeleteFile(const std::filesystem::path& name);
 
 	static std::vector<DirEntry> GetDirEntries(const std::filesystem::path& path);
-	std::vector<DirEntry> GetDirEntries() const;
+	std::optional<std::vector<DirEntry>> GetDirEntries() const;
 	static bool RenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
 
 	KYTY_CLASS_NO_COPY(File);

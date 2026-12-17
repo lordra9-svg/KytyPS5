@@ -373,11 +373,13 @@ std::vector<File::DirEntry> File::GetDirEntries(const std::filesystem::path& pat
 	return ret;
 }
 
-std::vector<File::DirEntry> File::GetDirEntries() const {
+std::optional<std::vector<File::DirEntry>> File::GetDirEntries() const {
 	EXIT_IF(IsInvalid());
 
 	std::vector<sys_dir_entry_t> files;
-	SysFileGetDents(*m_p->f, files);
+	if (!SysFileGetDents(*m_p->f, files)) {
+		return std::nullopt;
+	}
 
 	std::vector<DirEntry> ret;
 	ret.reserve(files.size());

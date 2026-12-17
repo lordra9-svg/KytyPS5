@@ -45,9 +45,9 @@ void SysFileGetLastAccessAndWriteTimeUtc(const std::filesystem::path& name, SysF
 // NOLINTNEXTLINE(google-runtime-references)
 void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a, SysFileTimeStruct& w);
 // NOLINTNEXTLINE(google-runtime-references)
-void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out);
+bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out);
 // NOLINTNEXTLINE(google-runtime-references)
-void SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out);
+bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out);
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
 
 #endif /* KYTY_COMMON_PLATFORM_SYSFILEIO_H_ */

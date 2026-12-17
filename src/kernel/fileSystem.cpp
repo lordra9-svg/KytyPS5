@@ -330,13 +330,53 @@ void MountPoints::Umount(const std::string& folder_or_point) {
 	}
 }
 
-// Guests join mount points and names with extra slashes (e.g. "/addcont0//file").
+// Guests join mount points and names with extra slashes (e.g. "/addcont0//file"). Resolve
+// dot segments in the guest namespace so parent traversal cannot cross a mount boundary.
 static std::string NormalizeGuestPath(std::string_view mounted_name) {
-	std::string normalized = Common::FixFilenameSlash(mounted_name);
-	normalized.erase(std::unique(normalized.begin(), normalized.end(),
-	                             [](char a, char b) { return a == '/' && b == '/'; }),
-	                 normalized.end());
-	return normalized;
+	const std::string normalized = Common::FixFilenameSlash(mounted_name);
+	const bool        absolute   = !normalized.empty() && normalized[0] == '/';
+	const bool        trailing   = !normalized.empty() && normalized.back() == '/';
+	std::vector<std::string_view> components;
+	components.reserve(normalized.size() / 2u + 1u);
+	for (size_t pos = 0; pos < normalized.size();) {
+		while (pos < normalized.size() && normalized[pos] == '/') {
+			++pos;
+		}
+		const size_t start = pos;
+		while (pos < normalized.size() && normalized[pos] != '/') {
+			++pos;
+		}
+		if (start == pos) {
+			break;
+		}
+		const std::string_view component(normalized.data() + start, pos - start);
+		if (component == ".") {
+			continue;
+		}
+		if (component == "..") {
+			if (!components.empty()) {
+				components.pop_back();
+			}
+			continue;
+		}
+		components.push_back(component);
+	}
+	std::string result;
+	if (absolute) {
+		result.push_back('/');
+	}
+	for (size_t i = 0; i < components.size(); ++i) {
+		if (i != 0) {
+			result.push_back('/');
+		}
+		result.append(components[i]);
+	}
+	if (result.empty() && absolute) {
+		result = "/";
+	} else if (trailing && !result.empty() && result.back() != '/') {
+		result.push_back('/');
+	}
+	return result;
 }
 
 bool MountPoints::IsMountPoint(const std::string& point) {
@@ -589,17 +629,26 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 			g_files->DeleteDescriptor(descriptor);
 			return KERNEL_ERROR_EACCES;
 		}
-		const auto entries = file->f.IsInvalid() ? Common::File::GetDirEntries(file->real_name)
-		                                          : file->f.GetDirEntries();
-		file->dirents      = PackDirents(entries);
+		std::optional<std::vector<Common::File::DirEntry>> entries;
+		if (file->f.IsInvalid()) {
+			entries = Common::File::GetDirEntries(file->real_name);
+		} else {
+			entries = file->f.GetDirEntries();
+		}
+		if (!entries) {
+			file->f.Close();
+			g_files->DeleteDescriptor(descriptor);
+			return KERNEL_ERROR_EIO;
+		}
+		file->dirents      = PackDirents(*entries);
 		file->dents_offset = 0;
 		file->directory    = true;
 
 		LOGF_COLOR(Log::Color::Green, "\tOpen dir: %s, entries = %" PRIu32 ", [ok]\n",
 		           Common::PathToString(file->real_name).c_str(),
-		           static_cast<uint32_t>(entries.size()));
+		           static_cast<uint32_t>(entries->size()));
 
-		for (const auto& f: entries) {
+		for (const auto& f: *entries) {
 			LOGF("\t\t%s %s\n", f.is_file ? "[file]" : "[dir ]", f.name.c_str());
 		}
 	} else {

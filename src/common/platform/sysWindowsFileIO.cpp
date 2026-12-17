@@ -189,14 +189,14 @@ void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a,
 	a.is_invalid = w.is_invalid = (GetFileTime(f.handle, nullptr, &a.time, &w.time) == 0);
 }
 
-void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out) {
+bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out) {
 	const auto pattern = path / L"*";
 
 	WIN32_FIND_DATAW data {};
 	HANDLE           h = FindFirstFileW(pattern.c_str(), &data);
 
 	if (h == INVALID_HANDLE_VALUE) {
-		return;
+		return false;
 	}
 
 	do {
@@ -210,16 +210,18 @@ void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 		out.push_back(std::move(r));
 
 	} while (FindNextFileW(h, &data) != 0);
+	const bool ok = GetLastError() == ERROR_NO_MORE_FILES;
 
 	FindClose(h);
+	return ok;
 }
 
-void SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
+bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
 	alignas(FILE_ID_BOTH_DIR_INFO) std::array<std::uint8_t, 64 * 1024> buffer {};
 	for (;;) {
 		if (GetFileInformationByHandleEx(f.handle, FileIdBothDirectoryInfo, buffer.data(),
 		                                 static_cast<DWORD>(buffer.size())) == 0) {
-			break;
+			return GetLastError() == ERROR_NO_MORE_FILES;
 		}
 		for (std::size_t offset = 0;;) {
 			const auto* info = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer.data() + offset);
