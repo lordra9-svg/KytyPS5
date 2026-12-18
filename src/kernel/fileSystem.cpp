@@ -1581,10 +1581,12 @@ static bool UnixTimevalFitsNanoseconds(const KernelTimeval& value) {
 	if (value.tv_sec > INT64_MAX / NanosPerSecond || value.tv_sec < INT64_MIN / NanosPerSecond) {
 		return false;
 	}
-	const int64_t base  = value.tv_sec * NanosPerSecond;
-	const int64_t extra = value.tv_usec * 1000ll;
-	if (value.tv_sec >= 0) return extra <= INT64_MAX - base;
-	return base >= INT64_MIN + extra;
+	if (value.tv_sec >= 0) {
+		const int64_t base  = value.tv_sec * NanosPerSecond;
+		const int64_t extra = value.tv_usec * 1000ll;
+		return extra <= INT64_MAX - base;
+	}
+	return true;
 }
 
 int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
@@ -1777,10 +1779,18 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 
 	LOGF("\t path = %s\n", path);
 
-	const auto directory = Common::FixDirectorySlash(NormalizeGuestPath(path));
-	if (directory.ends_with("/./") || directory.ends_with("/../")) {
+	// Normalization removes "." and resolves "..", so check the raw terminal component.
+	std::string_view raw(path);
+	while (raw.size() > 1 && raw.back() == '/') {
+		raw.remove_suffix(1);
+	}
+	const auto             slash = raw.rfind('/');
+	const std::string_view last  = slash == std::string_view::npos ? raw : raw.substr(slash + 1);
+	if (last == "." || last == "..") {
 		return KERNEL_ERROR_EINVAL;
 	}
+
+	const auto directory = Common::FixDirectorySlash(NormalizeGuestPath(path));
 
 	if (g_mount_points->IsMountPoint(directory)) {
 		return KERNEL_ERROR_EBUSY;

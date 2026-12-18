@@ -1029,7 +1029,10 @@ void TestUtimes() {
             stat.st_mtim.tv_sec == 1700000000 && stat.st_mtim.tv_nsec == 654321000,
         "sceKernelUtimes preserves microseconds");
 
-  const auto mount_root = FileSystem::GetRealFilename("/savedata0");
+  auto mount_root = FileSystem::GetRealFilename("/savedata0");
+  if (mount_root.filename().empty()) {
+    mount_root = mount_root.parent_path();
+  }
   const auto outside = mount_root.parent_path() / (mount_root.filename().string() + "-utimes-outside.dat");
   Common::File outside_file;
   Check(outside_file.Create(outside), "create outside utimes fixture");
@@ -1050,7 +1053,8 @@ void TestUtimes() {
   Check(utimes(Path, overflow_access) == Kernel::KERNEL_ERROR_EOVERFLOW &&
             utimes(Path, overflow_modify) == Kernel::KERNEL_ERROR_EOVERFLOW &&
             FileSystem::KernelStat(Path, &stat) == OK && stat.st_atim.tv_sec == 1600000000 &&
-            stat.st_mtim.tv_sec == 1700000000,
+            stat.st_atim.tv_nsec == 123456000 && stat.st_mtim.tv_sec == 1700000000 &&
+            stat.st_mtim.tv_nsec == 654321000,
         "sceKernelUtimes rejects timestamps that do not fit the stat readback");
 
   constexpr char DirPath[] = "/savedata0/utimes-dir";
