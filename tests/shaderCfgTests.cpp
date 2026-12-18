@@ -7845,19 +7845,25 @@ void TestFunctionTableChunkBoundary() {
   const auto& linked = RefreshShaderSource(source, runtime);
   Check(source.calls[0].table_targets == std::vector<uint64_t>{callee_a, callee_b},
         "function-table entry in the second read chunk was skipped");
-  // Two live entries synthesize a dispatcher: SCC is saved once, each entry compares both words,
-  // restores SCC and calls its own linked body.
+  // Two live entries synthesize a dispatcher: the incoming SCC selects a comparison chain, each
+  // chain compares both words, restores SCC and branches to a shared per-target call stub.
   const auto call = linked.instructions[source.calls[0].instruction];
+  const auto count_opcode = [&](Decoder::Opcode opcode) {
+    return std::ranges::count_if(linked.instructions, [opcode](const auto& inst) {
+      return inst.opcode == opcode;
+    });
+  };
+  const auto dispatcher = std::ranges::find(
+      linked.instructions, static_cast<uint32_t>(call.branch_target), &Decoder::Instruction::pc);
   Check(call.opcode == Decoder::Opcode::S_BRANCH &&
-            call.branch_target == source.code.size() * sizeof(uint32_t),
-        "table call did not branch to the dispatcher");
-  Check(std::ranges::count_if(linked.instructions, [](const auto& inst) {
-          return inst.opcode == Decoder::Opcode::S_CMP_LG_U32;
-        }) == 4 &&
-            std::ranges::count_if(linked.instructions, [](const auto& inst) {
-              return inst.opcode == Decoder::Opcode::S_SWAPPC_B64;
-            }) == 2,
-        "dispatcher did not compare both words and call one body per target");
+            call.branch_target == source.code.size() * sizeof(uint32_t) &&
+            dispatcher != linked.instructions.end() &&
+            dispatcher->opcode == Decoder::Opcode::S_CBRANCH_SCC1 &&
+            count_opcode(Decoder::Opcode::S_CBRANCH_SCC1) == 9 &&
+            count_opcode(Decoder::Opcode::S_CMP_LG_U32) == 11 &&
+            count_opcode(Decoder::Opcode::S_CMP_EQ_U32) == 2 &&
+            count_opcode(Decoder::Opcode::S_SWAPPC_B64) == 2,
+        "dispatcher did not preserve SCC while comparing both words and calling one body per target");
   (void)TranslateProgram(linked, options);
 
   // v_readfirstlane_b32 s14, v0 ; v_readfirstlane_b32 s15, v1 ; s_swappc_b64 s[14:15], s[14:15]
@@ -7984,6 +7990,13 @@ void TestFunctionTableSingleTargetAndEmpty() {
   Check(unreadable_leaf.unlinkable_call_pc == UINT32_MAX &&
             unreadable_leaf.linked.has_value(),
         "table callee did not link after its code became readable");
+  // A leaf instruction form that translation would reject is unreadable guest code.
+  memory.words[0x40] = EncodeSopk(0x17, 4, static_cast<int16_t>(0x9234));
+  memory.words[0x41] = EncodeSop1(0x21, 125, 14);
+  auto unsupported_leaf = PrepareShaderSource(shader, options);
+  (void)RefreshShaderSource(unsupported_leaf, runtime);
+  Check(unsupported_leaf.unlinkable_call_pc != UINT32_MAX && !unsupported_leaf.linked.has_value(),
+        "translator-rejected leaf instruction did not take the dispatch-skip fallback");
 }
 
 // A linked shader may read an embedded constant through S_GETPC_B64 and store the loaded

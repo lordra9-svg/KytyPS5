@@ -30,6 +30,7 @@ namespace {
 // Encodings for the synthesized table-call dispatcher (GFX10 SOPP / SOPC).
 constexpr uint32_t SoppBranch      = 0x02u;
 constexpr uint32_t SoppCbranchScc1 = 0x05u;
+constexpr uint32_t SopcCmpEqU32    = 0x06u;
 constexpr uint32_t SopcCmpLgU32    = 0x07u;
 constexpr uint32_t InlineLiteral   = 0xffu; // next dword is an immediate
 constexpr uint64_t MaxTableBytes   = uint64_t {64} << 20u;
@@ -63,6 +64,27 @@ void AppendSynthesized(ShaderSource::Linked& linked, std::initializer_list<uint3
 	if (branch_target != UINT32_MAX) inst.branch_target = branch_target;
 	linked.code.insert(linked.code.end(), code.begin(), code.end());
 	linked.decoded.instructions.push_back(std::move(inst));
+}
+
+bool IsTranslatableLeafInstruction(const Decoder::Instruction& inst) {
+	switch (inst.opcode) {
+		case Decoder::Opcode::S_WAITCNT_VSCNT: {
+			const auto count = inst.src1.value & 63u;
+			return inst.src0.kind == Decoder::OperandKind::Null && (count == 0u || count == 63u);
+		}
+		case Decoder::Opcode::V_MOVRELS_B32:
+			return inst.dst.kind == Decoder::OperandKind::Vgpr &&
+			       inst.src0.kind == Decoder::OperandKind::Vgpr && inst.dst.sdwa_sel == 6u &&
+			       inst.dst.omod == 0u && !inst.dst.clamp && inst.src0.sdwa_sel == 6u &&
+			       !inst.src0.sdwa_sext && !inst.src0.negate && !inst.src0.absolute &&
+			       !inst.src0.dpp;
+		case Decoder::Opcode::V_MOVRELD_B32:
+			return inst.dst.kind == Decoder::OperandKind::Vgpr && inst.dst.sdwa_sel == 6u &&
+			       inst.dst.omod == 0u && !inst.dst.clamp && inst.src0.sdwa_sel == 6u &&
+			       !inst.src0.sdwa_sext && !inst.src0.negate && !inst.src0.absolute &&
+			       !inst.src0.dpp;
+		default: return true;
+	}
 }
 
 // Folds an expression of U32 immediates (the translator masks shift counts with BitwiseAnd, and
@@ -569,7 +591,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				    inst.opcode == Decoder::Opcode::V_INTERP_P1LL_F16 ||
 				    inst.opcode == Decoder::Opcode::V_INTERP_P2_F16 ||
 				    (inst.opcode == Decoder::Opcode::S_GETREG_B32 &&
-				     inst.src0.value != 0x1818u && inst.src0.value != 0x0a18u);
+				     inst.src0.value != 0x1818u && inst.src0.value != 0x0a18u) ||
+				    !IsTranslatableLeafInstruction(inst);
 				if (invalid) {
 					LOGF("shader call at pc 0x%08x has an invalid leaf instruction at 0x%08x; "
 					     "skipping the dispatch\n", call.pc, address + uint64_t {index} * sizeof(uint32_t));
@@ -670,37 +693,36 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			linked.decoded.instructions[site.instruction].branch_target = *body;
 			continue;
 		}
-		// Dispatcher, appended after the caller, followed by one body per target:
-		//   per target k:  s_cmp_lg_u32 s[lo], k.low  ; s_cbranch_scc1 next
-		//                  s_cmp_lg_u32 s[hi], k.high ; s_cbranch_scc1 next
-		//                  s_swappc_b64 (linked to body k, which returns to the s_mov below)
-		//                  s_mov_b32 s[lo], k.low ; s_mov_b32 s[hi], k.high
-		//                  s_branch end
-		//   end:           s_branch return_pc
+		// Dispatcher, appended after the caller, followed by one body per target. The incoming SCC
+		// selects between two comparison chains, so the call enters its leaf with the preserved
+		// flag value; each chain restores SCC without a scratch register and branches to a shared
+		// per-target stub:
+		//   dispatcher:     s_cbranch_scc1 true_chain
+		//   per target k:  s_cmp_lg_u32 lo, k.low  ; s_cbranch_scc1 next
+		//                  s_cmp_lg_u32 hi, k.high ; s_cbranch_scc1 next
+		//                  set SCC (0 for false, 1 for true) ; s_branch stub_k
+		//   no match end:   false sets SCC=0, true already has SCC=1
+		//   stub k:         s_swappc_b64 (linked to body k, returns to the s_mov below)
+		//                   s_mov_b32 lo, k.low ; s_mov_b32 hi, k.high ; s_branch end
+		//   end:            s_branch return_pc
 		// The structurizer turns "s_branch end" into a guarded goto, so later compares see the
 		// pair through a phi. Restoring the matched target there keeps the return PC (native
 		// shader address) from flowing into them; callers never read the return PC back.
 		// SWAPPC ignores the target's low two bits, and the table holds the exact pairs compared
 		// here; a target outside the table (impossible while it is unchanged) skips the call.
 		EXIT_NOT_IMPLEMENTED(call.word_count != 1u);
-		// 48 bytes per target:
-		//   +0  s_cmp_lg_u32 lo, k.low   (2 words)
-		//   +8  s_cbranch_scc1 next
-		//   +12 s_cmp_lg_u32 hi, k.high  (2 words)
-		//   +20 s_cbranch_scc1 next
-		//   +24 s_swappc_b64 (linked to body k)
-		//   +28 s_mov_b32 lo, k.low      (2 words)
-		//   +36 s_mov_b32 hi, k.high     (2 words)
-		//   +44 s_branch end
-		// The compares write SCC, which SWAPPC would preserve. Keeping it needs a scratch
-		// register, and every candidate (VCC, M0, spare SGPRs) is guest-visible: stashing SCC in
-		// one of them only moves the clobber. The chain therefore leaves SCC at 0 for the leaf.
-		constexpr uint32_t EntryBytes = 48u;
-		const auto& targets  = site.table_targets;
-		const auto  chain_pc = function_pc;
-		const auto  end_pc   = chain_pc + static_cast<uint32_t>(targets.size()) * EntryBytes;
+		constexpr uint32_t EntryBytes   = 32u;
+		constexpr uint32_t StubBytes    = 24u;
+		const auto&        targets      = site.table_targets;
+		const auto         chain_pc     = function_pc;
+		const auto         false_chain  = chain_pc + 4u;
+		const auto         false_end    = false_chain + static_cast<uint32_t>(targets.size()) * EntryBytes;
+		const auto         true_chain   = false_end + 8u;
+		const auto         true_end     = true_chain + static_cast<uint32_t>(targets.size()) * EntryBytes;
+		const auto         stubs_pc     = true_end + 4u;
+		const auto         end_pc       = stubs_pc + static_cast<uint32_t>(targets.size()) * StubBytes;
 		// Bodies are laid out after the dispatcher, so their pcs are known before any is appended
-		// and the chain's SWAPPCs can name them directly.
+		// and the stubs' SWAPPCs can name them directly.
 		std::vector<uint32_t> body_pcs;
 		uint32_t next_body = end_pc + 4u;
 		for (const auto target: targets) {
@@ -716,24 +738,49 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		const auto compare  = [](uint32_t sgpr) {
 			return EncodeSopc(SopcCmpLgU32, sgpr, InlineLiteral);
 		};
-		const auto move     = [](uint32_t sgpr) { return 0xbe8003ffu | (sgpr << 16u); }; // s_mov_b32 sgpr, literal
+		const auto set_scc = [&](uint32_t sgpr, bool value) {
+			return EncodeSopc(value ? SopcCmpEqU32 : SopcCmpLgU32, sgpr, sgpr);
+		};
+		const auto move = [](uint32_t sgpr) { return 0xbe8003ffu | (sgpr << 16u); }; // s_mov_b32 sgpr, literal
+		const auto append_chain = [&](uint32_t start_pc, uint32_t terminal_pc, bool true_chain) {
+			for (size_t k = 0; k < targets.size(); ++k) {
+				const auto entry = start_pc + static_cast<uint32_t>(k) * EntryBytes;
+				const auto next  = k + 1u < targets.size() ? entry + EntryBytes : terminal_pc;
+				AppendSynthesized(linked, {compare(low_sgpr), static_cast<uint32_t>(targets[k])},
+				                  entry, Decoder::Opcode::S_CMP_LG_U32);
+				AppendSynthesized(linked, {EncodeSoppBranch(SoppCbranchScc1, entry + 8u, next)},
+				                  entry + 8u, Decoder::Opcode::S_CBRANCH_SCC1, next);
+				AppendSynthesized(linked,
+				                  {compare(high_sgpr), static_cast<uint32_t>(targets[k] >> 32u)},
+				                  entry + 12u, Decoder::Opcode::S_CMP_LG_U32);
+				AppendSynthesized(linked, {EncodeSoppBranch(SoppCbranchScc1, entry + 20u, next)},
+				                  entry + 20u, Decoder::Opcode::S_CBRANCH_SCC1, next);
+				AppendSynthesized(linked, {set_scc(low_sgpr, true_chain)}, entry + 24u,
+				                  true_chain ? Decoder::Opcode::S_CMP_EQ_U32
+				                             : Decoder::Opcode::S_CMP_LG_U32);
+				const auto stub = stubs_pc + static_cast<uint32_t>(k) * StubBytes;
+				AppendSynthesized(linked, {EncodeSoppBranch(SoppBranch, entry + 28u, stub)},
+				                  entry + 28u, Decoder::Opcode::S_BRANCH, stub);
+			}
+		};
+		AppendSynthesized(linked, {EncodeSoppBranch(SoppCbranchScc1, chain_pc, true_chain)},
+		                  chain_pc, Decoder::Opcode::S_CBRANCH_SCC1, true_chain);
+		append_chain(false_chain, false_end, false);
+		AppendSynthesized(linked, {set_scc(low_sgpr, false)}, false_end,
+		                  Decoder::Opcode::S_CMP_LG_U32);
+		AppendSynthesized(linked, {EncodeUncheckedBranch(SoppBranch)}, false_end + 4u,
+		                  Decoder::Opcode::S_BRANCH, end_pc);
+		append_chain(true_chain, true_end, true);
+		AppendSynthesized(linked, {EncodeUncheckedBranch(SoppBranch)}, true_end,
+		                  Decoder::Opcode::S_BRANCH, end_pc);
 		for (size_t k = 0; k < targets.size(); ++k) {
-			const auto entry = chain_pc + static_cast<uint32_t>(k) * EntryBytes;
-			const auto next  = entry + EntryBytes; // the last entry's next is end_pc
-			AppendSynthesized(linked, {compare(low_sgpr), static_cast<uint32_t>(targets[k])}, entry,
-			                  Decoder::Opcode::S_CMP_LG_U32);
-			AppendSynthesized(linked, {EncodeSoppBranch(SoppCbranchScc1, entry + 8u, next)}, entry + 8u,
-			                  Decoder::Opcode::S_CBRANCH_SCC1, next);
-			AppendSynthesized(linked, {compare(high_sgpr), static_cast<uint32_t>(targets[k] >> 32u)},
-			                  entry + 12u, Decoder::Opcode::S_CMP_LG_U32);
-			AppendSynthesized(linked, {EncodeSoppBranch(SoppCbranchScc1, entry + 20u, next)}, entry + 20u,
-			                  Decoder::Opcode::S_CBRANCH_SCC1, next);
-			AppendSynthesized(linked, {call.raw[0]}, entry + 24u, Decoder::Opcode::S_SWAPPC_B64, body_pcs[k]);
-			AppendSynthesized(linked, {move(low_sgpr), static_cast<uint32_t>(targets[k])}, entry + 28u,
+			const auto stub = stubs_pc + static_cast<uint32_t>(k) * StubBytes;
+			AppendSynthesized(linked, {call.raw[0]}, stub, Decoder::Opcode::S_SWAPPC_B64, body_pcs[k]);
+			AppendSynthesized(linked, {move(low_sgpr), static_cast<uint32_t>(targets[k])}, stub + 4u,
 			                  Decoder::Opcode::S_MOV_B32);
-			AppendSynthesized(linked, {move(high_sgpr), static_cast<uint32_t>(targets[k] >> 32u)}, entry + 36u,
-			                  Decoder::Opcode::S_MOV_B32);
-			AppendSynthesized(linked, {EncodeUncheckedBranch(SoppBranch)}, entry + 44u,
+			AppendSynthesized(linked, {move(high_sgpr), static_cast<uint32_t>(targets[k] >> 32u)},
+			                  stub + 12u, Decoder::Opcode::S_MOV_B32);
+			AppendSynthesized(linked, {EncodeUncheckedBranch(SoppBranch)}, stub + 20u,
 			                  Decoder::Opcode::S_BRANCH, end_pc);
 		}
 		// No entry matched (or a matched callee returned and branched here): continue after the call.
@@ -741,7 +788,7 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		                  Decoder::Opcode::S_BRANCH, return_pc);
 		function_pc = end_pc + 4u;
 		for (size_t k = 0; k < targets.size(); ++k) {
-			const auto return_to = chain_pc + static_cast<uint32_t>(k) * EntryBytes + 28u; // the s_mov
+			const auto return_to = stubs_pc + static_cast<uint32_t>(k) * StubBytes + 4u; // the s_mov
 			const auto body      = append_body(site, targets[k] & ~uint64_t {3}, return_to);
 			if (!body) {
 				source.unlinkable_call_pc = call.pc;
