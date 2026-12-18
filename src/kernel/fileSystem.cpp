@@ -1780,12 +1780,13 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 	LOGF("\t path = %s\n", path);
 
 	// Normalization removes "." and resolves "..", so check the raw terminal component.
-	std::string_view raw(path);
+	std::string raw = Common::FixFilenameSlash(path);
 	while (raw.size() > 1 && raw.back() == '/') {
-		raw.remove_suffix(1);
+		raw.pop_back();
 	}
 	const auto             slash = raw.rfind('/');
-	const std::string_view last  = slash == std::string_view::npos ? raw : raw.substr(slash + 1);
+	const std::string_view last  = slash == std::string::npos ? std::string_view(raw)
+	                                                          : std::string_view(raw).substr(slash + 1);
 	if (last == "." || last == "..") {
 		return KERNEL_ERROR_EINVAL;
 	}
