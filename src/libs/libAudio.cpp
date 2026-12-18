@@ -271,10 +271,22 @@ static int KYTY_SYSV_ABI VoiceChatStub() {
 	return OK;
 }
 
+static int KYTY_SYSV_ABI VoiceChatRegisterMicEventHandler(int32_t user_id, void* handler,
+                                                          void* user_arg) {
+	PRINT_NAME();
+	LOGF("\t user_id  = %d\n"
+	     "\t handler  = %p\n"
+	     "\t user_arg = %p\n",
+	     user_id, handler, user_arg);
+
+	return OK;
+}
+
 LIB_DEFINE(InitAudio_1_VoiceChat) {
 	LIB_FUNC("spdS-hedavE", VoiceChatStub);
 	LIB_FUNC("Ptmkf9UnWBg", VoiceChatStub);
 	LIB_FUNC("CscDZAFA5+c", VoiceChatStub);
+	LIB_FUNC("ajXKK3BOVc8", VoiceChatRegisterMicEventHandler);
 }
 
 } // namespace LibVoiceChat

@@ -69,6 +69,10 @@ namespace Libs::LibAudioPropagation {
 void InitAudio_1_AudioPropagation(Loader::SymbolDatabase *symbols);
 }
 
+namespace Libs::LibVoiceChat {
+void InitAudio_1_VoiceChat(Loader::SymbolDatabase *symbols);
+}
+
 namespace Libs::LibNet {
 void InitNet_1_Net(Loader::SymbolDatabase *symbols);
 }
@@ -1372,6 +1376,18 @@ void TestNpWebApi2Memory() {
             get_stats(second, &stats) == OK && stats.pool == 16384 &&
             terminate(second) == OK,
         "NpWebApi2 termination removes only the selected library context");
+}
+
+void TestVoiceChatMicEventHandler() {
+  Loader::SymbolDatabase symbols;
+  Libs::LibVoiceChat::InitAudio_1_VoiceChat(&symbols);
+  const auto *symbol = symbols.FindByNid("ajXKK3BOVc8", Loader::SymbolType::Func);
+  Check(symbol != nullptr, "VoiceChat mic handler export resolves");
+  using Register = int (KYTY_SYSV_ABI *)(int32_t, void *, void *);
+  const auto register_handler = reinterpret_cast<Register>(symbol->vaddr);
+  uint32_t marker = 0;
+  Check(register_handler(0, &marker, &marker) == 0,
+        "VoiceChat mic handler registration returns OK");
 }
 
 void CheckMountRoot(const std::filesystem::path &root) {
@@ -3282,6 +3298,7 @@ int main(int argc, char** argv) {
   TestNpEmulation();
   TestNpAuthEmulation();
   TestNpWebApi2Memory();
+  TestVoiceChatMicEventHandler();
   TestNpCommerceDialog();
   graphics.reset();
   subsystems.Destroy();
