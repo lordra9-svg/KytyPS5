@@ -440,6 +440,80 @@ static bool HasWindowsForbiddenFilenameCharacter(const std::string& relative_pat
 std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bool* read_only) {
 	Common::LockGuard lock(m_mutex);
 
+	// Lexical normalization cancels ".." with the preceding component. Verify each cancelled
+	// component under a mount exists as a directory so "/savedata0/missing/../file" fails
+	// instead of resolving to "/savedata0/file".
+	const auto parent_traversal_exists = [this](std::string_view name) {
+		const std::string             raw = Common::FixFilenameSlash(name);
+		std::vector<std::string_view> stack;
+		stack.reserve(raw.size() / 2u + 1u);
+		for (size_t pos = 0; pos < raw.size();) {
+			while (pos < raw.size() && raw[pos] == '/') {
+				++pos;
+			}
+			const size_t start = pos;
+			while (pos < raw.size() && raw[pos] != '/') {
+				++pos;
+			}
+			if (start == pos) {
+				break;
+			}
+			const std::string_view component(raw.data() + start, pos - start);
+			if (component == ".") {
+				continue;
+			}
+			if (component != "..") {
+				stack.push_back(component);
+				continue;
+			}
+			if (stack.empty()) {
+				continue;
+			}
+			const MountPair* owner      = nullptr;
+			size_t           owner_size = 0;
+			for (const auto& mount: m_mount_pairs) {
+				std::vector<std::string_view> mount_components;
+				for (size_t mount_pos = 0; mount_pos < mount.point.size();) {
+					while (mount_pos < mount.point.size() && mount.point[mount_pos] == '/') {
+						++mount_pos;
+					}
+					const size_t mount_start = mount_pos;
+					while (mount_pos < mount.point.size() && mount.point[mount_pos] != '/') {
+						++mount_pos;
+					}
+					if (mount_start == mount_pos) {
+						break;
+					}
+					mount_components.emplace_back(mount.point.data() + mount_start,
+					                              mount_pos - mount_start);
+				}
+				if (mount_components.size() < stack.size() &&
+				    mount_components.size() > owner_size &&
+				    std::equal(mount_components.begin(), mount_components.end(), stack.begin())) {
+					owner      = &mount;
+					owner_size = mount_components.size();
+				}
+			}
+			if (owner != nullptr) {
+				std::filesystem::path host = owner->dir;
+				for (size_t i = owner_size; i < stack.size(); ++i) {
+					host /= Common::PathFromUtf8(std::string(stack[i]));
+				}
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+				if (!Common::IsArchivePath(host)) {
+					host = ResolvePathIgnoringCase(host);
+				}
+#endif
+				const auto info = Common::File::GetInfo(host);
+				if (!info || info->is_file) {
+					return false;
+				}
+			}
+			stack.pop_back();
+		}
+		return true;
+	};
+
 	const std::string normalized = NormalizeGuestPath(mounted_name);
 
 	// Match the entire guest path so a mount root works with or without a trailing slash.
@@ -449,6 +523,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	    [&mounted_path](const MountPair& p) { return mounted_path.starts_with(p.point); });
 	if (it != m_mount_pairs.end()) {
 		const auto& p = *it;
+		if (!parent_traversal_exists(mounted_name)) {
+			return {};
+		}
 		if (read_only != nullptr) {
 			*read_only = p.read_only;
 		}

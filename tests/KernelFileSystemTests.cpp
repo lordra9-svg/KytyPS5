@@ -1528,6 +1528,16 @@ void CheckMountRoot(const std::filesystem::path &root) {
         "resolve mount descendant");
   Check(FileSystem::GetRealFilename("/app01/rpf.cache").empty(),
         "mount prefix must end at a path component");
+  std::filesystem::create_directories(root / "nested");
+  Check(FileSystem::GetRealFilename("/app0/nested/../rpf.cache") == root / "rpf.cache" &&
+            FileSystem::GetRealFilename("/app0/missing/../rpf.cache").empty() &&
+            FileSystem::GetRealFilename("/app0/rpf.cache/../rpf.cache").empty() &&
+            FileSystem::KernelOpen("/app0/missing/../rpf.cache", 0, 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelRmdir("/app0/missing/../nested") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::exists(root / "nested"),
+        "parent traversal requires the cancelled component to exist inside the mount");
 
   for (const char *path : {"/app0", "/app0/"}) {
     for (const int flags : {0, 0x00020000}) {
