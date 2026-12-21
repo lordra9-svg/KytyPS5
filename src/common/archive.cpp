@@ -33,9 +33,9 @@ public:
 	};
 
 	virtual ~ArchiveReader()                                                       = default;
-	virtual std::optional<Entry>        Find(std::string_view member)              = 0;
-	virtual std::vector<File::DirEntry> List(std::string_view member)              = 0;
-	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) = 0;
+	virtual std::optional<Entry>                        Find(std::string_view member) = 0;
+	virtual std::optional<std::vector<File::DirEntry>>  List(std::string_view member) = 0;
+	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data)     = 0;
 };
 
 namespace {
@@ -53,7 +53,7 @@ public:
 		return Entry {node, m_reader->GetFileSize(node), m_reader->IsFile(node)};
 	}
 
-	std::vector<File::DirEntry> List(std::string_view member) override {
+	std::optional<std::vector<File::DirEntry>> List(std::string_view member) override {
 		const auto node = m_reader->LookUp(member);
 		if (!m_reader->IsDirectory(node)) {
 			return {};
@@ -66,9 +66,10 @@ public:
 		result.reserve(count);
 		for (uint32_t index = 0; index < count; ++index) {
 			ZArchiveReader::DirEntry entry {};
-			if (m_reader->GetDirEntry(node, index, entry)) {
-				result.push_back({std::string(entry.name), entry.isFile});
+			if (!m_reader->GetDirEntry(node, index, entry)) {
+				return {};
 			}
+			result.push_back({std::string(entry.name), entry.isFile});
 		}
 		return result;
 	}
@@ -368,14 +369,17 @@ std::optional<File::Info> GetArchiveInfo(const std::filesystem::path& path) {
 	return {};
 }
 
-std::vector<File::DirEntry> GetArchiveDirEntries(const std::filesystem::path& path) {
+std::optional<std::vector<File::DirEntry>> GetArchiveDirEntries(
+    const std::filesystem::path& path) {
 	const auto parsed = ParsePath(path);
-	if (parsed) {
-		if (auto reader = OpenArchive(parsed->archive)) {
-			return reader->List(parsed->member);
-		}
+	if (!parsed) {
+		return {};
 	}
-	return {};
+	auto reader = OpenArchive(parsed->archive);
+	if (!reader) {
+		return {};
+	}
+	return reader->List(parsed->member);
 }
 
 std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path) {

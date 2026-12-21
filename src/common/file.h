@@ -88,7 +88,7 @@ public:
 	static bool CreateDirectories(const std::filesystem::path& path);
 	static bool DeleteFile(const std::filesystem::path& name);
 
-	static std::vector<DirEntry> GetDirEntries(const std::filesystem::path& path);
+	static std::optional<std::vector<DirEntry>> GetDirEntries(const std::filesystem::path& path);
 	std::optional<std::vector<DirEntry>> GetDirEntries() const;
 	static bool RenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
 

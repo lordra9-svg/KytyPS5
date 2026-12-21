@@ -437,6 +437,47 @@ static bool HasWindowsForbiddenFilenameCharacter(const std::string& relative_pat
 }
 #endif
 
+// POSIX requires the target named by a trailing separator, "/." or "/.." to be a directory.
+static bool GuestPathRequiresDirectory(std::string_view mounted_name) {
+	const std::string raw = Common::FixFilenameSlash(mounted_name);
+	if (raw.empty()) {
+		return false;
+	}
+	if (raw.back() == '/') {
+		return true;
+	}
+	const auto             slash = raw.rfind('/');
+	const std::string_view last =
+	    slash == std::string::npos ? std::string_view(raw) : std::string_view(raw).substr(slash + 1);
+	return last == "." || last == "..";
+}
+
+static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::path& path) {
+	std::error_code error;
+	auto            canonical = std::filesystem::weakly_canonical(path, error);
+	if (error) {
+		return {};
+	}
+	return canonical;
+}
+
+// Reject host symlinks whose targets escape the mounted directory.
+static bool IsHostPathWithinMount(const std::filesystem::path& path,
+                                  const std::filesystem::path& mount) {
+	const auto canonical_mount  = ResolveCanonicalHostPath(mount);
+	const auto canonical_target = ResolveCanonicalHostPath(path);
+	if (canonical_mount.empty() || canonical_target.empty()) {
+		return false;
+	}
+	const auto root   = Common::FixDirectorySlash(Common::PathToGenericString(canonical_mount));
+	const auto target = Common::FixDirectorySlash(Common::PathToGenericString(canonical_target));
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return Common::ToLower(target).starts_with(Common::ToLower(root));
+#else
+	return target.starts_with(root);
+#endif
+}
+
 std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bool* read_only) {
 	Common::LockGuard lock(m_mutex);
 
@@ -469,8 +510,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			if (stack.empty()) {
 				continue;
 			}
-			const MountPair* owner      = nullptr;
-			size_t           owner_size = 0;
+			const MountPair* owner               = nullptr;
+			size_t           owner_size          = 0;
+			bool             canceled_mount_root = false;
 			for (const auto& mount: m_mount_pairs) {
 				std::vector<std::string_view> mount_components;
 				for (size_t mount_pos = 0; mount_pos < mount.point.size();) {
@@ -487,9 +529,13 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 					mount_components.emplace_back(mount.point.data() + mount_start,
 					                              mount_pos - mount_start);
 				}
-				if (mount_components.size() < stack.size() &&
-				    mount_components.size() > owner_size &&
+				if (mount_components.size() == stack.size() &&
 				    std::equal(mount_components.begin(), mount_components.end(), stack.begin())) {
+					canceled_mount_root = true;
+				} else if (mount_components.size() < stack.size() &&
+				           mount_components.size() > owner_size &&
+				           std::equal(mount_components.begin(), mount_components.end(),
+				                      stack.begin())) {
 					owner      = &mount;
 					owner_size = mount_components.size();
 				}
@@ -508,6 +554,8 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				if (!info || info->is_file) {
 					return false;
 				}
+			} else if (!canceled_mount_root) {
+				return false;
 			}
 			stack.pop_back();
 		}
@@ -534,9 +582,25 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			rel_path = Common::RemoveFirst(rel_path, 1);
 		}
 
-		const auto native_rel_path = Common::PathFromUtf8(rel_path);
+		const auto native_rel_path   = Common::PathFromUtf8(rel_path);
+		const bool requires_directory = GuestPathRequiresDirectory(mounted_name);
+		const auto finalize = [&](std::filesystem::path host) -> std::filesystem::path {
+			if (requires_directory) {
+				const auto info = Common::File::GetInfo(host);
+				if (!info || info->is_file) {
+					return {};
+				}
+			}
+			if (Common::IsArchivePath(host)) {
+				return host;
+			}
+			if (!IsHostPathWithinMount(host, p.dir)) {
+				return {};
+			}
+			return host;
+		};
 		if (Common::IsArchivePath(p.dir)) {
-			return p.dir / native_rel_path;
+			return finalize(p.dir / native_rel_path);
 		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -544,9 +608,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			::printf("FileSystem: Windows-incompatible guest filename: %.*s\n",
 			         static_cast<int>(mounted_name.size()), mounted_name.data());
 		}
-		return p.dir / native_rel_path;
+		return finalize(p.dir / native_rel_path);
 #else
-		return ResolvePathIgnoringCase(p.dir / native_rel_path);
+		return finalize(ResolvePathIgnoringCase(p.dir / native_rel_path));
 #endif
 	}
 
@@ -1344,8 +1408,14 @@ int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
 	stat.st_mode = 0000777u | (is_dir ? 0040000u : 0100000u);
 	// Reading a directory can update its access time, so query the times before enumerating.
 	const auto     times = Common::File::GetTimes(real_file_name);
-	const uint64_t size =
-	    is_dir ? PackDirents(Common::File::GetDirEntries(real_file_name)).size() : info->size;
+	uint64_t       size  = info->size;
+	if (is_dir) {
+		const auto entries = Common::File::GetDirEntries(real_file_name);
+		if (!entries) {
+			return KERNEL_ERROR_EIO;
+		}
+		size = PackDirents(*entries).size();
+	}
 	SetStatSize(&stat, size, is_dir);
 	SetStatTimes(&stat, times);
 	*sb = stat;

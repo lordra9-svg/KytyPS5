@@ -355,13 +355,15 @@ std::vector<std::byte> File::ReadWholeBuffer() {
 	return buf;
 }
 
-std::vector<File::DirEntry> File::GetDirEntries(const std::filesystem::path& path) {
+std::optional<std::vector<File::DirEntry>> File::GetDirEntries(
+    const std::filesystem::path& path) {
 	if (IsArchivePath(path)) {
 		return GetArchiveDirEntries(path);
 	}
 	std::vector<sys_dir_entry_t> files;
-
-	SysFileGetDents(path, files);
+	if (!SysFileGetDents(path, files)) {
+		return std::nullopt;
+	}
 
 	std::vector<File::DirEntry> ret;
 	ret.reserve(files.size());

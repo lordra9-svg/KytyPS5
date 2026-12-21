@@ -1046,6 +1046,34 @@ void TestUtimes() {
             outside_before->access_ns == outside_after->access_ns &&
             outside_before->write_ns == outside_after->write_ns,
         "sceKernelUtimes rejects traversal outside the guest namespace");
+  Check(utimes("/savedata0/utimes-save.dat/.", times) == Kernel::KERNEL_ERROR_ENOENT,
+        "sceKernelUtimes rejects a terminal dot on a regular file");
+#ifndef _WIN32
+  const auto outside_link = mount_root / "utimes-outside-link";
+  std::error_code link_error;
+  std::filesystem::create_symlink(outside, outside_link, link_error);
+  Check(!link_error && std::filesystem::is_symlink(outside_link),
+        "create outside symlink fixture");
+  if (!link_error) {
+    const auto outside_before_link = Common::File::GetTimes(outside);
+    const auto link_check = utimes("/savedata0/utimes-outside-link", times);
+    const auto outside_after_link = Common::File::GetTimes(outside);
+    Check(link_check == Kernel::KERNEL_ERROR_ENOENT && outside_before_link && outside_after_link &&
+              outside_before_link->access_ns == outside_after_link->access_ns &&
+              outside_before_link->write_ns == outside_after_link->write_ns,
+          "sceKernelUtimes rejects symlinks escaping the mount");
+    std::filesystem::remove(outside_link, link_error);
+  }
+  const auto inside_link = mount_root / "utimes-inside-link";
+  std::filesystem::create_symlink(mount_root / "utimes-save.dat", inside_link, link_error);
+  if (!link_error) {
+    Check(utimes("/savedata0/utimes-inside-link", precise) == OK &&
+              FileSystem::KernelStat(Path, &stat) == OK &&
+              stat.st_atim.tv_nsec == 123456000 && stat.st_mtim.tv_nsec == 654321000,
+          "sceKernelUtimes follows symlinks inside the mount");
+    std::filesystem::remove(inside_link, link_error);
+  }
+#endif
   Check(Common::File::DeleteFile(outside), "remove outside utimes fixture");
 
   const Kernel::KernelTimeval overflow_access[2] {{10413792000, 123456}, {1700000000, 0}};
@@ -1538,6 +1566,19 @@ void CheckMountRoot(const std::filesystem::path &root) {
                 Libs::LibKernel::KERNEL_ERROR_ENOENT &&
             std::filesystem::exists(root / "nested"),
         "parent traversal requires the cancelled component to exist inside the mount");
+  FileSystem::FileStat stat {};
+  const int dot_dir = FileSystem::KernelOpen("/app0/nested/.", 0x00020000, 0);
+  Check(dot_dir >= 3 && FileSystem::KernelClose(dot_dir) == OK &&
+            FileSystem::KernelOpen("/app0/rpf.cache/.", 0x401, 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelStat("/app0/rpf.cache/.", &stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::GetRealFilename("/app0/rpf.cache/.").empty() &&
+            FileSystem::GetRealFilename("/app0/nested/.") == root / "nested" &&
+            FileSystem::GetRealFilename("/missing/../app0/rpf.cache").empty() &&
+            FileSystem::GetRealFilename("/app0/missing/../app0/rpf.cache").empty() &&
+            FileSystem::GetRealFilename("/app0/../app0/rpf.cache") == root / "rpf.cache",
+        "terminal dot requires a directory and unmapped canceled components fail");
 
   for (const char *path : {"/app0", "/app0/"}) {
     for (const int flags : {0, 0x00020000}) {
@@ -1750,6 +1791,7 @@ void CheckArchiveMount(const std::filesystem::path &root) {
   Check(directory >= 3, "open mounted archive directory");
   std::array<char, 512> block{};
   const auto expected_entries = Common::File::GetDirEntries(archive_root);
+  Check(expected_entries.has_value(), "enumerate archive root");
   size_t entries_seen = 0;
   for (;;) {
     const int length = FileSystem::KernelGetdents(directory, block.data(), block.size());
@@ -1765,14 +1807,14 @@ void CheckArchiveMount(const std::filesystem::path &root) {
       Check(record_length >= 9 + name_length && record_length <= length - offset,
             "archive directory record fits");
       const std::string_view name(block.data() + offset + 8, name_length);
-      Check(std::any_of(expected_entries.begin(), expected_entries.end(), [&](const auto &entry) {
+      Check(std::any_of(expected_entries->begin(), expected_entries->end(), [&](const auto &entry) {
         return entry.name == name && block[offset + 6] == (entry.is_file ? 8 : 4);
       }), "guest directory entry matches Common::File name and type");
       ++entries_seen;
       offset += record_length;
     }
   }
-  Check(entries_seen == expected_entries.size(), "guest enumerates every archive directory entry");
+  Check(entries_seen == expected_entries->size(), "guest enumerates every archive directory entry");
   Check(FileSystem::KernelClose(directory) == OK, "close archive directory");
 
   for (const int flags : {1, 2, 0x0400}) {
@@ -1825,7 +1867,7 @@ void CheckUnicodePaths(const std::filesystem::path &root) {
   fixture.Close();
 
   const auto entries = Common::File::GetDirEntries(nested_root);
-  Check(std::any_of(entries.begin(), entries.end(), [&](const auto &entry) {
+  Check(entries && std::any_of(entries->begin(), entries->end(), [&](const auto &entry) {
           return entry.is_file && entry.name == GuestFilename;
         }), "directory enumeration returns UTF-8 filenames");
 
