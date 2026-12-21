@@ -376,7 +376,12 @@ std::optional<std::vector<File::DirEntry>> File::GetDirEntries(
 }
 
 std::optional<std::vector<File::DirEntry>> File::GetDirEntries() const {
-	EXIT_IF(IsInvalid());
+	if (IsArchivePath(m_file_name)) {
+		return GetArchiveDirEntries(m_file_name);
+	}
+	if (m_p->f == nullptr) {
+		return std::nullopt;
+	}
 
 	std::vector<sys_dir_entry_t> files;
 	if (!SysFileGetDents(*m_p->f, files)) {

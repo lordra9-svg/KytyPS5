@@ -624,16 +624,17 @@ int KYTY_SYSV_ABI SaveDataDirNameSearch(const SaveDataDirNameSearchCond* cond,
 
 	if (Common::File::IsDirectoryExisting(root)) {
 		const auto entries = Common::File::GetDirEntries(root);
-		if (entries) {
-			for (const auto& entry: *entries) {
-				if (!entry.is_file && entry.name != "." && entry.name != ".." &&
-				    !entry.name.starts_with("sce_") && valid_path_component(entry.name) &&
-				    Common::File::IsFileExisting(save_param_path(root / entry.name))) {
-					if (cond->dir_name == nullptr || cond->dir_name->data[0] == '\0' ||
-					    dir_name_match(Common::ToLower(entry.name).c_str(),
-					                   Common::ToLower(std::string(cond->dir_name->data)).c_str())) {
-						dir_list.push_back({.name = entry.name});
-					}
+		if (!entries) {
+			return SAVE_DATA_ERROR_INTERNAL;
+		}
+		for (const auto& entry: *entries) {
+			if (!entry.is_file && entry.name != "." && entry.name != ".." &&
+			    !entry.name.starts_with("sce_") && valid_path_component(entry.name) &&
+			    Common::File::IsFileExisting(save_param_path(root / entry.name))) {
+				if (cond->dir_name == nullptr || cond->dir_name->data[0] == '\0' ||
+				    dir_name_match(Common::ToLower(entry.name).c_str(),
+				                   Common::ToLower(std::string(cond->dir_name->data)).c_str())) {
+					dir_list.push_back({.name = entry.name});
 				}
 			}
 		}

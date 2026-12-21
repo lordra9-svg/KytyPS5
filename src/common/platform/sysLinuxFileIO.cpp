@@ -271,6 +271,10 @@ bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
 	if (fd < 0) {
 		return false;
 	}
+	if (lseek(fd, 0, SEEK_SET) < 0) {
+		close(fd);
+		return false;
+	}
 	DIR* dir = fdopendir(fd);
 	if (dir == nullptr) {
 		close(fd);

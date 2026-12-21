@@ -196,7 +196,12 @@ bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 	HANDLE           h = FindFirstFileW(pattern.c_str(), &data);
 
 	if (h == INVALID_HANDLE_VALUE) {
-		return false;
+		if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+			return false;
+		}
+		// ERROR_FILE_NOT_FOUND can also mean an existing directory has no entries.
+		std::error_code error;
+		return std::filesystem::is_directory(path, error) && !error;
 	}
 
 	do {

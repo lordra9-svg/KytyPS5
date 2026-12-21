@@ -73,7 +73,8 @@ public:
 	void Umount(const std::string& folder_or_point);
 
 	[[nodiscard]] std::filesystem::path ResolvePath(std::string_view mounted_name,
-	                                                bool*            read_only = nullptr);
+	                                                bool*            read_only = nullptr,
+	                                                bool allow_missing_directory = false);
 	[[nodiscard]] bool                  IsMountPoint(const std::string& point);
 
 private:
@@ -478,7 +479,8 @@ static bool IsHostPathWithinMount(const std::filesystem::path& path,
 #endif
 }
 
-std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bool* read_only) {
+std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bool* read_only,
+                                                   bool allow_missing_directory) {
 	Common::LockGuard lock(m_mutex);
 
 	// Lexical normalization cancels ".." with the preceding component. Verify each cancelled
@@ -587,7 +589,11 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		const auto finalize = [&](std::filesystem::path host) -> std::filesystem::path {
 			if (requires_directory) {
 				const auto info = Common::File::GetInfo(host);
-				if (!info || info->is_file) {
+				if (!info) {
+					if (!allow_missing_directory) {
+						return {};
+					}
+				} else if (info->is_file && !allow_missing_directory) {
 					return {};
 				}
 			}
@@ -1898,7 +1904,7 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 	     path, mode);
 
 	bool read_only = false;
-	auto real_name = g_mount_points->ResolvePath(path, &read_only);
+	auto real_name = g_mount_points->ResolvePath(path, &read_only, true);
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}

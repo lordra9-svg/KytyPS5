@@ -1579,6 +1579,10 @@ void CheckMountRoot(const std::filesystem::path &root) {
             FileSystem::GetRealFilename("/app0/missing/../app0/rpf.cache").empty() &&
             FileSystem::GetRealFilename("/app0/../app0/rpf.cache") == root / "rpf.cache",
         "terminal dot requires a directory and unmapped canceled components fail");
+  Check(FileSystem::KernelMkdir("/app0/trailing-new/", 0777) == OK &&
+            std::filesystem::is_directory(root / "trailing-new") &&
+            FileSystem::KernelRmdir("/app0/trailing-new/") == OK,
+        "mkdir accepts a missing directory with a trailing separator");
 
   for (const char *path : {"/app0", "/app0/"}) {
     for (const int flags : {0, 0x00020000}) {
