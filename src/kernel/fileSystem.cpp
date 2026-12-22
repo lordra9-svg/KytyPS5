@@ -40,7 +40,10 @@
 #undef DeleteFile
 #endif
 #else
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <unistd.h>
 #endif
 
 namespace Libs::LibKernel::FileSystem {
@@ -74,7 +77,8 @@ public:
 
 	[[nodiscard]] std::filesystem::path ResolvePath(std::string_view mounted_name,
 	                                                bool*            read_only = nullptr,
-	                                                bool allow_missing_directory = false);
+	                                                bool allow_missing_directory = false,
+	                                                std::filesystem::path* mount_root = nullptr);
 	[[nodiscard]] bool                  IsMountPoint(const std::string& point);
 
 private:
@@ -453,6 +457,22 @@ static bool GuestPathRequiresDirectory(std::string_view mounted_name) {
 	return last == "." || last == "..";
 }
 
+static bool GuestPathEndsWithSeparatorAndNamedTarget(std::string_view mounted_name) {
+	const std::string raw = Common::FixFilenameSlash(mounted_name);
+	if (raw.empty() || raw.back() != '/') {
+		return false;
+	}
+	const auto end = raw.find_last_not_of('/');
+	if (end == std::string::npos) {
+		return false;
+	}
+	const auto             start = raw.rfind('/', end);
+	const std::string_view last =
+	    start == std::string::npos ? std::string_view(raw).substr(0, end + 1)
+	                               : std::string_view(raw).substr(start + 1, end - start);
+	return last != "." && last != "..";
+}
+
 static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::path& path) {
 	std::error_code error;
 	auto            canonical = std::filesystem::weakly_canonical(path, error);
@@ -470,17 +490,29 @@ static bool IsHostPathWithinMount(const std::filesystem::path& path,
 	if (canonical_mount.empty() || canonical_target.empty()) {
 		return false;
 	}
-	const auto root   = Common::FixDirectorySlash(Common::PathToGenericString(canonical_mount));
-	const auto target = Common::FixDirectorySlash(Common::PathToGenericString(canonical_target));
+	auto mount_it  = canonical_mount.begin();
+	auto target_it = canonical_target.begin();
+	for (; mount_it != canonical_mount.end(); ++mount_it, ++target_it) {
+		if (target_it == canonical_target.end()) {
+			return false;
+		}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	return Common::ToLower(target).starts_with(Common::ToLower(root));
+		if (!Common::EqualNoCase(Common::PathToString(*mount_it),
+		                         Common::PathToString(*target_it))) {
+			return false;
+		}
 #else
-	return target.starts_with(root);
+		if (*mount_it != *target_it) {
+			return false;
+		}
 #endif
+	}
+	return true;
 }
 
 std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bool* read_only,
-                                                   bool allow_missing_directory) {
+                                                   bool allow_missing_directory,
+                                                   std::filesystem::path* mount_root) {
 	Common::LockGuard lock(m_mutex);
 
 	// Lexical normalization cancels ".." with the preceding component. Verify each cancelled
@@ -553,7 +585,8 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				}
 #endif
 				const auto info = Common::File::GetInfo(host);
-				if (!info || info->is_file) {
+				// A canceled mount root needs no host directory under the outer owner.
+				if (info ? info->is_file : !canceled_mount_root) {
 					return false;
 				}
 			} else if (!canceled_mount_root) {
@@ -579,6 +612,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		if (read_only != nullptr) {
 			*read_only = p.read_only;
 		}
+		if (mount_root != nullptr) {
+			*mount_root = p.dir;
+		}
 		auto rel_path = Common::RemoveFirst(normalized, p.point.size());
 		while (rel_path.starts_with('/')) {
 			rel_path = Common::RemoveFirst(rel_path, 1);
@@ -586,21 +622,20 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 
 		const auto native_rel_path   = Common::PathFromUtf8(rel_path);
 		const bool requires_directory = GuestPathRequiresDirectory(mounted_name);
+		const bool allow_missing_target =
+		    allow_missing_directory && GuestPathEndsWithSeparatorAndNamedTarget(mounted_name);
 		const auto finalize = [&](std::filesystem::path host) -> std::filesystem::path {
 			if (requires_directory) {
 				const auto info = Common::File::GetInfo(host);
 				if (!info) {
-					if (!allow_missing_directory) {
+					if (!allow_missing_target) {
 						return {};
 					}
 				} else if (info->is_file && !allow_missing_directory) {
 					return {};
 				}
 			}
-			if (Common::IsArchivePath(host)) {
-				return host;
-			}
-			if (!IsHostPathWithinMount(host, p.dir)) {
+			if (!Common::IsArchivePath(p.dir) && !IsHostPathWithinMount(host, p.dir)) {
 				return {};
 			}
 			return host;
@@ -1730,16 +1765,18 @@ static int WindowsErrorToErrno(DWORD error) {
 // stat readback converts host seconds to nanoseconds in an int64_t, so a value beyond that range
 // would come back wrapped. Reject it before either timestamp changes.
 static bool UnixTimevalFitsNanoseconds(const KernelTimeval& value) {
-	constexpr int64_t NanosPerSecond = 1000000000ll;
-	if (value.tv_sec > INT64_MAX / NanosPerSecond || value.tv_sec < INT64_MIN / NanosPerSecond) {
+	constexpr uint64_t NanosPerSecond = 1000000000ull;
+	if (value.tv_usec < 0 || value.tv_usec >= 1000000) {
 		return false;
 	}
+	const auto extra = static_cast<uint64_t>(value.tv_usec) * 1000ull;
 	if (value.tv_sec >= 0) {
-		const int64_t base  = value.tv_sec * NanosPerSecond;
-		const int64_t extra = value.tv_usec * 1000ll;
-		return extra <= INT64_MAX - base;
+		const auto limit = static_cast<uint64_t>(INT64_MAX) - extra;
+		return static_cast<uint64_t>(value.tv_sec) <= limit / NanosPerSecond;
 	}
-	return true;
+	const auto magnitude = uint64_t {0} - static_cast<uint64_t>(value.tv_sec);
+	const auto limit     = (uint64_t {1} << 63u) + extra;
+	return magnitude <= limit / NanosPerSecond;
 }
 
 int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
@@ -1768,8 +1805,10 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 		}
 	}
 
-	bool       read_only = false;
-	const auto real_name = g_mount_points->ResolvePath(path, &read_only);
+	bool                  read_only = false;
+	std::filesystem::path mount_root;
+	const auto            real_name =
+	    g_mount_points->ResolvePath(path, &read_only, false, &mount_root);
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
@@ -1813,16 +1852,46 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 		::CloseHandle(handle);
 	}
 #else
-	struct timeval        values[2] {};
-	const struct timeval* native_times = nullptr;
-	if (times != nullptr) {
-		values[0] = {static_cast<time_t>(times[0].tv_sec),
-		             static_cast<suseconds_t>(times[0].tv_usec)};
-		values[1] = {static_cast<time_t>(times[1].tv_sec),
-		             static_cast<suseconds_t>(times[1].tv_usec)};
-		native_times = values;
+	// Keep the containment check and timestamp update bound to the same open object.
+	const int fd = ::open(real_name.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0) {
+		result = -1;
+	} else {
+		char link_path[64] {};
+		std::snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", fd);
+		std::vector<char> target_path(4096);
+		const auto        length =
+		    ::readlink(link_path, target_path.data(), target_path.size() - 1);
+		if (length <= 0) {
+			const int error = length < 0 ? errno : ENOENT;
+			::close(fd);
+			errno  = error;
+			result = -1;
+		} else if (!IsHostPathWithinMount(
+		               std::filesystem::path(
+		                   std::string(target_path.data(), static_cast<size_t>(length))),
+		               mount_root)) {
+			::close(fd);
+			errno  = ENOENT;
+			result = -1;
+		} else {
+			struct timespec        ts[2] {};
+			const struct timespec* native_times = nullptr;
+			if (times != nullptr) {
+				ts[0] = {static_cast<time_t>(times[0].tv_sec),
+				         static_cast<long>(times[0].tv_usec) * 1000L};
+				ts[1] = {static_cast<time_t>(times[1].tv_sec),
+				         static_cast<long>(times[1].tv_usec) * 1000L};
+				native_times = ts;
+			}
+			result         = ::futimens(fd, native_times);
+			const int error = result != 0 ? errno : 0;
+			::close(fd);
+			if (result != 0) {
+				errno = error;
+			}
+		}
 	}
-	result = ::utimes(real_name.c_str(), native_times);
 #endif
 	if (result != 0) {
 		switch (static_cast<std::errc>(

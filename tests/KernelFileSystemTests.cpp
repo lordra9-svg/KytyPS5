@@ -1064,6 +1064,36 @@ void TestUtimes() {
           "sceKernelUtimes rejects symlinks escaping the mount");
     std::filesystem::remove(outside_link, link_error);
   }
+  const auto archive_link = mount_root / "utimes-link.zar!";
+  std::filesystem::create_directory_symlink(mount_root.parent_path(), archive_link, link_error);
+  if (!link_error) {
+    const std::string archive_escape =
+        "/savedata0/utimes-link.zar!/" + outside.filename().string();
+    const auto archive_before = Common::File::GetTimes(outside);
+    const auto archive_check = utimes(archive_escape.c_str(), times);
+    const auto archive_after = Common::File::GetTimes(outside);
+    Check(archive_check == Kernel::KERNEL_ERROR_ENOENT && archive_before && archive_after &&
+              archive_before->access_ns == archive_after->access_ns &&
+              archive_before->write_ns == archive_after->write_ns,
+          "sceKernelUtimes rejects archive-spelled symlinks escaping the mount");
+    std::filesystem::remove(archive_link, link_error);
+  }
+  const auto backslash_sibling =
+      mount_root.parent_path() / (mount_root.filename().string() + "\\other");
+  std::filesystem::create_directories(backslash_sibling);
+  Common::File backslash_target;
+  Check(backslash_target.Create(backslash_sibling / "target"),
+        "create backslash sibling fixture");
+  backslash_target.Close();
+  const auto backslash_link = mount_root / "utimes-backslash-link";
+  std::filesystem::create_directory_symlink(backslash_sibling, backslash_link, link_error);
+  if (!link_error) {
+    Check(utimes("/savedata0/utimes-backslash-link/target", times) ==
+              Kernel::KERNEL_ERROR_ENOENT,
+          "sceKernelUtimes compares canonical paths by path components");
+    std::filesystem::remove(backslash_link, link_error);
+  }
+  std::filesystem::remove_all(backslash_sibling, link_error);
   const auto inside_link = mount_root / "utimes-inside-link";
   std::filesystem::create_symlink(mount_root / "utimes-save.dat", inside_link, link_error);
   if (!link_error) {
@@ -1078,8 +1108,13 @@ void TestUtimes() {
 
   const Kernel::KernelTimeval overflow_access[2] {{10413792000, 123456}, {1700000000, 0}};
   const Kernel::KernelTimeval overflow_modify[2] {{1600000000, 0}, {10413792000, 0}};
+  const Kernel::KernelTimeval overflow_low[2] {{-9223372038, 0}, {1700000000, 0}};
+  const Kernel::KernelTimeval overflow_low_usec[2] {{-9223372037, 145224},
+                                                   {1700000000, 0}};
   Check(utimes(Path, overflow_access) == Kernel::KERNEL_ERROR_EOVERFLOW &&
             utimes(Path, overflow_modify) == Kernel::KERNEL_ERROR_EOVERFLOW &&
+            utimes(Path, overflow_low) == Kernel::KERNEL_ERROR_EOVERFLOW &&
+            utimes(Path, overflow_low_usec) == Kernel::KERNEL_ERROR_EOVERFLOW &&
             FileSystem::KernelStat(Path, &stat) == OK && stat.st_atim.tv_sec == 1600000000 &&
             stat.st_atim.tv_nsec == 123456000 && stat.st_mtim.tv_sec == 1700000000 &&
             stat.st_mtim.tv_nsec == 654321000,
@@ -1583,6 +1618,24 @@ void CheckMountRoot(const std::filesystem::path &root) {
             std::filesystem::is_directory(root / "trailing-new") &&
             FileSystem::KernelRmdir("/app0/trailing-new/") == OK,
         "mkdir accepts a missing directory with a trailing separator");
+  Check(FileSystem::KernelMkdir("/app0/trailing-dot/.", 0777) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(root / "trailing-dot"),
+        "mkdir rejects a terminal dot on a missing directory");
+
+  const auto outer_host = root / "nested-mount-outer";
+  const auto nested_host = root / "nested-mount-inner";
+  std::filesystem::create_directories(outer_host);
+  std::filesystem::create_directories(nested_host);
+  Common::File outer_file;
+  Check(outer_file.Create(outer_host / "file"), "create nested mount outer file");
+  outer_file.Close();
+  FileSystem::Mount(outer_host, "/outer");
+  FileSystem::Mount(nested_host, "/outer/nested");
+  Check(FileSystem::GetRealFilename("/outer/nested/../file") == outer_host / "file",
+        "canceled nested mount root does not require an outer host directory");
+  FileSystem::Umount("/outer/nested");
+  FileSystem::Umount("/outer");
 
   for (const char *path : {"/app0", "/app0/"}) {
     for (const int flags : {0, 0x00020000}) {

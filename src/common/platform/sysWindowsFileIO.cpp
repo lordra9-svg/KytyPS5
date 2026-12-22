@@ -12,8 +12,6 @@
 #include "common/platform/sysFileIO.h"
 #include "common/stringUtils.h"
 
-#include <array>
-
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_file_t {
@@ -222,7 +220,7 @@ bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 }
 
 bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
-	alignas(FILE_ID_BOTH_DIR_INFO) std::array<std::uint8_t, 64 * 1024> buffer {};
+	std::vector<std::uint8_t> buffer(64 * 1024);
 	for (;;) {
 		if (GetFileInformationByHandleEx(f.handle, FileIdBothDirectoryInfo, buffer.data(),
 		                                 static_cast<DWORD>(buffer.size())) == 0) {
