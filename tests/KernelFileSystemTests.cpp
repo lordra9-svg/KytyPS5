@@ -1170,6 +1170,14 @@ void TestUtimes() {
               std::filesystem::is_regular_file(mutation_target),
           "unlink removes the named symlink instead of its target");
   }
+  const auto outside_unlink_alias = mount_root / "utimes-outside-unlink";
+  std::filesystem::create_symlink(outside, outside_unlink_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelUnlink("/savedata0/utimes-outside-unlink") == OK &&
+              !std::filesystem::exists(outside_unlink_alias) &&
+              std::filesystem::exists(outside),
+          "unlink removes an in-mount symlink pointing outside without affecting its target");
+  }
   const auto rename_alias = mount_root / "utimes-rename-alias";
   const auto rename_destination = mount_root / "utimes-rename-destination";
   std::filesystem::create_symlink(mutation_target, rename_alias, link_error);
@@ -1715,6 +1723,44 @@ void CheckMountRoot(const std::filesystem::path &root) {
             Libs::LibKernel::KERNEL_ERROR_ENOENT &&
             !std::filesystem::exists(root / "trailing-dot"),
         "mkdir rejects a terminal dot on a missing directory");
+
+#ifndef _WIN32
+  const auto alias_mount_a = root / "alias-mount-a";
+  const auto alias_mount_b = root / "alias-mount-b";
+  std::filesystem::create_directories(alias_mount_a / "sub" / "dir");
+  std::filesystem::create_directories(alias_mount_a / "b");
+  std::filesystem::create_directories(alias_mount_b);
+  Common::File mount_a_file;
+  Common::File mount_b_file;
+  Check(mount_a_file.Create(alias_mount_a / "b" / "file") &&
+            mount_b_file.Create(alias_mount_b / "file"),
+        "create symlink mount selection fixtures");
+  mount_a_file.Close();
+  mount_b_file.Close();
+  uint32_t written = 0;
+  Check(mount_a_file.Open(alias_mount_a / "b" / "file", Common::File::Mode::Write) &&
+            mount_b_file.Open(alias_mount_b / "file", Common::File::Mode::Write),
+        "populate symlink mount selection fixtures");
+  mount_a_file.Write("a", 1, &written);
+  mount_b_file.Write("b", 1, &written);
+  mount_a_file.Close();
+  mount_b_file.Close();
+  std::error_code alias_link_error;
+  std::filesystem::create_directory_symlink(alias_mount_a / "sub" / "dir",
+                                            alias_mount_a / "link", alias_link_error);
+  Check(!alias_link_error, "create symlink mount selection link");
+  if (!alias_link_error) {
+    FileSystem::Mount(alias_mount_a, "/a");
+    FileSystem::Mount(alias_mount_b, "/b");
+    const int alias_fd = FileSystem::KernelOpen("/a/link/../../b/file", 0x401, 0777);
+    Check(alias_fd >= 3 && FileSystem::KernelClose(alias_fd) == OK &&
+              Common::File::Size(alias_mount_a / "b" / "file") == 0 &&
+              Common::File::Size(alias_mount_b / "file") == 1,
+          "symlink parent traversal stays within the resolved mount");
+    FileSystem::Umount("/b");
+    FileSystem::Umount("/a");
+  }
+#endif
 
   const auto outer_host = root / "nested-mount-outer";
   const auto nested_host = root / "nested-mount-inner";

@@ -549,289 +549,259 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
                                                    bool follow_final_symlink) {
 	Common::LockGuard lock(m_mutex);
 
-	// Lexical normalization cancels ".." with the preceding component. Verify each cancelled
-	// component under a mount exists as a directory so "/savedata0/missing/../file" fails
-	// instead of resolving to "/savedata0/file".
-	const auto parent_traversal_exists = [this](std::string_view name, size_t suffix_start) {
-		const std::string                                raw = Common::FixFilenameSlash(name);
-		std::vector<std::pair<std::string_view, size_t>> stack;
-		stack.reserve(raw.size() / 2u + 1u);
-		size_t raw_index = 0;
-		for (size_t pos = 0; pos < raw.size();) {
-			while (pos < raw.size() && raw[pos] == '/') {
+	const std::string             raw = Common::FixFilenameSlash(mounted_name);
+	if (raw.empty() || raw[0] != '/') {
+		return {};
+	}
+	std::vector<std::string_view> raw_components;
+	for (size_t pos = 0; pos < raw.size();) {
+		while (pos < raw.size() && raw[pos] == '/') {
+			++pos;
+		}
+		const size_t start = pos;
+		while (pos < raw.size() && raw[pos] != '/') {
+			++pos;
+		}
+		if (start == pos) {
+			break;
+		}
+		raw_components.emplace_back(raw.data() + start, pos - start);
+	}
+
+	const auto mount_components = [](const std::string& point) {
+		std::vector<std::string_view> result;
+		for (size_t pos = 0; pos < point.size();) {
+			while (pos < point.size() && point[pos] == '/') {
 				++pos;
 			}
 			const size_t start = pos;
-			while (pos < raw.size() && raw[pos] != '/') {
+			while (pos < point.size() && point[pos] != '/') {
 				++pos;
 			}
 			if (start == pos) {
 				break;
 			}
-			const std::string_view component(raw.data() + start, pos - start);
-			const size_t           current_index = raw_index++;
-			if (component == ".") {
-				continue;
-			}
-			if (component != "..") {
-				stack.emplace_back(component, current_index);
-				continue;
-			}
-			if (stack.empty()) {
-				continue;
-			}
-			// Components handled by the symlink-aware host loop validate themselves.
-			if (stack.back().second >= suffix_start) {
-				stack.pop_back();
-				continue;
-			}
-			const MountPair* owner               = nullptr;
-			size_t           owner_size          = 0;
-			bool             canceled_mount_root = false;
-			for (const auto& mount: m_mount_pairs) {
-				std::vector<std::string_view> mount_components;
-				for (size_t mount_pos = 0; mount_pos < mount.point.size();) {
-					while (mount_pos < mount.point.size() && mount.point[mount_pos] == '/') {
-						++mount_pos;
-					}
-					const size_t mount_start = mount_pos;
-					while (mount_pos < mount.point.size() && mount.point[mount_pos] != '/') {
-						++mount_pos;
-					}
-					if (mount_start == mount_pos) {
-						break;
-					}
-					mount_components.emplace_back(mount.point.data() + mount_start,
-					                              mount_pos - mount_start);
-				}
-				if (mount_components.size() == stack.size() &&
-				    std::equal(mount_components.begin(), mount_components.end(), stack.begin(),
-				               [](std::string_view a, const auto& b) { return a == b.first; })) {
-					canceled_mount_root = true;
-				} else if (mount_components.size() < stack.size() &&
-				           mount_components.size() > owner_size &&
-				           std::equal(mount_components.begin(), mount_components.end(),
-				                      stack.begin(),
-				                      [](std::string_view a, const auto& b) { return a == b.first; })) {
-					owner      = &mount;
-					owner_size = mount_components.size();
-				}
-			}
-			if (owner != nullptr) {
-				std::filesystem::path host = owner->dir;
-				for (size_t i = owner_size; i < stack.size(); ++i) {
-					host /= Common::PathFromUtf8(std::string(stack[i].first));
-				}
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-				if (!Common::IsArchivePath(host)) {
-					host = ResolvePathIgnoringCase(host);
-				}
-#endif
-				const auto info = Common::File::GetInfo(host);
-				// A canceled mount root needs no host directory under the outer owner.
-				if (info ? info->is_file : !canceled_mount_root) {
-					return false;
-				}
-			} else if (!canceled_mount_root) {
+			result.emplace_back(point.data() + start, pos - start);
+		}
+		return result;
+	};
+	const auto components_match = [](const std::vector<std::string_view>& point_parts,
+	                                 const std::vector<std::string>& parts) {
+		if (point_parts.size() != parts.size()) {
+			return false;
+		}
+		for (size_t i = 0; i < parts.size(); ++i) {
+			if (point_parts[i] != parts[i]) {
 				return false;
 			}
-			stack.pop_back();
 		}
 		return true;
 	};
-
-	const std::string normalized = NormalizeGuestPath(mounted_name);
-
-	// Match the entire guest path so a mount root works with or without a trailing slash.
-	const auto mounted_path = Common::FixDirectorySlash(normalized);
-	const auto it           = std::find_if(
-	    m_mount_pairs.begin(), m_mount_pairs.end(),
-	    [&mounted_path](const MountPair& p) { return mounted_path.starts_with(p.point); });
-	if (it != m_mount_pairs.end()) {
-		const auto& p = *it;
-
-		const std::string             raw = Common::FixFilenameSlash(mounted_name);
-		std::vector<std::string_view> raw_components;
-		for (size_t pos = 0; pos < raw.size();) {
-			while (pos < raw.size() && raw[pos] == '/') {
-				++pos;
-			}
-			const size_t start = pos;
-			while (pos < raw.size() && raw[pos] != '/') {
-				++pos;
-			}
-			if (start == pos) {
-				break;
-			}
-			raw_components.emplace_back(raw.data() + start, pos - start);
+	const auto components_prefix = [](const std::vector<std::string_view>& point_parts,
+	                                  const std::vector<std::string>& parts) {
+		if (point_parts.size() < parts.size()) {
+			return false;
 		}
-
-		// Track which raw component produced each normalized component so host resolution
-		// starts at the last mount-point occurrence in the raw guest path.
-		std::vector<std::pair<std::string_view, size_t>> resolved_stack;
-		resolved_stack.reserve(raw_components.size());
-		for (size_t i = 0; i < raw_components.size(); ++i) {
-			const auto component = raw_components[i];
-			if (component == ".") {
-				continue;
+		for (size_t i = 0; i < parts.size(); ++i) {
+			if (point_parts[i] != parts[i]) {
+				return false;
 			}
-			if (component == "..") {
-				if (!resolved_stack.empty()) {
-					resolved_stack.pop_back();
+		}
+		return true;
+	};
+	const auto find_mount = [this, &mount_components, &components_match](
+	                            const std::vector<std::string>& guest_parts) -> const MountPair* {
+		for (const auto& mount: m_mount_pairs) {
+			if (components_match(mount_components(mount.point), guest_parts)) {
+				return &mount;
+			}
+		}
+		return nullptr;
+	};
+	const auto guest_path_is_prefix_of_mount = [this, &mount_components, &components_prefix](
+	                                               const std::vector<std::string>& guest_parts) {
+		return std::ranges::any_of(m_mount_pairs, [&](const MountPair& mount) {
+			return components_prefix(mount_components(mount.point), guest_parts);
+		});
+	};
+
+	struct SavedContext {
+		const MountPair*         mount = nullptr;
+		std::vector<std::string> virtual_prefix;
+		std::filesystem::path    host;
+	};
+	std::vector<SavedContext> enclosing_stack;
+	const MountPair*          current_mount = nullptr;
+	std::filesystem::path     current_host;
+	std::vector<std::string>  virtual_prefix;
+
+	for (size_t i = 0; i < raw_components.size(); ++i) {
+		const auto component = raw_components[i];
+		if (component == ".") {
+			continue;
+		}
+		if (component == "..") {
+			if (current_mount == nullptr) {
+				if (!virtual_prefix.empty()) {
+					virtual_prefix.pop_back();
 				}
 				continue;
 			}
-			resolved_stack.emplace_back(component, i);
-		}
-		std::vector<std::string_view> mount_components;
-		for (size_t mount_pos = 0; mount_pos < p.point.size();) {
-			while (mount_pos < p.point.size() && p.point[mount_pos] == '/') {
-				++mount_pos;
-			}
-			const size_t mount_start = mount_pos;
-			while (mount_pos < p.point.size() && p.point[mount_pos] != '/') {
-				++mount_pos;
-			}
-			if (mount_start == mount_pos) {
-				break;
-			}
-			mount_components.emplace_back(p.point.data() + mount_start, mount_pos - mount_start);
-		}
-		size_t start_index = 0;
-		if (!mount_components.empty()) {
-			if (resolved_stack.size() < mount_components.size()) {
+			const auto info = Common::File::GetInfo(current_host);
+			if (!info || info->is_file) {
 				return {};
 			}
-			start_index = resolved_stack[mount_components.size() - 1].second + 1;
-		}
-		if (!parent_traversal_exists(mounted_name, start_index)) {
-			return {};
-		}
-		if (read_only != nullptr) {
-			*read_only = p.read_only;
-		}
-		if (mount_root != nullptr) {
-			*mount_root = p.dir;
-		}
-		auto rel_path = Common::RemoveFirst(normalized, p.point.size());
-		while (rel_path.starts_with('/')) {
-			rel_path = Common::RemoveFirst(rel_path, 1);
-		}
-
-		const auto native_rel_path   = Common::PathFromUtf8(rel_path);
-		const bool requires_directory = GuestPathRequiresDirectory(mounted_name);
-		const bool allow_missing_target =
-		    allow_missing_directory && GuestPathEndsWithSeparatorAndNamedTarget(mounted_name);
-		const auto finalize = [&](std::filesystem::path host) -> std::filesystem::path {
-			if (requires_directory) {
-				const auto info = Common::File::GetInfo(host);
-				if (!info) {
-					if (!allow_missing_target) {
-						return {};
-					}
-				} else if (info->is_file && !allow_missing_directory) {
+			bool at_mount_root = false;
+			if (Common::IsArchivePath(current_mount->dir)) {
+				at_mount_root =
+				    current_host.lexically_normal() == current_mount->dir.lexically_normal();
+			} else {
+				const auto canonical_current = ResolveCanonicalHostPath(current_host);
+				const auto canonical_root    = ResolveCanonicalHostPath(current_mount->dir);
+				at_mount_root =
+				    !canonical_current.empty() && canonical_current == canonical_root;
+			}
+			if (at_mount_root) {
+				if (enclosing_stack.empty()) {
 					return {};
 				}
+				auto saved = std::move(enclosing_stack.back());
+				enclosing_stack.pop_back();
+				current_mount  = saved.mount;
+				current_host   = std::move(saved.host);
+				virtual_prefix = std::move(saved.virtual_prefix);
+			} else {
+				const auto parent = current_host.parent_path();
+				if (parent.empty() || !IsHostPathWithinMount(parent, current_mount->dir)) {
+					return {};
+				}
+				current_host = parent;
 			}
-			if (!Common::IsArchivePath(p.dir) && !IsHostPathWithinMount(host, p.dir)) {
-				return {};
-			}
-			return host;
-		};
-		if (Common::IsArchivePath(p.dir)) {
-			return finalize(p.dir / native_rel_path);
+			continue;
 		}
 
+		if (current_mount == nullptr) {
+			std::vector<std::string> candidate = virtual_prefix;
+			candidate.emplace_back(component);
+			if (const auto* mount = find_mount(candidate); mount != nullptr) {
+				enclosing_stack.push_back({nullptr, std::move(virtual_prefix), {}});
+				current_mount = mount;
+				current_host  = mount->dir;
+			} else if (guest_path_is_prefix_of_mount(candidate)) {
+				virtual_prefix = std::move(candidate);
+			} else {
+				return {};
+			}
+			continue;
+		}
+
+		std::string guest_point = current_mount->point;
+		const auto  relative    = current_host.lexically_relative(current_mount->dir);
+		if (!relative.empty() && relative != ".") {
+			guest_point += Common::PathToGenericString(relative);
+			guest_point.push_back('/');
+		}
+		guest_point.append(component);
+		guest_point.push_back('/');
+		const MountPair* nested_mount = nullptr;
+		for (const auto& mount: m_mount_pairs) {
+			if (mount.point == guest_point) {
+				nested_mount = &mount;
+				break;
+			}
+		}
+		if (nested_mount != nullptr) {
+			enclosing_stack.push_back({current_mount, {}, current_host});
+			current_mount = nested_mount;
+			current_host  = nested_mount->dir;
+			continue;
+		}
+
+		if (Common::IsArchivePath(current_mount->dir)) {
+			current_host /= Common::PathFromUtf8(std::string(component));
+			continue;
+		}
+
+		bool has_following_component = false;
+		for (size_t j = i + 1; j < raw_components.size(); ++j) {
+			if (raw_components[j] != ".") {
+				has_following_component = true;
+				break;
+			}
+		}
+		const auto candidate = current_host / Common::PathFromUtf8(std::string(component));
+		const auto resolved  = ResolveHostComponentPath(candidate);
+		std::error_code error;
+		const auto      status = std::filesystem::symlink_status(resolved, error);
+		if (!error && std::filesystem::is_symlink(status)) {
+			if (follow_final_symlink || has_following_component) {
+				const auto target = ResolveCanonicalHostPath(resolved);
+				if (target.empty() || !IsHostPathWithinMount(target, current_mount->dir)) {
+					return {};
+				}
+				const auto canonical_root = ResolveCanonicalHostPath(current_mount->dir);
+				if (canonical_root.empty()) {
+					return {};
+				}
+				const auto target_relative = target.lexically_relative(canonical_root);
+				if (target_relative.empty()) {
+					return {};
+				}
+				current_host = target_relative == "."
+				                   ? current_mount->dir
+				                   : current_mount->dir / target_relative;
+			} else {
+				current_host = resolved;
+			}
+		} else {
+			current_host = resolved;
+		}
+	}
+
+	if (current_mount == nullptr) {
+		return {};
+	}
+
+	const auto& p = *current_mount;
+	if (read_only != nullptr) {
+		*read_only = p.read_only;
+	}
+	if (mount_root != nullptr) {
+		*mount_root = p.dir;
+	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	{
+		const auto rel_path = Common::PathToGenericString(current_host.lexically_relative(p.dir));
 		if (HasWindowsForbiddenFilenameCharacter(rel_path)) {
 			::printf("FileSystem: Windows-incompatible guest filename: %.*s\n",
 			         static_cast<int>(mounted_name.size()), mounted_name.data());
 		}
-#endif
-
-		// Resolve remaining components against the host so directory symlinks apply before
-		// their following ".." component, while keeping mount containment.
-		std::filesystem::path host = p.dir;
-		std::vector<std::string> guest_components;
-		for (const auto component: mount_components) {
-			guest_components.emplace_back(component);
-		}
-		for (size_t i = start_index; i < raw_components.size(); ++i) {
-			const auto component = raw_components[i];
-			if (component == ".") {
-				const auto info = Common::File::GetInfo(host);
-				if (!info || info->is_file) {
-					return {};
-				}
-				continue;
-			}
-			if (component == "..") {
-				const auto info = Common::File::GetInfo(host);
-				if (!info || info->is_file) {
-					return {};
-				}
-				const auto parent = host.parent_path();
-				if (parent.empty() || !IsHostPathWithinMount(parent, p.dir)) {
-					return {};
-				}
-				host = parent;
-				if (guest_components.size() > mount_components.size()) {
-					guest_components.pop_back();
-				}
-				continue;
-			}
-			size_t next = i + 1;
-			while (next < raw_components.size() && raw_components[next] == ".") {
-				++next;
-			}
-			if (next < raw_components.size() && raw_components[next] == "..") {
-				// A nested mount root is virtual; cancel it with ".." without requiring a
-				// directory of that name in the outer mount's host folder.
-				std::string point = "/";
-				for (const auto& guest_component: guest_components) {
-					point += guest_component;
-					point.push_back('/');
-				}
-				point.append(component);
-				point.push_back('/');
-				const bool is_mount_root = std::ranges::any_of(
-				    m_mount_pairs, [&point](const MountPair& mount) { return mount.point == point; });
-				if (is_mount_root) {
-					i = next;
-					continue;
-				}
-			}
-			bool has_following_component = false;
-			for (size_t j = i + 1; j < raw_components.size(); ++j) {
-				if (raw_components[j] != ".") {
-					has_following_component = true;
-					break;
-				}
-			}
-			const auto candidate = host / Common::PathFromUtf8(std::string(component));
-			const auto resolved  = ResolveHostComponentPath(candidate);
-			std::error_code error;
-			const auto      status = std::filesystem::symlink_status(resolved, error);
-			if (!error && std::filesystem::is_symlink(status)) {
-				if (follow_final_symlink || has_following_component) {
-					const auto target = ResolveCanonicalHostPath(resolved);
-					if (target.empty() || !IsHostPathWithinMount(target, p.dir)) {
-						return {};
-					}
-					host = target;
-				} else {
-					host = resolved;
-				}
-			} else {
-				host = resolved;
-			}
-			guest_components.emplace_back(component);
-		}
-		return finalize(host);
 	}
-
-	// Unmounted guest paths must not fall through to the host filesystem.
-	return {};
+#endif
+	const bool requires_directory = GuestPathRequiresDirectory(mounted_name);
+	const bool allow_missing_target =
+	    allow_missing_directory && GuestPathEndsWithSeparatorAndNamedTarget(mounted_name);
+	if (requires_directory) {
+		const auto info = Common::File::GetInfo(current_host);
+		if (!info) {
+			if (!allow_missing_target) {
+				return {};
+			}
+		} else if (info->is_file && !allow_missing_directory) {
+			return {};
+		}
+	}
+	if (!Common::IsArchivePath(p.dir)) {
+		if (follow_final_symlink) {
+			if (!IsHostPathWithinMount(current_host, p.dir)) {
+				return {};
+			}
+		} else if (!IsHostPathWithinMount(current_host, p.dir) &&
+		           !IsHostPathWithinMount(current_host.parent_path(), p.dir)) {
+			return {};
+		}
+	}
+	return current_host;
 }
 
 void Initialize() {
