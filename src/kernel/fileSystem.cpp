@@ -510,6 +510,36 @@ static bool IsHostPathWithinMount(const std::filesystem::path& path,
 	return true;
 }
 
+static std::filesystem::path GetDescriptorHostPath(int fd) {
+#if defined(__APPLE__)
+	char buffer[4096] {};
+	if (::fcntl(fd, F_GETPATH, buffer) < 0) {
+		return {};
+	}
+	return std::filesystem::path(buffer);
+#else
+	char link_path[64] {};
+	std::snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", fd);
+	std::vector<char> buffer(4096);
+	const auto        length = ::readlink(link_path, buffer.data(), buffer.size() - 1);
+	if (length <= 0) {
+		if (length == 0) {
+			errno = ENOENT;
+		}
+		return {};
+	}
+	return std::filesystem::path(std::string(buffer.data(), static_cast<size_t>(length)));
+#endif
+}
+
+static std::filesystem::path ResolveHostComponentPath(const std::filesystem::path& path) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return path;
+#else
+	return ResolvePathIgnoringCase(path);
+#endif
+}
+
 std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bool* read_only,
                                                    bool allow_missing_directory,
                                                    std::filesystem::path* mount_root) {
@@ -649,10 +679,127 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			::printf("FileSystem: Windows-incompatible guest filename: %.*s\n",
 			         static_cast<int>(mounted_name.size()), mounted_name.data());
 		}
-		return finalize(p.dir / native_rel_path);
-#else
-		return finalize(ResolvePathIgnoringCase(p.dir / native_rel_path));
 #endif
+
+		const std::string                     raw = Common::FixFilenameSlash(mounted_name);
+		std::vector<std::string_view>         raw_components;
+		for (size_t pos = 0; pos < raw.size();) {
+			while (pos < raw.size() && raw[pos] == '/') {
+				++pos;
+			}
+			const size_t start = pos;
+			while (pos < raw.size() && raw[pos] != '/') {
+				++pos;
+			}
+			if (start == pos) {
+				break;
+			}
+			raw_components.emplace_back(raw.data() + start, pos - start);
+		}
+
+		// Track which raw component produced each normalized component so host resolution
+		// starts at the last mount-point occurrence in the raw guest path.
+		std::vector<std::pair<std::string_view, size_t>> resolved_stack;
+		resolved_stack.reserve(raw_components.size());
+		for (size_t i = 0; i < raw_components.size(); ++i) {
+			const auto component = raw_components[i];
+			if (component == ".") {
+				continue;
+			}
+			if (component == "..") {
+				if (!resolved_stack.empty()) {
+					resolved_stack.pop_back();
+				}
+				continue;
+			}
+			resolved_stack.emplace_back(component, i);
+		}
+		std::vector<std::string_view> mount_components;
+		for (size_t mount_pos = 0; mount_pos < p.point.size();) {
+			while (mount_pos < p.point.size() && p.point[mount_pos] == '/') {
+				++mount_pos;
+			}
+			const size_t mount_start = mount_pos;
+			while (mount_pos < p.point.size() && p.point[mount_pos] != '/') {
+				++mount_pos;
+			}
+			if (mount_start == mount_pos) {
+				break;
+			}
+			mount_components.emplace_back(p.point.data() + mount_start, mount_pos - mount_start);
+		}
+		size_t start_index = 0;
+		if (!mount_components.empty()) {
+			if (resolved_stack.size() < mount_components.size()) {
+				return {};
+			}
+			start_index = resolved_stack[mount_components.size() - 1].second + 1;
+		}
+
+		// Resolve remaining components against the host so directory symlinks apply before
+		// their following ".." component, while keeping mount containment.
+		std::filesystem::path host = p.dir;
+		std::vector<std::string> guest_components;
+		for (const auto component: mount_components) {
+			guest_components.emplace_back(component);
+		}
+		for (size_t i = start_index; i < raw_components.size(); ++i) {
+			const auto component = raw_components[i];
+			if (component == ".") {
+				const auto info = Common::File::GetInfo(host);
+				if (!info || info->is_file) {
+					return {};
+				}
+				continue;
+			}
+			if (component == "..") {
+				const auto info = Common::File::GetInfo(host);
+				if (!info || info->is_file) {
+					return {};
+				}
+				const auto parent = host.parent_path();
+				if (parent.empty() || !IsHostPathWithinMount(parent, p.dir)) {
+					return {};
+				}
+				host = parent;
+				if (guest_components.size() > mount_components.size()) {
+					guest_components.pop_back();
+				}
+				continue;
+			}
+			if (i + 1 < raw_components.size() && raw_components[i + 1] == "..") {
+				// A nested mount root is virtual; cancel it with ".." without requiring a
+				// directory of that name in the outer mount's host folder.
+				std::string point = "/";
+				for (const auto& guest_component: guest_components) {
+					point += guest_component;
+					point.push_back('/');
+				}
+				point.append(component);
+				point.push_back('/');
+				const bool is_mount_root = std::ranges::any_of(
+				    m_mount_pairs, [&point](const MountPair& mount) { return mount.point == point; });
+				if (is_mount_root) {
+					++i;
+					continue;
+				}
+			}
+			const auto candidate = host / Common::PathFromUtf8(std::string(component));
+			const auto resolved  = ResolveHostComponentPath(candidate);
+			std::error_code error;
+			const auto      status = std::filesystem::symlink_status(resolved, error);
+			if (!error && std::filesystem::is_symlink(status)) {
+				const auto target = ResolveCanonicalHostPath(resolved);
+				if (target.empty() || !IsHostPathWithinMount(target, p.dir)) {
+					return {};
+				}
+				host = target;
+			} else {
+				host = resolved;
+			}
+			guest_components.emplace_back(component);
+		}
+		return finalize(host);
 	}
 
 	// Unmounted guest paths must not fall through to the host filesystem.
@@ -1853,24 +2000,24 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 	}
 #else
 	// Keep the containment check and timestamp update bound to the same open object.
-	const int fd = ::open(real_name.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+#if defined(__APPLE__)
+	int fd = ::open(real_name.c_str(), O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0 && (errno == EACCES || errno == EISDIR || errno == EPERM)) {
+		fd = ::open(real_name.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	}
+#else
+	const int fd = ::open(real_name.c_str(), O_PATH | O_CLOEXEC);
+#endif
 	if (fd < 0) {
 		result = -1;
 	} else {
-		char link_path[64] {};
-		std::snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", fd);
-		std::vector<char> target_path(4096);
-		const auto        length =
-		    ::readlink(link_path, target_path.data(), target_path.size() - 1);
-		if (length <= 0) {
-			const int error = length < 0 ? errno : ENOENT;
+		const auto target_path = GetDescriptorHostPath(fd);
+		if (target_path.empty()) {
+			const int error = errno != 0 ? errno : ENOENT;
 			::close(fd);
 			errno  = error;
 			result = -1;
-		} else if (!IsHostPathWithinMount(
-		               std::filesystem::path(
-		                   std::string(target_path.data(), static_cast<size_t>(length))),
-		               mount_root)) {
+		} else if (!IsHostPathWithinMount(target_path, mount_root)) {
 			::close(fd);
 			errno  = ENOENT;
 			result = -1;
@@ -1884,7 +2031,11 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 				         static_cast<long>(times[1].tv_usec) * 1000L};
 				native_times = ts;
 			}
-			result         = ::futimens(fd, native_times);
+#if defined(__APPLE__)
+			result = ::futimens(fd, native_times);
+#else
+			result = ::utimensat(fd, "", native_times, AT_EMPTY_PATH);
+#endif
 			const int error = result != 0 ? errno : 0;
 			::close(fd);
 			if (result != 0) {

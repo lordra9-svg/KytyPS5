@@ -1103,6 +1103,55 @@ void TestUtimes() {
           "sceKernelUtimes follows symlinks inside the mount");
     std::filesystem::remove(inside_link, link_error);
   }
+  const auto link_target_root = mount_root / "utimes-link-target";
+  const auto link_target_dir = link_target_root / "dir";
+  std::filesystem::create_directories(link_target_dir);
+  Common::File link_victim;
+  Check(link_victim.Create(link_target_root / "victim") &&
+            FileSystem::GetRealFilename("/savedata0/utimes-link-target/victim") ==
+                link_target_root / "victim",
+        "create symlink parent traversal victim fixture");
+  link_victim.Close();
+  const auto root_victim = mount_root / "victim";
+  Common::File root_victim_file;
+  Check(root_victim_file.Create(root_victim), "create mount-root victim fixture");
+  root_victim_file.Close();
+  SetUnixWriteTime(root_victim, 1500000000000000000);
+  const auto dotdot_link = mount_root / "utimes-dotdot-link";
+  std::filesystem::create_directory_symlink(link_target_dir, dotdot_link, link_error);
+  if (!link_error) {
+    FileSystem::FileStat link_stat {};
+    const auto root_victim_before = Common::File::GetTimes(root_victim);
+    Check(utimes("/savedata0/utimes-dotdot-link/../victim", times) == OK &&
+              FileSystem::KernelStat("/savedata0/utimes-link-target/victim", &link_stat) == OK &&
+              link_stat.st_mtim.tv_sec == 1700000000,
+          "parent traversal after a directory symlink follows the symlink target");
+    const auto root_victim_after = Common::File::GetTimes(root_victim);
+    Check(root_victim_before && root_victim_after &&
+              root_victim_before->write_ns == root_victim_after->write_ns,
+          "parent traversal after a directory symlink does not update the mount-root file");
+    std::filesystem::remove(dotdot_link, link_error);
+  }
+  std::filesystem::remove_all(link_target_root, link_error);
+  Check(Common::File::DeleteFile(root_victim), "remove symlink parent traversal fixtures");
+
+  const auto write_only_host = mount_root / "utimes-write-only.dat";
+  Common::File write_only;
+  Check(write_only.Create(write_only_host), "create write-only utimes fixture");
+  write_only.Close();
+  std::error_code permission_error;
+  std::filesystem::permissions(write_only_host, std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::replace, permission_error);
+  if (!permission_error) {
+    Check(utimes("/savedata0/utimes-write-only.dat", times) == OK &&
+              FileSystem::KernelStat("/savedata0/utimes-write-only.dat", &stat) == OK &&
+              stat.st_mtim.tv_sec == 1700000000,
+          "sceKernelUtimes updates a write-only file without read permission");
+  }
+  std::filesystem::permissions(write_only_host,
+                               std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, permission_error);
+  Check(Common::File::DeleteFile(write_only_host), "remove write-only utimes fixture");
 #endif
   Check(Common::File::DeleteFile(outside), "remove outside utimes fixture");
 
@@ -1844,6 +1893,11 @@ void CheckArchiveMount(const std::filesystem::path &root) {
         "open and read a Unicode archive member");
   Check(FileSystem::KernelClose(unicode) == OK, "close Unicode archive member");
 
+  Common::File archive_directory;
+  Check(archive_directory.OpenDirectory(archive_root) &&
+            archive_directory.GetDirEntries().has_value() &&
+            archive_directory.GetTimes().has_value(),
+        "archive directory handle lists entries and reports times");
   const int directory = FileSystem::KernelOpen("/app0/", 0x00020000, 0);
   Check(directory >= 3, "open mounted archive directory");
   std::array<char, 512> block{};

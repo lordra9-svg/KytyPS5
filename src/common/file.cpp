@@ -161,10 +161,11 @@ std::optional<File::Times> File::GetTimes(const std::filesystem::path& name) {
 }
 
 std::optional<File::Times> File::GetTimes() const {
-	EXIT_IF(IsInvalid());
-
-	if (m_p->archive != nullptr) {
+	if (IsArchivePath(m_file_name)) {
 		return GetTimes(m_file_name);
+	}
+	if (m_p->f == nullptr) {
+		return std::nullopt;
 	}
 	return QueryTimes(*m_p->f);
 }
