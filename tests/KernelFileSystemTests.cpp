@@ -1106,6 +1106,7 @@ void TestUtimes() {
   const auto link_target_root = mount_root / "utimes-link-target";
   const auto link_target_dir = link_target_root / "dir";
   std::filesystem::create_directories(link_target_dir);
+  std::filesystem::create_directories(link_target_root / "temp");
   Common::File link_victim;
   Check(link_victim.Create(link_target_root / "victim") &&
             FileSystem::GetRealFilename("/savedata0/utimes-link-target/victim") ==
@@ -1130,6 +1131,10 @@ void TestUtimes() {
     Check(root_victim_before && root_victim_after &&
               root_victim_before->write_ns == root_victim_after->write_ns,
           "parent traversal after a directory symlink does not update the mount-root file");
+    Check(utimes("/savedata0/utimes-dotdot-link/../temp/../victim", times) == OK &&
+              FileSystem::KernelStat("/savedata0/utimes-link-target/victim", &link_stat) == OK &&
+              link_stat.st_mtim.tv_sec == 1700000000,
+          "multiple parent traversals after a directory symlink use resolved directories");
     std::filesystem::remove(dotdot_link, link_error);
   }
   std::filesystem::remove_all(link_target_root, link_error);
@@ -1152,6 +1157,45 @@ void TestUtimes() {
                                std::filesystem::perms::owner_all,
                                std::filesystem::perm_options::replace, permission_error);
   Check(Common::File::DeleteFile(write_only_host), "remove write-only utimes fixture");
+
+  const auto mutation_target = mount_root / "utimes-mutation-target.dat";
+  Common::File mutation_file;
+  Check(mutation_file.Create(mutation_target), "create symlink mutation target fixture");
+  mutation_file.Close();
+  const auto unlink_alias = mount_root / "utimes-unlink-alias";
+  std::filesystem::create_symlink(mutation_target, unlink_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelUnlink("/savedata0/utimes-unlink-alias") == OK &&
+              !std::filesystem::exists(unlink_alias) &&
+              std::filesystem::is_regular_file(mutation_target),
+          "unlink removes the named symlink instead of its target");
+  }
+  const auto rename_alias = mount_root / "utimes-rename-alias";
+  const auto rename_destination = mount_root / "utimes-rename-destination";
+  std::filesystem::create_symlink(mutation_target, rename_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelRename("/savedata0/utimes-rename-alias",
+                                   "/savedata0/utimes-rename-destination") == OK &&
+              !std::filesystem::exists(rename_alias) &&
+              std::filesystem::is_symlink(rename_destination) &&
+              std::filesystem::is_regular_file(mutation_target),
+          "rename moves the named symlink instead of its target");
+    std::filesystem::remove(rename_destination, link_error);
+  }
+  const auto rmdir_target = mount_root / "utimes-rmdir-target";
+  std::filesystem::create_directories(rmdir_target);
+  const auto rmdir_alias = mount_root / "utimes-rmdir-alias";
+  std::filesystem::create_directory_symlink(rmdir_target, rmdir_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelRmdir("/savedata0/utimes-rmdir-alias") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOTDIR &&
+              std::filesystem::is_symlink(rmdir_alias) &&
+              std::filesystem::is_directory(rmdir_target),
+          "rmdir rejects a symlink to an empty directory");
+    std::filesystem::remove(rmdir_alias, link_error);
+  }
+  std::filesystem::remove(rmdir_target, link_error);
+  Check(Common::File::DeleteFile(mutation_target), "remove symlink mutation fixtures");
 #endif
   Check(Common::File::DeleteFile(outside), "remove outside utimes fixture");
 
@@ -1681,7 +1725,8 @@ void CheckMountRoot(const std::filesystem::path &root) {
   outer_file.Close();
   FileSystem::Mount(outer_host, "/outer");
   FileSystem::Mount(nested_host, "/outer/nested");
-  Check(FileSystem::GetRealFilename("/outer/nested/../file") == outer_host / "file",
+  Check(FileSystem::GetRealFilename("/outer/nested/../file") == outer_host / "file" &&
+            FileSystem::GetRealFilename("/outer/nested/./../file") == outer_host / "file",
         "canceled nested mount root does not require an outer host directory");
   FileSystem::Umount("/outer/nested");
   FileSystem::Umount("/outer");
