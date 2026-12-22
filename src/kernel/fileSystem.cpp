@@ -634,11 +634,19 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	const MountPair*          current_mount = nullptr;
 	std::filesystem::path     current_host;
 	std::vector<std::string>  virtual_prefix;
-	const bool directory_qualified = GuestPathRequiresDirectory(mounted_name);
+	const bool                directory_qualified = GuestPathRequiresDirectory(mounted_name);
+	const MountPair*          root_mount          = nullptr;
+	for (const auto& mount: m_mount_pairs) {
+		if (mount.point == "/") {
+			root_mount = &mount;
+			break;
+		}
+	}
 
-	for (size_t i = 0; i < raw_components.size(); ++i) {
+	for (size_t i = 0; i < raw_components.size();) {
 		const auto component = raw_components[i];
 		if (component == ".") {
+			++i;
 			continue;
 		}
 		if (component == "..") {
@@ -646,6 +654,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				if (!virtual_prefix.empty()) {
 					virtual_prefix.pop_back();
 				}
+				++i;
 				continue;
 			}
 			const auto info = Common::File::GetInfo(current_host);
@@ -678,6 +687,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				}
 				current_host = parent;
 			}
+			++i;
 			continue;
 		}
 
@@ -688,8 +698,14 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				enclosing_stack.push_back({nullptr, std::move(virtual_prefix), {}});
 				current_mount = mount;
 				current_host  = mount->dir;
+				++i;
+			} else if (root_mount != nullptr) {
+				enclosing_stack.push_back({nullptr, std::move(virtual_prefix), {}});
+				current_mount = root_mount;
+				current_host  = root_mount->dir;
 			} else if (guest_path_is_prefix_of_mount(candidate)) {
 				virtual_prefix = std::move(candidate);
+				++i;
 			} else {
 				return {};
 			}
@@ -715,11 +731,13 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			enclosing_stack.push_back({current_mount, {}, current_host});
 			current_mount = nested_mount;
 			current_host  = nested_mount->dir;
+			++i;
 			continue;
 		}
 
 		if (Common::IsArchivePath(current_mount->dir)) {
 			current_host /= Common::PathFromUtf8(std::string(component));
+			++i;
 			continue;
 		}
 
@@ -760,6 +778,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		} else {
 			current_host = resolved;
 		}
+		++i;
 	}
 
 	if (current_mount == nullptr) {
@@ -1998,14 +2017,35 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 		errno  = WindowsErrorToErrno(::GetLastError());
 		result = -1;
 	} else {
-		if (times == nullptr) {
-			// A null pointer leaves a time unchanged, so pass the current time explicitly.
-			::GetSystemTimeAsFileTime(&access);
-			modified = access;
-		}
-		if (!::SetFileTime(handle, nullptr, &access, &modified)) {
-			errno  = WindowsErrorToErrno(::GetLastError());
+		std::vector<wchar_t> final_buffer(32768);
+		const auto           final_length = ::GetFinalPathNameByHandleW(
+		    handle, final_buffer.data(), static_cast<DWORD>(final_buffer.size()),
+		    FILE_NAME_NORMALIZED);
+		if (final_length == 0 || final_length >= final_buffer.size()) {
+			errno  = final_length == 0 ? WindowsErrorToErrno(::GetLastError()) : ENAMETOOLONG;
 			result = -1;
+		} else {
+			std::wstring final_path(final_buffer.data(), final_length);
+			if (final_path.starts_with(L"\\\\?\\UNC\\")) {
+				final_path = L"\\\\" + final_path.substr(8);
+			} else if (final_path.starts_with(L"\\\\?\\")) {
+				final_path = final_path.substr(4);
+			}
+			if (!IsHostPathWithinMount(std::filesystem::path(final_path), mount_root)) {
+				errno  = WindowsErrorToErrno(ERROR_FILE_NOT_FOUND);
+				result = -1;
+			} else {
+				if (times == nullptr) {
+					// A null pointer leaves a time unchanged, so pass the current time
+					// explicitly.
+					::GetSystemTimeAsFileTime(&access);
+					modified = access;
+				}
+				if (!::SetFileTime(handle, nullptr, &access, &modified)) {
+					errno  = WindowsErrorToErrno(::GetLastError());
+					result = -1;
+				}
+			}
 		}
 		::CloseHandle(handle);
 	}
@@ -2015,6 +2055,10 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 	int fd = ::open(real_name.c_str(), O_WRONLY | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0 && (errno == EACCES || errno == EISDIR || errno == EPERM)) {
 		fd = ::open(real_name.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	}
+	if (fd < 0 && errno == EACCES) {
+		// Event-only descriptors do not require data access permission.
+		fd = ::open(real_name.c_str(), O_EVTONLY | O_CLOEXEC);
 	}
 #else
 	const int fd = ::open(real_name.c_str(), O_PATH | O_CLOEXEC);

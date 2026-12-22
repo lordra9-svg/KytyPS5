@@ -35,23 +35,26 @@ inline int64_t SysFileTimeToNs(const SysFileTimeStruct& f) {
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 
 inline int64_t SysFileTimeToNs(const SysFileTimeStruct& f) {
-#if defined(__SIZEOF_INT128__)
-	const __int128 value =
-	    static_cast<__int128>(f.time) * 1000000000 + static_cast<__int128>(f.nanos);
-	if (value < INT64_MIN) {
+	constexpr uint64_t NanosPerSecond = 1000000000ull;
+	const auto         seconds        = static_cast<int64_t>(f.time);
+	const auto         nanos          = static_cast<uint64_t>(f.nanos);
+	if (seconds >= 0) {
+		const auto limit = static_cast<uint64_t>(INT64_MAX) - nanos;
+		if (static_cast<uint64_t>(seconds) > limit / NanosPerSecond) {
+			return INT64_MAX;
+		}
+		return static_cast<int64_t>(static_cast<uint64_t>(seconds) * NanosPerSecond + nanos);
+	}
+	const auto magnitude = uint64_t {0} - static_cast<uint64_t>(seconds);
+	const auto limit     = (uint64_t {1} << 63u) + nanos;
+	if (magnitude > limit / NanosPerSecond) {
 		return INT64_MIN;
 	}
-	if (value > INT64_MAX) {
-		return INT64_MAX;
+	const auto amount = magnitude * NanosPerSecond - nanos;
+	if (amount == (uint64_t {1} << 63u)) {
+		return INT64_MIN;
 	}
-	return static_cast<int64_t>(value);
-#else
-	const int64_t seconds = static_cast<int64_t>(f.time);
-	if (seconds > INT64_MAX / 1000000000 || seconds < INT64_MIN / 1000000000) {
-		return seconds > 0 ? INT64_MAX : INT64_MIN;
-	}
-	return seconds * 1000000000 + f.nanos;
-#endif
+	return -static_cast<int64_t>(amount);
 }
 
 #endif

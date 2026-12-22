@@ -1778,6 +1778,18 @@ void CheckMountRoot(const std::filesystem::path &root) {
   }
 #endif
 
+  const auto root_mount_host = root / "root-mount-host";
+  std::filesystem::create_directories(root_mount_host / "dir");
+  Common::File root_mount_file;
+  Check(root_mount_file.Create(root_mount_host / "dir" / "file"),
+        "create root mount fixture");
+  root_mount_file.Close();
+  FileSystem::Mount(root_mount_host, "/");
+  Check(FileSystem::GetRealFilename("/dir/file") == root_mount_host / "dir" / "file" &&
+            FileSystem::GetRealFilename("/app0/rpf.cache") == root / "rpf.cache",
+        "root mount serves descendants while nested mounts take precedence");
+  FileSystem::Umount("/");
+
   const auto outer_host = root / "nested-mount-outer";
   const auto nested_host = root / "nested-mount-inner";
   std::filesystem::create_directories(outer_host);
