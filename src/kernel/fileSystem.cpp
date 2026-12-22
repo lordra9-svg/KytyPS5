@@ -634,6 +634,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	const MountPair*          current_mount = nullptr;
 	std::filesystem::path     current_host;
 	std::vector<std::string>  virtual_prefix;
+	const bool directory_qualified = GuestPathRequiresDirectory(mounted_name);
 
 	for (size_t i = 0; i < raw_components.size(); ++i) {
 		const auto component = raw_components[i];
@@ -751,6 +752,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				                   ? current_mount->dir
 				                   : current_mount->dir / target_relative;
 			} else {
+				if (directory_qualified) {
+					return {};
+				}
 				current_host = resolved;
 			}
 		} else {
@@ -1808,16 +1812,19 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	bool read_only      = false;
-	auto real_file_name =
-	    g_mount_points->ResolvePath(path, &read_only, false, nullptr, false);
+	bool                  read_only = false;
+	std::filesystem::path mount_root;
+	auto                  real_file_name =
+	    g_mount_points->ResolvePath(path, &read_only, false, &mount_root, false);
 	if (read_only) {
 		return KERNEL_ERROR_EROFS;
 	}
 
+	const bool      is_mount_root = !mount_root.empty() && real_file_name == mount_root;
 	std::error_code link_error;
 	const auto      link_status = std::filesystem::symlink_status(real_file_name, link_error);
-	const bool      is_link     = !link_error && std::filesystem::is_symlink(link_status);
+	const bool      is_link =
+	    !is_mount_root && !link_error && std::filesystem::is_symlink(link_status);
 
 	const auto info = Common::File::GetInfo(real_file_name);
 	if (!info && !is_link) {

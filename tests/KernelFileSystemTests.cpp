@@ -1195,6 +1195,11 @@ void TestUtimes() {
   const auto rmdir_alias = mount_root / "utimes-rmdir-alias";
   std::filesystem::create_directory_symlink(rmdir_target, rmdir_alias, link_error);
   if (!link_error) {
+    Check(FileSystem::KernelUnlink("/savedata0/utimes-rmdir-alias/") != OK &&
+              FileSystem::KernelUnlink("/savedata0/utimes-rmdir-alias/.") != OK &&
+              std::filesystem::is_symlink(rmdir_alias) &&
+              std::filesystem::is_directory(rmdir_target),
+          "unlink rejects directory-qualified symlink paths");
     Check(FileSystem::KernelRmdir("/savedata0/utimes-rmdir-alias") ==
                 Libs::LibKernel::KERNEL_ERROR_ENOTDIR &&
               std::filesystem::is_symlink(rmdir_alias) &&
@@ -1759,6 +1764,17 @@ void CheckMountRoot(const std::filesystem::path &root) {
           "symlink parent traversal stays within the resolved mount");
     FileSystem::Umount("/b");
     FileSystem::Umount("/a");
+  }
+  const auto backing_target = root / "backing-mount-target";
+  std::filesystem::create_directories(backing_target);
+  const auto backing_link = root / "backing-mount-link";
+  std::filesystem::create_directory_symlink(backing_target, backing_link, alias_link_error);
+  if (!alias_link_error) {
+    FileSystem::Mount(backing_link, "/backing");
+    Check(FileSystem::KernelUnlink("/backing") == Libs::LibKernel::KERNEL_ERROR_EPERM &&
+              std::filesystem::is_symlink(backing_link),
+          "unlink refuses the mount's backing directory symlink");
+    FileSystem::Umount("/backing");
   }
 #endif
 
