@@ -1179,6 +1179,25 @@ void TestUtimes() {
             !std::filesystem::exists(replace_destination.string() + ".kyty-rename-0"),
         "rename replaces an existing destination and removes its backup");
   Check(Common::File::DeleteFile(replace_destination), "remove rename replacement fixture");
+  const auto long_source = mount_root / std::string(255, 's');
+  const auto long_destination = mount_root / std::string(255, 'd');
+  Common::File long_source_file;
+  Common::File long_destination_file;
+  Check(long_source_file.Create(long_source) && long_destination_file.Create(long_destination),
+        "create long-name rename replacement fixtures");
+  long_source_file.Close();
+  long_destination_file.Close();
+  const std::string long_source_guest = "/savedata0/" + long_source.filename().string();
+  const std::string long_destination_guest =
+      "/savedata0/" + long_destination.filename().string();
+  Check(FileSystem::KernelRename(long_source_guest.c_str(),
+                                 long_destination_guest.c_str()) == OK &&
+            std::filesystem::symlink_status(long_source).type() ==
+                std::filesystem::file_type::not_found &&
+            std::filesystem::is_regular_file(long_destination) &&
+            !std::filesystem::exists(mount_root / ".kyty-rename-0"),
+        "rename replaces a maximum-length destination using a short backup name");
+  Check(Common::File::DeleteFile(long_destination), "remove long-name rename fixture");
   const auto unlink_alias = mount_root / "utimes-unlink-alias";
   std::filesystem::create_symlink(mutation_target, unlink_alias, link_error);
   if (!link_error) {

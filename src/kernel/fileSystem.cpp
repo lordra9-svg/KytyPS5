@@ -1943,8 +1943,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	if (to_is_link || Common::File::IsFileExisting(real_to)) {
 		for (uint64_t attempt = 0;; ++attempt) {
 			backup = real_to.parent_path() /
-			         (real_to.filename().string() + ".kyty-rename-" +
-			          std::to_string(attempt));
+			         (".kyty-rename-" + std::to_string(attempt));
 			std::error_code backup_error;
 			const auto      backup_status = std::filesystem::symlink_status(backup, backup_error);
 			if (backup_error || backup_status.type() == std::filesystem::file_type::not_found) {
