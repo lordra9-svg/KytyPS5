@@ -1846,6 +1846,22 @@ void CheckMountRoot(const std::filesystem::path &root) {
     FileSystem::Umount("/outer/sub/nested");
     FileSystem::Umount("/outer");
 
+    const auto case_mount_a = root / "case-mount-a";
+    const auto case_mount_b = root / "case-mount-b";
+    std::filesystem::create_directories(case_mount_a / "sub" / "nested");
+    std::filesystem::create_directories(case_mount_b);
+    Common::File case_a_file;
+    Check(case_a_file.Create(case_mount_a / "sub" / "nested" / "file"),
+          "create case-variant mount fixture");
+    case_a_file.Close();
+    FileSystem::Mount(case_mount_a, "/caseouter");
+    FileSystem::Mount(case_mount_b, "/caseouter/sub/nested");
+    Check(FileSystem::GetRealFilename("/caseouter/Sub/nested/file") ==
+              case_mount_a / "sub" / "nested" / "file",
+          "case-variant guest components keep the guest mount spelling");
+    FileSystem::Umount("/caseouter/sub/nested");
+    FileSystem::Umount("/caseouter");
+
     FileSystem::Mount(backing_link / "", "/backing");
     Check(FileSystem::KernelUnlink("/backing") == Libs::LibKernel::KERNEL_ERROR_EPERM &&
               FileSystem::KernelUnlink("/backing/child/..") ==

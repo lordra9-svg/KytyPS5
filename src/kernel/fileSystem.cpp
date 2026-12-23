@@ -53,6 +53,7 @@ LIB_NAME("libkernel", "libkernel");
 
 using Descriptors::DESCRIPTOR_MIN;
 constexpr uint64_t DIR_BLOCK_SIZE = 512;
+static std::mutex  g_file_mutation_mutex;
 
 enum class SpecialFile {
 	None,
@@ -638,6 +639,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		std::vector<std::string> virtual_prefix;
 		std::filesystem::path    host;
 		bool                     via_symlink = false;
+		std::vector<std::string> guest_components;
 	};
 	std::vector<SavedContext> enclosing_stack;
 	const MountPair*          root_mount = nullptr;
@@ -651,6 +653,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	std::filesystem::path    current_host =
 	    root_mount != nullptr ? root_mount->dir : std::filesystem::path {};
 	std::vector<std::string> virtual_prefix;
+	std::vector<std::string> guest_components;
 	bool                     via_symlink = false;
 	const bool               directory_qualified = GuestPathRequiresDirectory(mounted_name);
 
@@ -665,6 +668,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				if (!virtual_prefix.empty()) {
 					virtual_prefix.pop_back();
 				}
+				guest_components = virtual_prefix;
 				++i;
 				continue;
 			}
@@ -690,10 +694,11 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				} else {
 					auto saved = std::move(enclosing_stack.back());
 					enclosing_stack.pop_back();
-					current_mount  = saved.mount;
-					current_host   = std::move(saved.host);
-					virtual_prefix = std::move(saved.virtual_prefix);
-					via_symlink    = saved.via_symlink;
+					current_mount       = saved.mount;
+					current_host        = std::move(saved.host);
+					virtual_prefix      = std::move(saved.virtual_prefix);
+					via_symlink         = saved.via_symlink;
+					guest_components    = std::move(saved.guest_components);
 				}
 			} else {
 				const auto parent = current_host.parent_path();
@@ -701,6 +706,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 					return {};
 				}
 				current_host = parent;
+				if (!guest_components.empty()) {
+					guest_components.pop_back();
+				}
 			}
 			++i;
 			continue;
@@ -711,19 +719,23 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			candidate.emplace_back(component);
 			if (const auto* mount = find_mount(candidate); mount != nullptr) {
 				enclosing_stack.push_back(
-				    {nullptr, std::move(virtual_prefix), {}, via_symlink});
-				current_mount = mount;
-				current_host  = mount->dir;
-				via_symlink   = false;
+				    {nullptr, virtual_prefix, {}, via_symlink, guest_components});
+				current_mount    = mount;
+				current_host     = mount->dir;
+				via_symlink      = false;
+				virtual_prefix.clear();
+				guest_components = std::move(candidate);
 				++i;
 			} else if (root_mount != nullptr) {
 				enclosing_stack.push_back(
-				    {nullptr, std::move(virtual_prefix), {}, via_symlink});
+				    {nullptr, virtual_prefix, {}, via_symlink, guest_components});
 				current_mount = root_mount;
 				current_host  = root_mount->dir;
 				via_symlink   = false;
+				virtual_prefix.clear();
 			} else if (guest_path_is_prefix_of_mount(candidate)) {
-				virtual_prefix = std::move(candidate);
+				virtual_prefix = candidate;
+				guest_components = std::move(candidate);
 				++i;
 			} else {
 				return {};
@@ -731,10 +743,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			continue;
 		}
 
-		std::string guest_point = current_mount->point;
-		const auto  relative    = current_host.lexically_relative(current_mount->dir);
-		if (!relative.empty() && relative != ".") {
-			guest_point += Common::PathToGenericString(relative);
+		std::string guest_point = "/";
+		for (const auto& guest_component: guest_components) {
+			guest_point += guest_component;
 			guest_point.push_back('/');
 		}
 		guest_point.append(component);
@@ -747,16 +758,19 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			}
 		}
 		if (nested_mount != nullptr && !via_symlink) {
-			enclosing_stack.push_back({current_mount, {}, current_host, via_symlink});
+			enclosing_stack.push_back(
+			    {current_mount, {}, current_host, via_symlink, guest_components});
 			current_mount = nested_mount;
 			current_host  = nested_mount->dir;
 			via_symlink   = false;
+			guest_components.emplace_back(component);
 			++i;
 			continue;
 		}
 
 		if (Common::IsArchivePath(current_mount->dir)) {
 			current_host /= Common::PathFromUtf8(std::string(component));
+			guest_components.emplace_back(component);
 			++i;
 			continue;
 		}
@@ -799,6 +813,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		} else {
 			current_host = resolved;
 		}
+		guest_components.emplace_back(component);
 		++i;
 	}
 
@@ -1866,6 +1881,8 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 		return KERNEL_ERROR_EROFS;
 	}
 
+	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
+
 	const bool      is_mount_root =
 	    !mount_root.empty() &&
 	    StripTrailingSeparators(real_file_name) == StripTrailingSeparators(mount_root);
@@ -1931,6 +1948,9 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		return KERNEL_ERROR_EBUSY;
 	}
 
+	// Serialize guest filesystem mutations and destination backup through cleanup.
+	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
+
 	std::error_code from_error;
 	const bool      from_is_link =
 	    !real_from.empty() &&
@@ -1940,8 +1960,10 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	}
 
 	std::error_code to_error;
-	const auto      to_status = std::filesystem::symlink_status(real_to, to_error);
-	const bool      to_is_link = !to_error && std::filesystem::is_symlink(to_status);
+	const auto      to_status    = std::filesystem::symlink_status(real_to, to_error);
+	const bool      to_is_link   = !to_error && std::filesystem::is_symlink(to_status);
+	const bool      to_is_regular =
+	    !to_error && to_status.type() == std::filesystem::file_type::regular;
 	std::error_code equivalent_error;
 	const bool      same_file =
 	    !from_is_link && !to_is_link &&
@@ -1952,13 +1974,9 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 
 	Common::File::CreateDirectories(real_to.parent_path());
 
-	// Serialize destination backup, replacement, restoration, and cleanup.
-	static std::mutex          rename_mutex;
-	std::lock_guard<std::mutex> rename_lock(rename_mutex);
-
 	std::filesystem::path backup;
 	bool                  backup_created = false;
-	if (to_is_link || Common::File::IsFileExisting(real_to)) {
+	if (to_is_link || to_is_regular) {
 		for (uint64_t attempt = 0;; ++attempt) {
 			backup = real_to.parent_path() /
 			         (".kyty-rename-" + std::to_string(attempt));
@@ -2275,6 +2293,8 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 		return KERNEL_ERROR_ENOENT;
 	}
 
+	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
+
 	std::error_code link_error;
 	if (std::filesystem::is_symlink(std::filesystem::symlink_status(real_name, link_error))) {
 		return KERNEL_ERROR_EEXIST;
@@ -2327,6 +2347,8 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 	if (read_only) {
 		return KERNEL_ERROR_EROFS;
 	}
+
+	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
 
 	std::error_code link_error;
 	if (std::filesystem::is_symlink(std::filesystem::symlink_status(real_name, link_error))) {
