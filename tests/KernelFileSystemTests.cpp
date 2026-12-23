@@ -1786,16 +1786,24 @@ void CheckMountRoot(const std::filesystem::path &root) {
   Check(root_mount_file.Create(root_mount_host / "dir" / "file"),
         "create root mount fixture");
   root_mount_file.Close();
+  SetUnixWriteTime(root_mount_host, 1700000000123456700);
   FileSystem::Mount(root_mount_host, "/");
   const int root_fd = FileSystem::KernelOpen("/", 0x00020000, 0);
   const int root_dot_fd = FileSystem::KernelOpen("/.", 0x00020000, 0);
+  FileSystem::FileStat root_stat {};
   Check(FileSystem::GetRealFilename("/") == root_mount_host &&
             FileSystem::GetRealFilename("/dir/file") == root_mount_host / "dir" / "file" &&
             FileSystem::GetRealFilename("/app0/rpf.cache") == root / "rpf.cache" &&
             root_fd >= 3 && FileSystem::KernelClose(root_fd) == OK && root_dot_fd >= 3 &&
-            FileSystem::KernelClose(root_dot_fd) == OK,
-        "root mount serves descendants and the bare root while nested mounts take precedence");
+            FileSystem::KernelClose(root_dot_fd) == OK &&
+            FileSystem::KernelStat("/", &root_stat) == OK &&
+            root_stat.st_mtim.tv_sec == 1700000000 && root_stat.st_mtim.tv_nsec == 123456700,
+        "root mount serves descendants, the bare root, and root metadata");
   FileSystem::Umount("/");
+  FileSystem::FileStat fallback_stat {};
+  Check(FileSystem::KernelStat("/", &fallback_stat) == OK &&
+            fallback_stat.st_mtim.tv_sec == 0,
+        "unmounted guest root keeps synthetic metadata");
 
   const auto outer_host = root / "nested-mount-outer";
   const auto nested_host = root / "nested-mount-inner";
