@@ -28,6 +28,7 @@ namespace Common {
 
 struct File::FilePrivate {
 	sys_file_t*                  f;
+	sys_file_t*                  archive_host = nullptr;
 	std::unique_ptr<ArchiveFile> archive;
 };
 
@@ -93,9 +94,16 @@ bool File::OpenDirectory(const std::filesystem::path& name) {
 
 	m_file_name = name;
 	if (IsArchivePath(name)) {
-		// A mounted archive has no host directory handle; its times come from the archive.
 		const auto info = GetArchiveInfo(name);
-		return info && !info->is_file;
+		if (!info || info->is_file) {
+			return false;
+		}
+		if (m_p->archive_host != nullptr) {
+			SysFileClose(m_p->archive_host);
+			m_p->archive_host = nullptr;
+		}
+		m_p->archive_host = SysFileOpenR(GetArchiveHostPath(name));
+		return m_p->archive_host != nullptr;
 	}
 	m_p->f = SysFileOpenDir(name);
 	return m_p->f != nullptr;
@@ -103,6 +111,10 @@ bool File::OpenDirectory(const std::filesystem::path& name) {
 
 void File::Close() {
 	m_p->archive.reset();
+	if (m_p->archive_host != nullptr) {
+		SysFileClose(m_p->archive_host);
+		m_p->archive_host = nullptr;
+	}
 	if (m_p->f != nullptr) {
 		SysFileClose(m_p->f);
 		m_p->f = nullptr;
@@ -162,6 +174,9 @@ std::optional<File::Times> File::GetTimes(const std::filesystem::path& name) {
 }
 
 std::optional<File::Times> File::GetTimes() const {
+	if (m_p->archive_host != nullptr) {
+		return QueryTimes(*m_p->archive_host);
+	}
 	if (IsArchivePath(m_file_name)) {
 		return GetTimes(m_file_name);
 	}

@@ -637,6 +637,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		const MountPair*         mount = nullptr;
 		std::vector<std::string> virtual_prefix;
 		std::filesystem::path    host;
+		bool                     via_symlink = false;
 	};
 	std::vector<SavedContext> enclosing_stack;
 	const MountPair*          root_mount = nullptr;
@@ -650,6 +651,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	std::filesystem::path    current_host =
 	    root_mount != nullptr ? root_mount->dir : std::filesystem::path {};
 	std::vector<std::string> virtual_prefix;
+	bool                     via_symlink = false;
 	const bool               directory_qualified = GuestPathRequiresDirectory(mounted_name);
 
 	for (size_t i = 0; i < raw_components.size();) {
@@ -691,6 +693,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 					current_mount  = saved.mount;
 					current_host   = std::move(saved.host);
 					virtual_prefix = std::move(saved.virtual_prefix);
+					via_symlink    = saved.via_symlink;
 				}
 			} else {
 				const auto parent = current_host.parent_path();
@@ -707,14 +710,18 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			std::vector<std::string> candidate = virtual_prefix;
 			candidate.emplace_back(component);
 			if (const auto* mount = find_mount(candidate); mount != nullptr) {
-				enclosing_stack.push_back({nullptr, std::move(virtual_prefix), {}});
+				enclosing_stack.push_back(
+				    {nullptr, std::move(virtual_prefix), {}, via_symlink});
 				current_mount = mount;
 				current_host  = mount->dir;
+				via_symlink   = false;
 				++i;
 			} else if (root_mount != nullptr) {
-				enclosing_stack.push_back({nullptr, std::move(virtual_prefix), {}});
+				enclosing_stack.push_back(
+				    {nullptr, std::move(virtual_prefix), {}, via_symlink});
 				current_mount = root_mount;
 				current_host  = root_mount->dir;
+				via_symlink   = false;
 			} else if (guest_path_is_prefix_of_mount(candidate)) {
 				virtual_prefix = std::move(candidate);
 				++i;
@@ -739,10 +746,11 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				break;
 			}
 		}
-		if (nested_mount != nullptr) {
-			enclosing_stack.push_back({current_mount, {}, current_host});
+		if (nested_mount != nullptr && !via_symlink) {
+			enclosing_stack.push_back({current_mount, {}, current_host, via_symlink});
 			current_mount = nested_mount;
 			current_host  = nested_mount->dir;
+			via_symlink   = false;
 			++i;
 			continue;
 		}
@@ -781,6 +789,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				current_host = target_relative == "."
 				                   ? current_mount->dir
 				                   : current_mount->dir / target_relative;
+				via_symlink = true;
 			} else {
 				if (directory_qualified && !allow_missing_directory) {
 					return {};
@@ -1694,8 +1703,10 @@ int KYTY_SYSV_ABI KernelFstat(int d, FileStat* sb) {
 		SetStatSize(&stat, size, false);
 	} else {
 		file->mutex.Lock();
-		times = file->f.IsInvalid() ? Common::File::GetTimes(file->real_name)
-		                            : file->f.GetTimes();
+		times = file->f.GetTimes();
+		if (!times) {
+			times = Common::File::GetTimes(file->real_name);
+		}
 		file->mutex.Unlock();
 
 		SetStatSize(&stat, file->dirents.size(), true);

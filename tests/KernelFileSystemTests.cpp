@@ -1825,6 +1825,27 @@ void CheckMountRoot(const std::filesystem::path &root) {
   const auto backing_link = root / "backing-mount-link";
   std::filesystem::create_directory_symlink(backing_target, backing_link, alias_link_error);
   if (!alias_link_error) {
+    const auto nested_alias_a = root / "nested-alias-a";
+    const auto nested_alias_b = root / "nested-alias-b";
+    std::filesystem::create_directories(nested_alias_a / "sub" / "nested");
+    std::filesystem::create_directories(nested_alias_b);
+    Common::File nested_a_file;
+    Check(nested_a_file.Create(nested_alias_a / "sub" / "nested" / "file"),
+          "create nested alias mount fixture");
+    nested_a_file.Close();
+    std::filesystem::create_directory_symlink("sub", nested_alias_a / "parent", alias_link_error);
+    std::filesystem::create_directory_symlink("sub/nested", nested_alias_a / "direct",
+                                              alias_link_error);
+    FileSystem::Mount(nested_alias_a, "/outer");
+    FileSystem::Mount(nested_alias_b, "/outer/sub/nested");
+    Check(FileSystem::GetRealFilename("/outer/parent/nested/file") ==
+                nested_alias_a / "sub" / "nested" / "file" &&
+              FileSystem::GetRealFilename("/outer/direct/file") ==
+                  nested_alias_a / "sub" / "nested" / "file",
+          "symlinks into nested mount paths stay in the source mount consistently");
+    FileSystem::Umount("/outer/sub/nested");
+    FileSystem::Umount("/outer");
+
     FileSystem::Mount(backing_link / "", "/backing");
     Check(FileSystem::KernelUnlink("/backing") == Libs::LibKernel::KERNEL_ERROR_EPERM &&
               FileSystem::KernelUnlink("/backing/child/..") ==
@@ -2100,6 +2121,29 @@ void CheckArchiveMount(const std::filesystem::path &root) {
   Check(!missing_archive_directory.OpenDirectory(archive_root / "missing") &&
             !file_archive_directory.OpenDirectory(archive_root / "assets/subdir/data.bin"),
         "archive directory open validates directory metadata");
+#ifndef _WIN32
+  const auto handle_archive = root / "archive-handle.zar";
+  std::error_code handle_error;
+  std::filesystem::copy_file(archive, handle_archive, handle_error);
+  if (!handle_error) {
+    const auto handle_archive_root = Common::MakeArchivePath(handle_archive);
+    Common::File archive_handle_dir;
+    Check(archive_handle_dir.OpenDirectory(handle_archive_root),
+          "open archive directory handle fixture");
+    const auto handle_times_before = archive_handle_dir.GetTimes();
+    const auto moved_archive = root / "archive-handle.zar.moved";
+    std::filesystem::rename(handle_archive, moved_archive, handle_error);
+    if (!handle_error) {
+      const auto handle_times_after = archive_handle_dir.GetTimes();
+      Check(handle_times_before && handle_times_after &&
+                handle_times_before->write_ns == handle_times_after->write_ns &&
+                handle_times_before->access_ns == handle_times_after->access_ns,
+            "archive directory times use the retained host archive handle");
+      std::filesystem::rename(moved_archive, handle_archive, handle_error);
+    }
+    std::filesystem::remove(handle_archive, handle_error);
+  }
+#endif
   const int directory = FileSystem::KernelOpen("/app0/", 0x00020000, 0);
   Check(directory >= 3, "open mounted archive directory");
   std::array<char, 512> block{};
