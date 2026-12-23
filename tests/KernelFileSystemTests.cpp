@@ -1827,6 +1827,9 @@ void CheckMountRoot(const std::filesystem::path &root) {
   if (!alias_link_error) {
     FileSystem::Mount(backing_link / "", "/backing");
     Check(FileSystem::KernelUnlink("/backing") == Libs::LibKernel::KERNEL_ERROR_EPERM &&
+              FileSystem::KernelUnlink("/backing/child/..") ==
+                  Libs::LibKernel::KERNEL_ERROR_EPERM &&
+              FileSystem::KernelUnlink("/backing/.") == Libs::LibKernel::KERNEL_ERROR_EPERM &&
               FileSystem::KernelRename("/backing", "/app0/backing-moved") ==
                   Libs::LibKernel::KERNEL_ERROR_EBUSY &&
               FileSystem::KernelRename("/app0/rpf.cache", "/backing") ==

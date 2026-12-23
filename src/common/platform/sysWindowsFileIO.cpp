@@ -81,6 +81,12 @@ sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name) {
 	if (handle == INVALID_HANDLE_VALUE) {
 		return nullptr;
 	}
+	BY_HANDLE_FILE_INFORMATION info {};
+	if (!GetFileInformationByHandle(handle, &info) ||
+	    (info.dwFileAttributes & static_cast<DWORD>(FILE_ATTRIBUTE_DIRECTORY)) == 0u) {
+		CloseHandle(handle);
+		return nullptr;
+	}
 	return new sys_file_t {handle};
 }
 

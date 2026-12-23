@@ -1855,7 +1855,9 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 		return KERNEL_ERROR_EROFS;
 	}
 
-	const bool      is_mount_root = !mount_root.empty() && real_file_name == mount_root;
+	const bool      is_mount_root =
+	    !mount_root.empty() &&
+	    StripTrailingSeparators(real_file_name) == StripTrailingSeparators(mount_root);
 	std::error_code link_error;
 	const auto      link_status = std::filesystem::symlink_status(real_file_name, link_error);
 	const bool      is_link =
