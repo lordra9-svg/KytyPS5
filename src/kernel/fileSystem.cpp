@@ -631,17 +631,18 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		std::filesystem::path    host;
 	};
 	std::vector<SavedContext> enclosing_stack;
-	const MountPair*          current_mount = nullptr;
-	std::filesystem::path     current_host;
-	std::vector<std::string>  virtual_prefix;
-	const bool                directory_qualified = GuestPathRequiresDirectory(mounted_name);
-	const MountPair*          root_mount          = nullptr;
+	const MountPair*          root_mount = nullptr;
 	for (const auto& mount: m_mount_pairs) {
 		if (mount.point == "/") {
 			root_mount = &mount;
 			break;
 		}
 	}
+	const MountPair*         current_mount = root_mount;
+	std::filesystem::path    current_host =
+	    root_mount != nullptr ? root_mount->dir : std::filesystem::path {};
+	std::vector<std::string> virtual_prefix;
+	const bool               directory_qualified = GuestPathRequiresDirectory(mounted_name);
 
 	for (size_t i = 0; i < raw_components.size();) {
 		const auto component = raw_components[i];
@@ -673,13 +674,16 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			}
 			if (at_mount_root) {
 				if (enclosing_stack.empty()) {
-					return {};
+					if (current_mount != root_mount || root_mount == nullptr) {
+						return {};
+					}
+				} else {
+					auto saved = std::move(enclosing_stack.back());
+					enclosing_stack.pop_back();
+					current_mount  = saved.mount;
+					current_host   = std::move(saved.host);
+					virtual_prefix = std::move(saved.virtual_prefix);
 				}
-				auto saved = std::move(enclosing_stack.back());
-				enclosing_stack.pop_back();
-				current_mount  = saved.mount;
-				current_host   = std::move(saved.host);
-				virtual_prefix = std::move(saved.virtual_prefix);
 			} else {
 				const auto parent = current_host.parent_path();
 				if (parent.empty() || !IsHostPathWithinMount(parent, current_mount->dir)) {
@@ -770,7 +774,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				                   ? current_mount->dir
 				                   : current_mount->dir / target_relative;
 			} else {
-				if (directory_qualified) {
+				if (directory_qualified && !allow_missing_directory) {
 					return {};
 				}
 				current_host = resolved;

@@ -1195,11 +1195,13 @@ void TestUtimes() {
   const auto rmdir_alias = mount_root / "utimes-rmdir-alias";
   std::filesystem::create_directory_symlink(rmdir_target, rmdir_alias, link_error);
   if (!link_error) {
-    Check(FileSystem::KernelUnlink("/savedata0/utimes-rmdir-alias/") != OK &&
+    Check(FileSystem::KernelMkdir("/savedata0/utimes-rmdir-alias/", 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_EEXIST &&
+              FileSystem::KernelUnlink("/savedata0/utimes-rmdir-alias/") != OK &&
               FileSystem::KernelUnlink("/savedata0/utimes-rmdir-alias/.") != OK &&
               std::filesystem::is_symlink(rmdir_alias) &&
               std::filesystem::is_directory(rmdir_target),
-          "unlink rejects directory-qualified symlink paths");
+          "mkdir reports and unlink rejects directory-qualified symlink paths");
     Check(FileSystem::KernelRmdir("/savedata0/utimes-rmdir-alias") ==
                 Libs::LibKernel::KERNEL_ERROR_ENOTDIR &&
               std::filesystem::is_symlink(rmdir_alias) &&
@@ -1785,9 +1787,14 @@ void CheckMountRoot(const std::filesystem::path &root) {
         "create root mount fixture");
   root_mount_file.Close();
   FileSystem::Mount(root_mount_host, "/");
-  Check(FileSystem::GetRealFilename("/dir/file") == root_mount_host / "dir" / "file" &&
-            FileSystem::GetRealFilename("/app0/rpf.cache") == root / "rpf.cache",
-        "root mount serves descendants while nested mounts take precedence");
+  const int root_fd = FileSystem::KernelOpen("/", 0x00020000, 0);
+  const int root_dot_fd = FileSystem::KernelOpen("/.", 0x00020000, 0);
+  Check(FileSystem::GetRealFilename("/") == root_mount_host &&
+            FileSystem::GetRealFilename("/dir/file") == root_mount_host / "dir" / "file" &&
+            FileSystem::GetRealFilename("/app0/rpf.cache") == root / "rpf.cache" &&
+            root_fd >= 3 && FileSystem::KernelClose(root_fd) == OK && root_dot_fd >= 3 &&
+            FileSystem::KernelClose(root_dot_fd) == OK,
+        "root mount serves descendants and the bare root while nested mounts take precedence");
   FileSystem::Umount("/");
 
   const auto outer_host = root / "nested-mount-outer";
@@ -2017,6 +2024,11 @@ void CheckArchiveMount(const std::filesystem::path &root) {
             archive_directory.GetDirEntries().has_value() &&
             archive_directory.GetTimes().has_value(),
         "archive directory handle lists entries and reports times");
+  Common::File missing_archive_directory;
+  Common::File file_archive_directory;
+  Check(!missing_archive_directory.OpenDirectory(archive_root / "missing") &&
+            !file_archive_directory.OpenDirectory(archive_root / "assets/subdir/data.bin"),
+        "archive directory open validates directory metadata");
   const int directory = FileSystem::KernelOpen("/app0/", 0x00020000, 0);
   Check(directory >= 3, "open mounted archive directory");
   std::array<char, 512> block{};

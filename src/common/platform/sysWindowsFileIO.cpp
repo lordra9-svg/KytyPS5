@@ -224,7 +224,8 @@ bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
 	for (;;) {
 		if (GetFileInformationByHandleEx(f.handle, FileIdBothDirectoryInfo, buffer.data(),
 		                                 static_cast<DWORD>(buffer.size())) == 0) {
-			return GetLastError() == ERROR_NO_MORE_FILES;
+			const DWORD error = GetLastError();
+			return error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND;
 		}
 		for (std::size_t offset = 0;;) {
 			const auto* info = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer.data() + offset);

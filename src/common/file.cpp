@@ -94,7 +94,8 @@ bool File::OpenDirectory(const std::filesystem::path& name) {
 	m_file_name = name;
 	if (IsArchivePath(name)) {
 		// A mounted archive has no host directory handle; its times come from the archive.
-		return true;
+		const auto info = GetArchiveInfo(name);
+		return info && !info->is_file;
 	}
 	m_p->f = SysFileOpenDir(name);
 	return m_p->f != nullptr;
