@@ -1162,6 +1162,23 @@ void TestUtimes() {
   Common::File mutation_file;
   Check(mutation_file.Create(mutation_target), "create symlink mutation target fixture");
   mutation_file.Close();
+  const auto replace_source = mount_root / "utimes-replace-source";
+  const auto replace_destination = mount_root / "utimes-replace-destination";
+  Common::File replace_source_file;
+  Common::File replace_destination_file;
+  Check(replace_source_file.Create(replace_source) &&
+            replace_destination_file.Create(replace_destination),
+        "create rename replacement fixtures");
+  replace_source_file.Close();
+  replace_destination_file.Close();
+  Check(FileSystem::KernelRename("/savedata0/utimes-replace-source",
+                                 "/savedata0/utimes-replace-destination") == OK &&
+            std::filesystem::symlink_status(replace_source).type() ==
+                std::filesystem::file_type::not_found &&
+            std::filesystem::is_regular_file(replace_destination) &&
+            !std::filesystem::exists(replace_destination.string() + ".kyty-rename-0"),
+        "rename replaces an existing destination and removes its backup");
+  Check(Common::File::DeleteFile(replace_destination), "remove rename replacement fixture");
   const auto unlink_alias = mount_root / "utimes-unlink-alias";
   std::filesystem::create_symlink(mutation_target, unlink_alias, link_error);
   if (!link_error) {
@@ -1785,15 +1802,17 @@ void CheckMountRoot(const std::filesystem::path &root) {
     FileSystem::Umount("/a");
   }
   const auto backing_target = root / "backing-mount-target";
-  std::filesystem::create_directories(backing_target);
+  std::filesystem::create_directories(backing_target / "child");
   const auto backing_link = root / "backing-mount-link";
   std::filesystem::create_directory_symlink(backing_target, backing_link, alias_link_error);
   if (!alias_link_error) {
-    FileSystem::Mount(backing_link, "/backing");
+    FileSystem::Mount(backing_link / "", "/backing");
     Check(FileSystem::KernelUnlink("/backing") == Libs::LibKernel::KERNEL_ERROR_EPERM &&
               FileSystem::KernelRename("/backing", "/app0/backing-moved") ==
                   Libs::LibKernel::KERNEL_ERROR_EBUSY &&
               FileSystem::KernelRename("/app0/rpf.cache", "/backing") ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              FileSystem::KernelRename("/backing/child/..", "/app0/backing-moved") ==
                   Libs::LibKernel::KERNEL_ERROR_EBUSY &&
               std::filesystem::is_symlink(backing_link) &&
               std::filesystem::exists(root / "rpf.cache"),

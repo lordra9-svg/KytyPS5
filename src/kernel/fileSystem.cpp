@@ -535,6 +535,13 @@ static std::filesystem::path GetDescriptorHostPath(int fd) {
 }
 #endif
 
+static std::filesystem::path StripTrailingSeparators(std::filesystem::path path) {
+	while (path.filename().empty() && path.has_parent_path() && path != path.root_path()) {
+		path = path.parent_path();
+	}
+	return path;
+}
+
 static std::filesystem::path ResolveHostComponentPath(const std::filesystem::path& path) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	return path;
@@ -1903,8 +1910,10 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	if (from_read_only || to_read_only) {
 		return KERNEL_ERROR_EROFS;
 	}
-	if ((!real_from.empty() && real_from == from_root) ||
-	    (!real_to.empty() && real_to == to_root)) {
+	const auto normalized_from = StripTrailingSeparators(real_from);
+	const auto normalized_to   = StripTrailingSeparators(real_to);
+	if ((!real_from.empty() && normalized_from == StripTrailingSeparators(from_root)) ||
+	    (!real_to.empty() && normalized_to == StripTrailingSeparators(to_root))) {
 		return KERNEL_ERROR_EBUSY;
 	}
 
@@ -1915,21 +1924,51 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	if (real_to.empty() || (!from_is_link && !Common::File::IsFileExisting(real_from))) {
 		return KERNEL_ERROR_ENOENT;
 	}
-	if (real_from == real_to) {
+
+	std::error_code to_error;
+	const auto      to_status = std::filesystem::symlink_status(real_to, to_error);
+	const bool      to_is_link = !to_error && std::filesystem::is_symlink(to_status);
+	std::error_code equivalent_error;
+	const bool      same_file =
+	    !from_is_link && !to_is_link &&
+	    std::filesystem::equivalent(real_from, real_to, equivalent_error) && !equivalent_error;
+	if (normalized_from == normalized_to || same_file) {
 		return OK;
 	}
 
 	Common::File::CreateDirectories(real_to.parent_path());
 
-	std::error_code to_error;
-	const bool      to_is_link =
-	    std::filesystem::is_symlink(std::filesystem::symlink_status(real_to, to_error));
+	std::filesystem::path backup;
+	bool                  backup_created = false;
 	if (to_is_link || Common::File::IsFileExisting(real_to)) {
-		Common::File::DeleteFile(real_to);
+		for (uint64_t attempt = 0;; ++attempt) {
+			backup = real_to.parent_path() /
+			         (real_to.filename().string() + ".kyty-rename-" +
+			          std::to_string(attempt));
+			std::error_code backup_error;
+			const auto      backup_status = std::filesystem::symlink_status(backup, backup_error);
+			if (backup_error || backup_status.type() == std::filesystem::file_type::not_found) {
+				break;
+			}
+		}
+		if (!Common::File::RenameFile(real_to, backup)) {
+			return KERNEL_ERROR_EIO;
+		}
+		backup_created = true;
 	}
 
 	if (!Common::File::RenameFile(real_from, real_to)) {
+		if (backup_created) {
+			Common::File::RenameFile(backup, real_to);
+		}
 		return KERNEL_ERROR_EIO;
+	}
+	if (backup_created) {
+		std::error_code remove_error;
+		if (!std::filesystem::remove(backup, remove_error)) {
+			LOGF("\tKernelRename: failed to remove backup %s\n",
+			     Common::PathToString(backup).c_str());
+		}
 	}
 
 	LOGF("\tKernelRename: %s -> %s\n", from, to);
