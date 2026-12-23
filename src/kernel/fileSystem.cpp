@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string_view>
@@ -1937,6 +1938,10 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	}
 
 	Common::File::CreateDirectories(real_to.parent_path());
+
+	// Serialize destination backup, replacement, restoration, and cleanup.
+	static std::mutex          rename_mutex;
+	std::lock_guard<std::mutex> rename_lock(rename_mutex);
 
 	std::filesystem::path backup;
 	bool                  backup_created = false;
