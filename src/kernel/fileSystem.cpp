@@ -1852,6 +1852,15 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 	const auto      link_status = std::filesystem::symlink_status(real_file_name, link_error);
 	const bool      is_link =
 	    !is_mount_root && !link_error && std::filesystem::is_symlink(link_status);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (is_link) {
+		const DWORD attributes = ::GetFileAttributesW(real_file_name.wstring().c_str());
+		if (attributes != INVALID_FILE_ATTRIBUTES &&
+		    (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+			return KERNEL_ERROR_EPERM;
+		}
+	}
+#endif
 
 	const auto info = Common::File::GetInfo(real_file_name);
 	if (!info && !is_link) {
@@ -1892,13 +1901,20 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		return KERNEL_ERROR_EROFS;
 	}
 
-	if (real_to.empty() || !Common::File::IsFileExisting(real_from)) {
+	std::error_code from_error;
+	const bool      from_is_link =
+	    !real_from.empty() &&
+	    std::filesystem::is_symlink(std::filesystem::symlink_status(real_from, from_error));
+	if (real_to.empty() || (!from_is_link && !Common::File::IsFileExisting(real_from))) {
 		return KERNEL_ERROR_ENOENT;
 	}
 
 	Common::File::CreateDirectories(real_to.parent_path());
 
-	if (Common::File::IsFileExisting(real_to)) {
+	std::error_code to_error;
+	const bool      to_is_link =
+	    std::filesystem::is_symlink(std::filesystem::symlink_status(real_to, to_error));
+	if (to_is_link || Common::File::IsFileExisting(real_to)) {
 		Common::File::DeleteFile(real_to);
 	}
 

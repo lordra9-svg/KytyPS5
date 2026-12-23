@@ -1190,6 +1190,19 @@ void TestUtimes() {
           "rename moves the named symlink instead of its target");
     std::filesystem::remove(rename_destination, link_error);
   }
+  const auto dangling_alias = mount_root / "utimes-rename-dangling";
+  const auto dangling_destination = mount_root / "utimes-rename-dangling-destination";
+  std::filesystem::create_symlink(mount_root / "utimes-missing-target",
+                                  dangling_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelRename("/savedata0/utimes-rename-dangling",
+                                   "/savedata0/utimes-rename-dangling-destination") == OK &&
+              std::filesystem::symlink_status(dangling_alias).type() ==
+                  std::filesystem::file_type::not_found &&
+              std::filesystem::is_symlink(dangling_destination),
+          "rename moves a dangling source symlink as a directory entry");
+    std::filesystem::remove(dangling_destination, link_error);
+  }
   const auto rmdir_target = mount_root / "utimes-rmdir-target";
   std::filesystem::create_directories(rmdir_target);
   const auto rmdir_alias = mount_root / "utimes-rmdir-alias";
