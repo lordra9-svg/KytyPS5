@@ -1196,6 +1196,10 @@ void TestUtimes() {
                                   dangling_alias, link_error);
   if (!link_error) {
     Check(FileSystem::KernelRename("/savedata0/utimes-rename-dangling",
+                                   "/savedata0/utimes-rename-dangling") == OK &&
+              std::filesystem::is_symlink(dangling_alias),
+          "rename of an identical dangling symlink is a no-op");
+    Check(FileSystem::KernelRename("/savedata0/utimes-rename-dangling",
                                    "/savedata0/utimes-rename-dangling-destination") == OK &&
               std::filesystem::symlink_status(dangling_alias).type() ==
                   std::filesystem::file_type::not_found &&
@@ -1787,8 +1791,13 @@ void CheckMountRoot(const std::filesystem::path &root) {
   if (!alias_link_error) {
     FileSystem::Mount(backing_link, "/backing");
     Check(FileSystem::KernelUnlink("/backing") == Libs::LibKernel::KERNEL_ERROR_EPERM &&
-              std::filesystem::is_symlink(backing_link),
-          "unlink refuses the mount's backing directory symlink");
+              FileSystem::KernelRename("/backing", "/app0/backing-moved") ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              FileSystem::KernelRename("/app0/rpf.cache", "/backing") ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              std::filesystem::is_symlink(backing_link) &&
+              std::filesystem::exists(root / "rpf.cache"),
+          "unlink and rename refuse the mount's backing directory symlink");
     FileSystem::Umount("/backing");
   }
 #endif

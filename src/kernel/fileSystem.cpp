@@ -1892,13 +1892,20 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	bool from_read_only = false;
-	bool to_read_only   = false;
+	bool                  from_read_only = false;
+	bool                  to_read_only   = false;
+	std::filesystem::path from_root;
+	std::filesystem::path to_root;
 	auto real_from =
-	    g_mount_points->ResolvePath(from, &from_read_only, false, nullptr, false);
-	auto real_to = g_mount_points->ResolvePath(to, &to_read_only, false, nullptr, false);
+	    g_mount_points->ResolvePath(from, &from_read_only, false, &from_root, false);
+	auto real_to =
+	    g_mount_points->ResolvePath(to, &to_read_only, false, &to_root, false);
 	if (from_read_only || to_read_only) {
 		return KERNEL_ERROR_EROFS;
+	}
+	if ((!real_from.empty() && real_from == from_root) ||
+	    (!real_to.empty() && real_to == to_root)) {
+		return KERNEL_ERROR_EBUSY;
 	}
 
 	std::error_code from_error;
@@ -1907,6 +1914,9 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	    std::filesystem::is_symlink(std::filesystem::symlink_status(real_from, from_error));
 	if (real_to.empty() || (!from_is_link && !Common::File::IsFileExisting(real_from))) {
 		return KERNEL_ERROR_ENOENT;
+	}
+	if (real_from == real_to) {
+		return OK;
 	}
 
 	Common::File::CreateDirectories(real_to.parent_path());
