@@ -2128,7 +2128,8 @@ void CheckArchiveMount(const std::filesystem::path &root) {
   if (!handle_error) {
     const auto handle_archive_root = Common::MakeArchivePath(handle_archive);
     Common::File archive_handle_dir;
-    Check(archive_handle_dir.OpenDirectory(handle_archive_root),
+    Check(archive_handle_dir.OpenDirectory(handle_archive_root) &&
+              !archive_handle_dir.IsInvalid(),
           "open archive directory handle fixture");
     const auto handle_times_before = archive_handle_dir.GetTimes();
     const auto moved_archive = root / "archive-handle.zar.moved";

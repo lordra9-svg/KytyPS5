@@ -53,7 +53,7 @@ File::File(const std::filesystem::path& name, Mode mode): m_p(std::make_unique<F
 }
 
 bool File::IsInvalid() const {
-	return m_p->f == nullptr && m_p->archive == nullptr;
+	return m_p->f == nullptr && m_p->archive == nullptr && m_p->archive_host == nullptr;
 }
 
 bool File::Create(const std::filesystem::path& name) {
@@ -192,6 +192,9 @@ bool File::Seek(uint64_t offset) {
 	if (m_p->archive != nullptr) {
 		return m_p->archive->Seek(offset);
 	}
+	if (m_p->f == nullptr) {
+		return false;
+	}
 
 	return SysFileSeek(*m_p->f, offset);
 }
@@ -199,7 +202,7 @@ bool File::Seek(uint64_t offset) {
 bool File::Truncate(uint64_t size) {
 	EXIT_IF(IsInvalid());
 
-	if (m_p->archive != nullptr) {
+	if (m_p->archive != nullptr || m_p->f == nullptr) {
 		return false;
 	}
 
@@ -209,7 +212,7 @@ bool File::Truncate(uint64_t size) {
 bool File::Unlink() {
 	EXIT_IF(IsInvalid());
 
-	if (m_p->archive != nullptr) {
+	if (m_p->archive != nullptr || m_p->f == nullptr) {
 		return false;
 	}
 
@@ -221,6 +224,9 @@ uint64_t File::Tell() const {
 
 	if (m_p->archive != nullptr) {
 		return m_p->archive->Tell();
+	}
+	if (m_p->f == nullptr) {
+		return 0;
 	}
 
 	return SysFileTell(*m_p->f);
@@ -242,7 +248,7 @@ void File::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 void File::Write(const void* data, uint32_t size, uint32_t* bytes_written) {
 	EXIT_IF(IsInvalid());
 
-	if (m_p->archive != nullptr) {
+	if (m_p->archive != nullptr || m_p->f == nullptr) {
 		if (bytes_written != nullptr) {
 			*bytes_written = 0;
 		}
@@ -351,6 +357,9 @@ bool File::Flush() {
 
 	if (m_p->archive != nullptr) {
 		return true;
+	}
+	if (m_p->f == nullptr) {
+		return false;
 	}
 
 	return SysFileFlush(*m_p->f);
