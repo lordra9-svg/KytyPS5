@@ -1127,14 +1127,15 @@ void TestUtimes() {
               FileSystem::KernelStat("/savedata0/utimes-link-target/victim", &link_stat) == OK &&
               link_stat.st_mtim.tv_sec == 1700000000,
           "parent traversal after a directory symlink follows the symlink target");
+    const Kernel::KernelTimeval second_times[2] {{1710000000, 0}, {1720000000, 0}};
+    Check(utimes("/savedata0/utimes-dotdot-link/../temp/../victim", second_times) == OK &&
+              FileSystem::KernelStat("/savedata0/utimes-link-target/victim", &link_stat) == OK &&
+              link_stat.st_mtim.tv_sec == 1720000000,
+          "multiple parent traversals after a directory symlink use resolved directories");
     const auto root_victim_after = Common::File::GetTimes(root_victim);
     Check(root_victim_before && root_victim_after &&
               root_victim_before->write_ns == root_victim_after->write_ns,
           "parent traversal after a directory symlink does not update the mount-root file");
-    Check(utimes("/savedata0/utimes-dotdot-link/../temp/../victim", times) == OK &&
-              FileSystem::KernelStat("/savedata0/utimes-link-target/victim", &link_stat) == OK &&
-              link_stat.st_mtim.tv_sec == 1700000000,
-          "multiple parent traversals after a directory symlink use resolved directories");
     std::filesystem::remove(dotdot_link, link_error);
   }
   std::filesystem::remove_all(link_target_root, link_error);
@@ -2137,6 +2138,14 @@ void CheckArchiveMount(const std::filesystem::path &root) {
   Check(!missing_archive_directory.OpenDirectory(archive_root / "missing") &&
             !file_archive_directory.OpenDirectory(archive_root / "assets/subdir/data.bin"),
         "archive directory open validates directory metadata");
+  const auto assets_mount = Common::MakeArchivePath(archive, "assets/");
+  FileSystem::Mount(assets_mount, "/arc");
+  const int archive_traversal_fd =
+      FileSystem::KernelOpen("/arc/subdir/../subdir/data.bin", 0, 0);
+  Check(archive_traversal_fd >= 3 &&
+            FileSystem::KernelClose(archive_traversal_fd) == OK,
+        "archive mount with trailing separator supports parent traversal");
+  FileSystem::Umount("/arc");
 #ifndef _WIN32
   const auto handle_archive = root / "archive-handle.zar";
   std::error_code handle_error;

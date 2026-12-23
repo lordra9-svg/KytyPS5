@@ -485,11 +485,18 @@ static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::pat
 	return canonical;
 }
 
+static std::filesystem::path StripTrailingSeparators(std::filesystem::path path) {
+	while (path.filename().empty() && path.has_parent_path() && path != path.root_path()) {
+		path = path.parent_path();
+	}
+	return path;
+}
+
 // Reject host symlinks whose targets escape the mounted directory.
 static bool IsHostPathWithinMount(const std::filesystem::path& path,
                                   const std::filesystem::path& mount) {
-	const auto canonical_mount  = ResolveCanonicalHostPath(mount);
-	const auto canonical_target = ResolveCanonicalHostPath(path);
+	const auto canonical_mount  = StripTrailingSeparators(ResolveCanonicalHostPath(mount));
+	const auto canonical_target = StripTrailingSeparators(ResolveCanonicalHostPath(path));
 	if (canonical_mount.empty() || canonical_target.empty()) {
 		return false;
 	}
@@ -536,13 +543,6 @@ static std::filesystem::path GetDescriptorHostPath(int fd) {
 #endif
 }
 #endif
-
-static std::filesystem::path StripTrailingSeparators(std::filesystem::path path) {
-	while (path.filename().empty() && path.has_parent_path() && path != path.root_path()) {
-		path = path.parent_path();
-	}
-	return path;
-}
 
 static std::filesystem::path ResolveHostComponentPath(const std::filesystem::path& path) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -679,7 +679,8 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			bool at_mount_root = false;
 			if (Common::IsArchivePath(current_mount->dir)) {
 				at_mount_root =
-				    current_host.lexically_normal() == current_mount->dir.lexically_normal();
+				    StripTrailingSeparators(current_host.lexically_normal()) ==
+				    StripTrailingSeparators(current_mount->dir.lexically_normal());
 			} else {
 				const auto canonical_current = ResolveCanonicalHostPath(current_host);
 				const auto canonical_root    = ResolveCanonicalHostPath(current_mount->dir);
