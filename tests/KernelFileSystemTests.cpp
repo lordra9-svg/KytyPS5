@@ -1291,6 +1291,11 @@ void TestUtimes() {
   Check(utimes(contained.c_str(), times) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
             stat.st_mtim.tv_sec == 1700000000,
         "sceKernelUtimes resolves parent components inside the guest namespace");
+  Check(utimes(DirPath, times) == OK && FileSystem::KernelStat(DirPath, &stat) == OK &&
+            stat.st_atim.tv_sec == 1600000000 &&
+            FileSystem::KernelStat(DirPath, &stat) == OK &&
+            stat.st_atim.tv_sec == 1600000000,
+        "directory stat preserves access time across calls");
   update_current(DirPath, "sceKernelUtimes without times updates directories");
   Check(FileSystem::KernelRmdir(DirPath) == OK, "remove utimes directory fixture");
 
@@ -2028,6 +2033,9 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
   Check(FileSystem::KernelTruncate("/app0/data.bin", 0) == ReadOnly &&
             FileSystem::KernelTruncate("/app0/new.bin", 0) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
             FileSystem::KernelTruncate("/app0/dir", 0) == Libs::LibKernel::KERNEL_ERROR_EISDIR &&
+            FileSystem::KernelUtimes("/app0/data.bin", nullptr) == ReadOnly &&
+            FileSystem::KernelUtimes("/app0/missing-utimes", nullptr) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
             FileSystem::KernelUnlink("/app0/data.bin") == ReadOnly &&
             FileSystem::KernelMkdir("/app0/dir", 0777) == Libs::LibKernel::KERNEL_ERROR_EEXIST &&
             FileSystem::KernelMkdir("/app0/new-dir", 0777) == ReadOnly &&
@@ -2157,14 +2165,18 @@ void CheckArchiveMount(const std::filesystem::path &root) {
               !archive_handle_dir.IsInvalid(),
           "open archive directory handle fixture");
     const auto handle_times_before = archive_handle_dir.GetTimes();
+    const auto handle_entries_before = archive_handle_dir.GetDirEntries();
     const auto moved_archive = root / "archive-handle.zar.moved";
     std::filesystem::rename(handle_archive, moved_archive, handle_error);
     if (!handle_error) {
       const auto handle_times_after = archive_handle_dir.GetTimes();
+      const auto handle_entries_after = archive_handle_dir.GetDirEntries();
       Check(handle_times_before && handle_times_after &&
                 handle_times_before->write_ns == handle_times_after->write_ns &&
-                handle_times_before->access_ns == handle_times_after->access_ns,
-            "archive directory times use the retained host archive handle");
+                handle_times_before->access_ns == handle_times_after->access_ns &&
+                handle_entries_before && handle_entries_after &&
+                handle_entries_before->size() == handle_entries_after->size(),
+            "archive directory times and listing use the retained archive handle");
       std::filesystem::rename(moved_archive, handle_archive, handle_error);
     }
     std::filesystem::remove(handle_archive, handle_error);

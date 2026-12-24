@@ -236,9 +236,24 @@ void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a,
 // Keep "." and ".." to match FindFirstFileW.
 bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out) {
 	auto real_path = get_internal_name(path);
+	auto real_name = real_path.string();
 
-	DIR* dir = opendir(real_path.string().c_str());
+	int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#ifdef O_NOATIME
+	flags |= O_NOATIME;
+#endif
+	int fd = open(real_name.c_str(), flags);
+#ifdef O_NOATIME
+	if (fd < 0 && errno == EPERM) {
+		fd = open(real_name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	}
+#endif
+	if (fd < 0) {
+		return false;
+	}
+	DIR* dir = fdopendir(fd);
 	if (dir == nullptr) {
+		close(fd);
 		return false;
 	}
 

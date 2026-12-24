@@ -27,9 +27,10 @@
 namespace Common {
 
 struct File::FilePrivate {
-	sys_file_t*                  f;
-	sys_file_t*                  archive_host = nullptr;
-	std::unique_ptr<ArchiveFile> archive;
+	sys_file_t*                       f;
+	sys_file_t*                       archive_host = nullptr;
+	std::shared_ptr<ArchiveReader>    archive_reader;
+	std::unique_ptr<ArchiveFile>      archive;
 };
 
 File::File(): m_p(std::make_unique<FilePrivate>()) {
@@ -102,8 +103,16 @@ bool File::OpenDirectory(const std::filesystem::path& name) {
 			SysFileClose(m_p->archive_host);
 			m_p->archive_host = nullptr;
 		}
+		m_p->archive_reader = OpenArchive(name);
+		if (!m_p->archive_reader) {
+			return false;
+		}
 		m_p->archive_host = SysFileOpenR(GetArchiveHostPath(name));
-		return m_p->archive_host != nullptr;
+		if (m_p->archive_host == nullptr) {
+			m_p->archive_reader.reset();
+			return false;
+		}
+		return true;
 	}
 	m_p->f = SysFileOpenDir(name);
 	return m_p->f != nullptr;
@@ -111,6 +120,7 @@ bool File::OpenDirectory(const std::filesystem::path& name) {
 
 void File::Close() {
 	m_p->archive.reset();
+	m_p->archive_reader.reset();
 	if (m_p->archive_host != nullptr) {
 		SysFileClose(m_p->archive_host);
 		m_p->archive_host = nullptr;
@@ -402,6 +412,9 @@ std::optional<std::vector<File::DirEntry>> File::GetDirEntries(
 }
 
 std::optional<std::vector<File::DirEntry>> File::GetDirEntries() const {
+	if (m_p->archive_reader != nullptr) {
+		return GetArchiveDirEntries(m_p->archive_reader, m_file_name);
+	}
 	if (IsArchivePath(m_file_name)) {
 		return GetArchiveDirEntries(m_file_name);
 	}

@@ -2099,6 +2099,9 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 		return KERNEL_ERROR_ENOENT;
 	}
 	if (read_only) {
+		if (!Common::File::GetInfo(real_name)) {
+			return KERNEL_ERROR_ENOENT;
+		}
 		return KERNEL_ERROR_EROFS;
 	}
 	if (times != nullptr &&
