@@ -7,6 +7,7 @@
 #include "ArchiveTestFixture.h"
 #include "FileTimeTestUtil.h"
 #include "common/logging/log.h"
+#include "common/platform/sysFileIO.h"
 #include "common/singleton.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
@@ -1216,10 +1217,18 @@ void TestUtimes() {
   recovery_backup_file.Close();
   recovery_source_file.Close();
   const std::string recovery_destination_name = "utimes-restored.dat";
+  const std::string recovery_source_string = Common::PathToString(recovery_source);
+  sys_file_identity_t recovery_source_identity {};
+  const bool recovery_source_known =
+      SysFileGetEntryIdentity(recovery_source, recovery_source_identity);
   const std::string recovery_meta =
-      "kyty-rename-v2\nstate=staged\nsource_identity=0\nsource_device=0\nsource_inode=0\n"
-      "destination_length=" +
-      std::to_string(recovery_destination_name.size()) + "\n" + recovery_destination_name;
+      "kyty-rename-v2\nstate=staged\nsource_identity=" +
+      std::string(recovery_source_known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(recovery_source_identity.device) + "\nsource_inode=" +
+      std::to_string(recovery_source_identity.inode) + "\ndestination_length=" +
+      std::to_string(recovery_destination_name.size()) + "\nsource_length=" +
+      std::to_string(recovery_source_string.size()) + "\n" + recovery_destination_name +
+      recovery_source_string;
   recovery_meta_file.Write(recovery_meta.data(),
                            static_cast<uint32_t>(recovery_meta.size()),
                            &recovery_written);

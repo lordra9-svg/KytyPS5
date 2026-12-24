@@ -368,20 +368,13 @@ bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesys
 #if defined(__APPLE__)
 	return 0 == renamex_np(real_src.string().c_str(), real_dst.string().c_str(), RENAME_EXCL);
 #elif defined(SYS_renameat2)
-	if (0 == syscall(SYS_renameat2, AT_FDCWD, real_src.string().c_str(), AT_FDCWD,
-	                 real_dst.string().c_str(), 1u)) {
-		return true;
-	}
-	if (errno != ENOSYS && errno != EINVAL) {
-		return false;
-	}
+	return 0 == syscall(SYS_renameat2, AT_FDCWD, real_src.string().c_str(), AT_FDCWD,
+	                    real_dst.string().c_str(), 1u);
+#else
+	(void)real_src;
+	(void)real_dst;
+	return false;
 #endif
-	std::error_code error;
-	const auto      dst_status = std::filesystem::symlink_status(real_dst, error);
-	if (!error && dst_status.type() != std::filesystem::file_type::not_found) {
-		return false;
-	}
-	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
 
 #endif
