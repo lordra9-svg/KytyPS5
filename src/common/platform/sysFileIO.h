@@ -42,6 +42,7 @@ bool        SysFileUnlink(sys_file_t&                  f,
                           const std::filesystem::path& name); // NOLINT(google-runtime-references)
 bool        SysFileGetInfo(const std::filesystem::path& name, bool* is_file, uint64_t* size);
 bool        SysFileGetIdentity(const std::filesystem::path& name, sys_file_identity_t& out);
+bool        SysFileGetEntryIdentity(const std::filesystem::path& name, sys_file_identity_t& out);
 bool        SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out);
 bool        SysFileCreateDirectory(const std::filesystem::path& path);
 bool        SysFileDeleteFile(const std::filesystem::path& name);
@@ -57,5 +58,6 @@ bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 // NOLINTNEXTLINE(google-runtime-references)
 bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out);
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
+bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst);
 
 #endif /* KYTY_COMMON_PLATFORM_SYSFILEIO_H_ */

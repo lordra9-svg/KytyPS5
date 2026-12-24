@@ -11,6 +11,11 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <stdio.h>
+#else
+#include <sys/syscall.h>
+#endif
 #include <system_error>
 #include <unistd.h>
 
@@ -114,6 +119,17 @@ bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& 
 	const auto real_name = get_internal_name(path).string();
 	struct stat s {};
 	if (0 != stat(real_name.c_str(), &s)) {
+		return false;
+	}
+	out.device = static_cast<uint64_t>(s.st_dev);
+	out.inode  = static_cast<uint64_t>(s.st_ino);
+	return true;
+}
+
+bool SysFileGetEntryIdentity(const std::filesystem::path& path, sys_file_identity_t& out) {
+	const auto real_name = get_internal_name(path).string();
+	struct stat s {};
+	if (0 != lstat(real_name.c_str(), &s)) {
 		return false;
 	}
 	out.device = static_cast<uint64_t>(s.st_dev);
@@ -343,6 +359,28 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 		return false;
 	}
 
+	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
+}
+
+bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+	auto real_src = get_internal_name(src);
+	auto real_dst = get_internal_name(dst);
+#if defined(__APPLE__)
+	return 0 == renamex_np(real_src.string().c_str(), real_dst.string().c_str(), RENAME_EXCL);
+#elif defined(SYS_renameat2)
+	if (0 == syscall(SYS_renameat2, AT_FDCWD, real_src.string().c_str(), AT_FDCWD,
+	                 real_dst.string().c_str(), 1u)) {
+		return true;
+	}
+	if (errno != ENOSYS && errno != EINVAL) {
+		return false;
+	}
+#endif
+	std::error_code error;
+	const auto      dst_status = std::filesystem::symlink_status(real_dst, error);
+	if (!error && dst_status.type() != std::filesystem::file_type::not_found) {
+		return false;
+	}
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
 

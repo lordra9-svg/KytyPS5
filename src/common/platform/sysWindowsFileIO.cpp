@@ -118,6 +118,24 @@ bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& 
 	return true;
 }
 
+bool SysFileGetEntryIdentity(const std::filesystem::path& path, sys_file_identity_t& out) {
+	HANDLE handle = CreateFileW(path.c_str(), 0, FILE_SHARE_POSIX, nullptr, OPEN_EXISTING,
+	                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+	                            nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	BY_HANDLE_FILE_INFORMATION info {};
+	const bool ok = GetFileInformationByHandle(handle, &info) != 0;
+	CloseHandle(handle);
+	if (!ok) {
+		return false;
+	}
+	out.device = info.dwVolumeSerialNumber;
+	out.inode  = (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+	return true;
+}
+
 bool SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out) {
 	BY_HANDLE_FILE_INFORMATION info {};
 	if (GetFileInformationByHandle(f.handle, &info) == 0) {
@@ -279,6 +297,10 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 	auto src_wide = src.wstring();
 	auto dst_wide = dst.wstring();
 	return MoveFileW(src_wide.c_str(), dst_wide.c_str()) != 0;
+}
+
+bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+	return SysFileRenameFile(src, dst);
 }
 
 #endif

@@ -1215,11 +1215,18 @@ void TestUtimes() {
   recovery_backup_file.Write("o", 1, &recovery_written);
   recovery_backup_file.Close();
   recovery_source_file.Close();
-  const std::string recovery_meta = "kyty-rename-v1\nutimes-restored.dat";
+  const std::string recovery_destination_name = "utimes-restored.dat";
+  const std::string recovery_meta =
+      "kyty-rename-v2\nstate=staged\nsource_identity=0\nsource_device=0\nsource_inode=0\n"
+      "destination_length=" +
+      std::to_string(recovery_destination_name.size()) + "\n" + recovery_destination_name;
   recovery_meta_file.Write(recovery_meta.data(),
                            static_cast<uint32_t>(recovery_meta.size()),
                            &recovery_written);
   recovery_meta_file.Close();
+  Check(FileSystem::KernelOpen("/savedata0/utimes-rename-recovery/.kyty-rename-0.meta", 0, 0) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT,
+        "guest paths cannot access rename recovery namespace");
   Check(FileSystem::KernelRename("/savedata0/utimes-rename-recovery/source",
                                  "/savedata0/utimes-rename-recovery/other-destination") == OK &&
             std::filesystem::is_regular_file(recovery_dir / "utimes-restored.dat") &&
@@ -2194,11 +2201,15 @@ void CheckArchiveMount(const std::filesystem::path &root) {
   std::filesystem::copy_file(archive, outside_archive, native_archive_error);
   std::filesystem::copy_file(archive, inside_archive, native_archive_error);
   std::filesystem::create_symlink(outside_archive, escape_archive, native_archive_error);
+  const auto native_escape = native_archive_root / "escape";
+  std::filesystem::create_symlink(outside_archive, native_escape, native_archive_error);
   if (!native_archive_error) {
     FileSystem::Mount(native_archive_root, "/native");
     const int escaped_archive = FileSystem::KernelOpen("/native/escape.zar!/eboot.bin", 0, 0);
     const int contained_archive = FileSystem::KernelOpen("/native/inside.zar!/eboot.bin", 0, 0);
     Check(escaped_archive == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::KernelOpen("/native/inside.zar!/../escape", 1, 0) ==
+                  Libs::LibKernel::KERNEL_ERROR_ENOENT &&
               contained_archive >= 3 && FileSystem::KernelClose(contained_archive) == OK,
           "native mount archive spellings cannot follow symlinks outside the mount");
     FileSystem::Umount("/native");
