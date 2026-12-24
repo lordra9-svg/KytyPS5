@@ -93,6 +93,8 @@ public:
 	static bool RenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
 	static bool RenameFileNoReplace(const std::filesystem::path& src,
 	                                const std::filesystem::path& dst);
+	static bool RenameFileReplace(const std::filesystem::path& src,
+	                              const std::filesystem::path& dst);
 
 	KYTY_CLASS_NO_COPY(File);
 

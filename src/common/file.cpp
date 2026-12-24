@@ -469,4 +469,12 @@ bool File::RenameFileNoReplace(const std::filesystem::path& src,
 	return SysFileRenameNoReplace(src, dst);
 }
 
+bool File::RenameFileReplace(const std::filesystem::path& src,
+                             const std::filesystem::path& dst) {
+	if (IsArchivePath(src) || IsArchivePath(dst)) {
+		return false;
+	}
+	return SysFileRenameReplace(src, dst);
+}
+
 } // namespace Common

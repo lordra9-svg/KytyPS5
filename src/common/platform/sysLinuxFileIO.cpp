@@ -362,6 +362,12 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
 
+bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+	auto real_src = get_internal_name(src);
+	auto real_dst = get_internal_name(dst);
+	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
+}
+
 bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
 	auto real_src = get_internal_name(src);
 	auto real_dst = get_internal_name(dst);

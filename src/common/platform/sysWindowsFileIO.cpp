@@ -303,4 +303,10 @@ bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesys
 	return SysFileRenameFile(src, dst);
 }
 
+bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+	auto src_wide = src.wstring();
+	auto dst_wide = dst.wstring();
+	return MoveFileExW(src_wide.c_str(), dst_wide.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
 #endif
