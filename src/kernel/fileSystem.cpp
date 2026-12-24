@@ -85,6 +85,7 @@ public:
 	                                                bool allow_missing_directory = false,
 	                                                std::filesystem::path* mount_root = nullptr,
 	                                                bool follow_final_symlink = true);
+	[[nodiscard]] bool IsHostPathReadOnly(const std::filesystem::path& path);
 	[[nodiscard]] bool                  IsMountPoint(const std::string& point);
 
 private:
@@ -566,7 +567,7 @@ static std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(std::stri
 	if (!contents.starts_with(kRenameBackupMagic)) {
 		return {};
 	}
-	const auto parse_u64 = [](std::string_view text, uint64_t& value) {
+	const auto parse_u64 = [](std::string_view text, auto& value) {
 		const auto* first  = text.data();
 		const auto* last   = first + text.size();
 		const auto  result = std::from_chars(first, last, value);
@@ -635,7 +636,7 @@ static std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(std::stri
 
 static bool WriteRenameRecoveryMetadata(const std::filesystem::path& meta_path,
                                         const std::string&           contents) {
-	const auto temp_path = std::filesystem::path(meta_path.string() + ".tmp");
+	const auto temp_path = Common::PathFromUtf8(Common::PathToString(meta_path) + ".tmp");
 	Common::File meta_file;
 	if (!meta_file.Create(temp_path)) {
 		return false;
@@ -699,13 +700,18 @@ static void HideRenameRecoveryEntries(const std::filesystem::path&         direc
 }
 
 static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, int depth) {
+	const auto directory = meta_path.parent_path();
+	if (g_mount_points == nullptr || g_mount_points->IsHostPathReadOnly(directory)) {
+		return;
+	}
 	std::string contents;
 	if (!ReadRenameRecoveryFile(meta_path, contents)) {
 		return;
 	}
 	if (const auto pointer = ParseRenamePointer(contents)) {
-		if (depth < 2 && pointer->filename().string().ends_with(".meta") &&
-		    IsRenameRecoveryName(pointer->filename().string()) && *pointer != meta_path) {
+		const auto pointer_name = Common::PathToString(pointer->filename());
+		if (depth < 2 && pointer_name.ends_with(".meta") &&
+		    IsRenameRecoveryName(pointer_name) && *pointer != meta_path) {
 			if (PathEntryExists(*pointer)) {
 				ReconcileRenameRecoveryFile(*pointer, depth + 1);
 			}
@@ -723,8 +729,7 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	if (!record) {
 		return;
 	}
-	const auto directory   = meta_path.parent_path();
-	const auto meta_name   = meta_path.filename().string();
+	const auto meta_name   = Common::PathToString(meta_path.filename());
 	constexpr std::string_view suffix = ".meta";
 	if (!meta_name.ends_with(suffix)) {
 		return;
@@ -785,7 +790,7 @@ static void ReconcileRenameBackups(const std::filesystem::path& directory) {
 		if (iterator_error) {
 			break;
 		}
-		const auto name = iterator->path().filename().string();
+		const auto name = Common::PathToString(iterator->path().filename());
 		if (!IsRenameRecoveryName(name) || !name.ends_with(suffix)) {
 			continue;
 		}
@@ -1126,7 +1131,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		}
 		const auto resolved = ResolveHostComponentPath(candidate);
 		if (!in_virtual_archive && !Common::IsArchivePath(current_mount->dir)) {
-			const auto resolved_name = resolved.filename().string();
+			const auto resolved_name = Common::PathToString(resolved.filename());
 			if (IsRenameRecoveryName(resolved_name) &&
 			    IsRenameRecoveryArtifact(resolved.parent_path(), resolved_name)) {
 				return {};
@@ -1209,6 +1214,14 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		}
 	}
 	return current_host;
+}
+
+bool MountPoints::IsHostPathReadOnly(const std::filesystem::path& path) {
+	Common::LockGuard lock(m_mutex);
+	return std::ranges::any_of(m_mount_pairs, [&path](const MountPair& mount) {
+		return !Common::IsArchivePath(mount.dir) && mount.read_only &&
+		       IsHostPathWithinMount(path, mount.dir);
+	});
 }
 
 void Initialize() {
@@ -2510,7 +2523,8 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
-	if (read_only) {
+	if (read_only ||
+	    (!mount_root.empty() && g_mount_points->IsHostPathReadOnly(real_name))) {
 		if (!Common::File::GetInfo(real_name)) {
 			return KERNEL_ERROR_ENOENT;
 		}
@@ -2769,6 +2783,7 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
 	ReconcileRenameBackups(real_name.parent_path());
+	ReconcileRenameBackups(real_name);
 
 	std::error_code link_error;
 	if (std::filesystem::is_symlink(std::filesystem::symlink_status(real_name, link_error))) {

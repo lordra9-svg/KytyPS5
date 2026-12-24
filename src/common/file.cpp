@@ -265,6 +265,8 @@ void File::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 
 	if (m_p->f != nullptr) {
 		SysFileRead(data, size, *m_p->f, bytes_read);
+	} else if (bytes_read != nullptr) {
+		*bytes_read = 0;
 	}
 }
 
