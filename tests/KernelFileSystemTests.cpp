@@ -2179,6 +2179,29 @@ void CheckArchiveMount(const std::filesystem::path &root) {
             "archive directory times and listing use the retained archive handle");
       std::filesystem::rename(moved_archive, handle_archive, handle_error);
     }
+    const auto replacement_archive = root / "archive-replacement.zar";
+    std::error_code replacement_error;
+    std::filesystem::copy_file(archive, replacement_archive, replacement_error);
+    if (!replacement_error) {
+      SetUnixWriteTime(replacement_archive, 1600000000000000000);
+      std::filesystem::rename(replacement_archive, handle_archive, replacement_error);
+      if (!replacement_error) {
+        Common::File second_archive_dir;
+        const auto opened = second_archive_dir.OpenDirectory(handle_archive_root);
+        const auto second_times = second_archive_dir.GetTimes();
+        const auto second_entries = second_archive_dir.GetDirEntries();
+        const auto first_after = archive_handle_dir.GetTimes();
+        Check(opened && second_times && second_times->write_ns == 1600000000000000000 &&
+                  second_entries && handle_entries_before &&
+                  second_entries->size() == handle_entries_before->size() &&
+                  handle_times_before && first_after &&
+                  first_after->write_ns == handle_times_before->write_ns,
+              "new archive directory handle binds to the replacement archive object");
+        std::filesystem::remove(handle_archive, replacement_error);
+      } else {
+        std::filesystem::remove(replacement_archive, replacement_error);
+      }
+    }
     std::filesystem::remove(handle_archive, handle_error);
   }
 #endif

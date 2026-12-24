@@ -1,5 +1,6 @@
 #include "common/archive.h"
 
+#include "common/platform/sysFileIO.h"
 #include "common/stringUtils.h"
 
 #include <algorithm>
@@ -32,18 +33,29 @@ public:
 		bool     is_file;
 	};
 
+	explicit ArchiveReader(std::optional<sys_file_identity_t> identity)
+	    : m_identity(identity) {}
 	virtual ~ArchiveReader()                                                       = default;
 	virtual std::optional<Entry>                        Find(std::string_view member) = 0;
 	virtual std::optional<std::vector<File::DirEntry>>  List(std::string_view member) = 0;
 	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data)     = 0;
+
+	[[nodiscard]] bool MatchesIdentity(const sys_file_identity_t& identity) const {
+		return m_identity && m_identity->device == identity.device &&
+		       m_identity->inode == identity.inode;
+	}
+
+private:
+	std::optional<sys_file_identity_t> m_identity;
 };
 
 namespace {
 
 class ZArchiveReaderBackend final: public ArchiveReader {
 public:
-	explicit ZArchiveReaderBackend(std::unique_ptr<ZArchiveReader> reader)
-	    : m_reader(std::move(reader)) {}
+	ZArchiveReaderBackend(std::unique_ptr<ZArchiveReader>       reader,
+	                      std::optional<sys_file_identity_t> identity)
+	    : ArchiveReader(identity), m_reader(std::move(reader)) {}
 
 	std::optional<Entry> Find(std::string_view member) override {
 		const auto node = m_reader->LookUp(member);
@@ -85,7 +97,15 @@ private:
 
 std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
 	auto reader = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
-	return reader ? std::make_shared<ZArchiveReaderBackend>(std::move(reader)) : nullptr;
+	if (!reader) {
+		return nullptr;
+	}
+	std::optional<sys_file_identity_t> identity;
+	sys_file_identity_t                file_identity {};
+	if (SysFileGetIdentity(path, file_identity)) {
+		identity = file_identity;
+	}
+	return std::make_shared<ZArchiveReaderBackend>(std::move(reader), identity);
 }
 
 struct ArchiveFormat {
@@ -334,11 +354,16 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 	if (error) {
 		return {};
 	}
+	sys_file_identity_t current_identity {};
+	const bool          has_identity = SysFileGetIdentity(archive, current_identity);
 	{
 		std::lock_guard lock(g_readers_mutex);
 		if (auto it = g_readers.find(key); it != g_readers.end()) {
 			if (auto reader = it->second.lock()) {
-				return reader;
+				if (!has_identity || reader->MatchesIdentity(current_identity)) {
+					return reader;
+				}
+				g_readers.erase(it);
 			}
 		}
 	}
@@ -351,10 +376,17 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 	std::erase_if(g_readers, [](const auto& entry) { return entry.second.expired(); });
 	auto& cached = g_readers[key];
 	if (auto existing = cached.lock()) {
-		return existing;
+		if (!has_identity || existing->MatchesIdentity(current_identity)) {
+			return existing;
+		}
 	}
 	cached = reader;
 	return reader;
+}
+
+bool ArchiveReaderMatchesIdentity(const std::shared_ptr<ArchiveReader>& reader,
+                                  const sys_file_identity_t&         identity) {
+	return reader != nullptr && reader->MatchesIdentity(identity);
 }
 
 std::optional<File::Info> GetArchiveInfo(const std::filesystem::path& path) {

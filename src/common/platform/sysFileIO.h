@@ -12,6 +12,12 @@
 struct sys_file_t; // NOLINT(readability-identifier-naming)
 
 // NOLINTNEXTLINE(readability-identifier-naming)
+struct sys_file_identity_t {
+	uint64_t device = 0;
+	uint64_t inode  = 0;
+};
+
+// NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_dir_entry_t {
 	std::string name;
 	bool        is_file;
@@ -35,6 +41,8 @@ bool        SysFileTruncate(sys_file_t& f, uint64_t size); // NOLINT(google-runt
 bool        SysFileUnlink(sys_file_t&                  f,
                           const std::filesystem::path& name); // NOLINT(google-runtime-references)
 bool        SysFileGetInfo(const std::filesystem::path& name, bool* is_file, uint64_t* size);
+bool        SysFileGetIdentity(const std::filesystem::path& name, sys_file_identity_t& out);
+bool        SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out);
 bool        SysFileCreateDirectory(const std::filesystem::path& path);
 bool        SysFileDeleteFile(const std::filesystem::path& name);
 bool        SysFileFlush(sys_file_t& f); // NOLINT(google-runtime-references)

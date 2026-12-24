@@ -110,6 +110,27 @@ uint64_t SysFileSize(sys_file_t& f) {
 	return (size < 0 ? 0 : static_cast<uint64_t>(size));
 }
 
+bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& out) {
+	const auto real_name = get_internal_name(path).string();
+	struct stat s {};
+	if (0 != stat(real_name.c_str(), &s)) {
+		return false;
+	}
+	out.device = static_cast<uint64_t>(s.st_dev);
+	out.inode  = static_cast<uint64_t>(s.st_ino);
+	return true;
+}
+
+bool SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out) {
+	struct stat s {};
+	if (0 != fstat(fileno(f.f), &s)) {
+		return false;
+	}
+	out.device = static_cast<uint64_t>(s.st_dev);
+	out.inode  = static_cast<uint64_t>(s.st_ino);
+	return true;
+}
+
 bool SysFileGetInfo(const std::filesystem::path& name, bool* is_file, uint64_t* size) {
 	const auto  path = get_internal_name(name);
 	struct stat info {};

@@ -10,6 +10,8 @@
 #include <optional>
 #include <vector>
 
+struct sys_file_identity_t;
+
 namespace Common {
 
 class ArchiveReader;
@@ -43,6 +45,8 @@ private:
     const std::filesystem::path& path);
 [[nodiscard]] std::optional<std::vector<File::DirEntry>> GetArchiveDirEntries(
     const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path);
+[[nodiscard]] bool ArchiveReaderMatchesIdentity(const std::shared_ptr<ArchiveReader>& reader,
+                                                const sys_file_identity_t&         identity);
 [[nodiscard]] std::filesystem::path       GetArchiveHostPath(const std::filesystem::path& path);
 [[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
 

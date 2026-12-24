@@ -103,15 +103,23 @@ bool File::OpenDirectory(const std::filesystem::path& name) {
 			SysFileClose(m_p->archive_host);
 			m_p->archive_host = nullptr;
 		}
-		m_p->archive_reader = OpenArchive(name);
-		if (!m_p->archive_reader) {
+		m_p->archive_reader.reset();
+		auto host_handle = SysFileOpenR(GetArchiveHostPath(name));
+		if (host_handle == nullptr) {
 			return false;
 		}
-		m_p->archive_host = SysFileOpenR(GetArchiveHostPath(name));
-		if (m_p->archive_host == nullptr) {
-			m_p->archive_reader.reset();
+		sys_file_identity_t identity {};
+		if (!SysFileGetIdentity(*host_handle, identity)) {
+			SysFileClose(host_handle);
 			return false;
 		}
+		auto reader = OpenArchive(name);
+		if (!reader || !ArchiveReaderMatchesIdentity(reader, identity)) {
+			SysFileClose(host_handle);
+			return false;
+		}
+		m_p->archive_host   = host_handle;
+		m_p->archive_reader = std::move(reader);
 		return true;
 	}
 	m_p->f = SysFileOpenDir(name);
