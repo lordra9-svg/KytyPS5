@@ -1199,6 +1199,36 @@ void TestUtimes() {
             !std::filesystem::exists(mount_root / ".kyty-rename-0"),
         "rename replaces a maximum-length destination using a short backup name");
   Check(Common::File::DeleteFile(long_destination), "remove long-name rename fixture");
+  const auto recovery_dir = mount_root / "utimes-rename-recovery";
+  std::filesystem::create_directories(recovery_dir);
+  const auto interrupted_backup = recovery_dir / ".kyty-rename-0";
+  const auto interrupted_meta = recovery_dir / ".kyty-rename-0.meta";
+  const auto recovery_source = recovery_dir / "source";
+  Common::File recovery_backup_file;
+  Common::File recovery_source_file;
+  Common::File recovery_meta_file;
+  Check(recovery_backup_file.Create(interrupted_backup) &&
+            recovery_source_file.Create(recovery_source) &&
+            recovery_meta_file.Create(interrupted_meta),
+        "create interrupted rename recovery fixtures");
+  uint32_t recovery_written = 0;
+  recovery_backup_file.Write("o", 1, &recovery_written);
+  recovery_backup_file.Close();
+  recovery_source_file.Close();
+  const std::string recovery_meta = "kyty-rename-v1\nutimes-restored.dat";
+  recovery_meta_file.Write(recovery_meta.data(),
+                           static_cast<uint32_t>(recovery_meta.size()),
+                           &recovery_written);
+  recovery_meta_file.Close();
+  Check(FileSystem::KernelRename("/savedata0/utimes-rename-recovery/source",
+                                 "/savedata0/utimes-rename-recovery/other-destination") == OK &&
+            std::filesystem::is_regular_file(recovery_dir / "utimes-restored.dat") &&
+            !std::filesystem::exists(interrupted_backup) &&
+            !std::filesystem::exists(interrupted_meta) &&
+            std::filesystem::is_regular_file(recovery_dir / "other-destination"),
+        "later rename reconciles an interrupted destination backup");
+  std::filesystem::remove_all(recovery_dir);
+
   const auto unlink_alias = mount_root / "utimes-unlink-alias";
   std::filesystem::create_symlink(mutation_target, unlink_alias, link_error);
   if (!link_error) {

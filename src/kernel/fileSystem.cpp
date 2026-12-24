@@ -485,6 +485,73 @@ static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::pat
 	return canonical;
 }
 
+static constexpr std::string_view kRenameBackupMagic = "kyty-rename-v1\n";
+
+static bool PathEntryExists(const std::filesystem::path& path) {
+	std::error_code error;
+	const auto      status = std::filesystem::symlink_status(path, error);
+	return !error && status.type() != std::filesystem::file_type::not_found;
+}
+
+static void ReconcileRenameBackups(const std::filesystem::path& directory) {
+	std::error_code iterator_error;
+	std::filesystem::directory_iterator iterator(directory, iterator_error);
+	if (iterator_error) {
+		return;
+	}
+	constexpr std::string_view prefix = ".kyty-rename-";
+	constexpr std::string_view suffix = ".meta";
+	for (; iterator != std::filesystem::directory_iterator();
+	     iterator.increment(iterator_error)) {
+		if (iterator_error) {
+			break;
+		}
+		const auto name = iterator->path().filename().string();
+		if (!name.starts_with(prefix) || !name.ends_with(suffix)) {
+			continue;
+		}
+		const auto meta_path   = iterator->path();
+		const auto backup_name = name.substr(0, name.size() - suffix.size());
+		const auto backup_path = directory / backup_name;
+		std::string contents;
+		Common::File meta_file;
+		if (meta_file.Open(meta_path, Common::File::Mode::Read)) {
+			const auto size = meta_file.Size();
+			if (size <= 4096) {
+				contents.resize(static_cast<size_t>(size));
+				uint32_t bytes_read = 0;
+				meta_file.Read(contents.data(), static_cast<uint32_t>(size), &bytes_read);
+				if (bytes_read != size) {
+					contents.clear();
+				}
+			}
+			meta_file.Close();
+		}
+		std::filesystem::path destination;
+		if (contents.size() > kRenameBackupMagic.size() &&
+		    std::string_view(contents).starts_with(kRenameBackupMagic)) {
+			const auto destination_name =
+			    std::string_view(contents).substr(kRenameBackupMagic.size());
+			if (destination_name.find_first_of("/\\") == std::string_view::npos &&
+			    destination_name != "." && destination_name != "..") {
+				destination = directory / Common::PathFromUtf8(destination_name);
+			}
+		}
+		const bool backup_exists = PathEntryExists(backup_path);
+		const bool dest_exists = !destination.empty() && PathEntryExists(destination);
+		if (backup_exists && !destination.empty() && !dest_exists) {
+			Common::File::RenameFile(backup_path, destination);
+		} else if (backup_exists && dest_exists) {
+			std::error_code remove_error;
+			std::filesystem::remove(backup_path, remove_error);
+		}
+		if (!PathEntryExists(backup_path)) {
+			std::error_code remove_error;
+			std::filesystem::remove(meta_path, remove_error);
+		}
+	}
+}
+
 static std::filesystem::path StripTrailingSeparators(std::filesystem::path path) {
 	while (path.filename().empty() && path.has_parent_path() && path != path.root_path()) {
 		path = path.parent_path();
@@ -654,7 +721,8 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	    root_mount != nullptr ? root_mount->dir : std::filesystem::path {};
 	std::vector<std::string> virtual_prefix;
 	std::vector<std::string> guest_components;
-	bool                     via_symlink = false;
+	bool                     via_symlink        = false;
+	bool                     in_virtual_archive = false;
 	const bool               directory_qualified = GuestPathRequiresDirectory(mounted_name);
 
 	for (size_t i = 0; i < raw_components.size();) {
@@ -775,6 +843,12 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			++i;
 			continue;
 		}
+		if (in_virtual_archive) {
+			current_host /= Common::PathFromUtf8(std::string(component));
+			guest_components.emplace_back(component);
+			++i;
+			continue;
+		}
 
 		bool has_following_component = false;
 		for (size_t j = i + 1; j < raw_components.size(); ++j) {
@@ -795,6 +869,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			    !IsHostPathWithinMount(canonical_archive, current_mount->dir)) {
 				return {};
 			}
+			in_virtual_archive = true;
 		}
 		const auto resolved = ResolveHostComponentPath(candidate);
 		std::error_code error;
@@ -863,7 +938,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			return {};
 		}
 	}
-	if (!Common::IsArchivePath(p.dir)) {
+	if (!Common::IsArchivePath(p.dir) && !in_virtual_archive) {
 		if (follow_final_symlink) {
 			if (!IsHostPathWithinMount(current_host, p.dir)) {
 				return {};
@@ -1963,6 +2038,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 
 	// Serialize guest filesystem mutations and destination backup through cleanup.
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
+	ReconcileRenameBackups(real_from.parent_path());
+	ReconcileRenameBackups(real_to.parent_path());
 
 	std::error_code from_error;
 	const bool      from_is_link =
@@ -1988,32 +2065,52 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	Common::File::CreateDirectories(real_to.parent_path());
 
 	std::filesystem::path backup;
+	std::filesystem::path backup_meta;
 	bool                  backup_created = false;
 	if (to_is_link || to_is_regular) {
 		for (uint64_t attempt = 0;; ++attempt) {
-			backup = real_to.parent_path() /
-			         (".kyty-rename-" + std::to_string(attempt));
-			std::error_code backup_error;
-			const auto      backup_status = std::filesystem::symlink_status(backup, backup_error);
-			if (backup_error || backup_status.type() == std::filesystem::file_type::not_found) {
+			const auto candidate = real_to.parent_path() /
+			                       (".kyty-rename-" + std::to_string(attempt));
+			const auto candidate_meta =
+			    real_to.parent_path() / (candidate.filename().string() + ".meta");
+			if (!PathEntryExists(candidate) && !PathEntryExists(candidate_meta)) {
+				backup      = candidate;
+				backup_meta = candidate_meta;
 				break;
 			}
 		}
+		Common::File meta_file;
+		if (!meta_file.Create(backup_meta)) {
+			return KERNEL_ERROR_EIO;
+		}
+		const std::string meta_contents =
+		    std::string(kRenameBackupMagic) + Common::PathToString(real_to.filename());
+		uint32_t bytes_written = 0;
+		meta_file.Write(meta_contents.data(), static_cast<uint32_t>(meta_contents.size()),
+		                &bytes_written);
+		meta_file.Close();
+		if (bytes_written != meta_contents.size()) {
+			Common::File::DeleteFile(backup_meta);
+			return KERNEL_ERROR_EIO;
+		}
 		if (!Common::File::RenameFile(real_to, backup)) {
+			Common::File::DeleteFile(backup_meta);
 			return KERNEL_ERROR_EIO;
 		}
 		backup_created = true;
 	}
 
 	if (!Common::File::RenameFile(real_from, real_to)) {
-		if (backup_created) {
-			Common::File::RenameFile(backup, real_to);
+		if (backup_created && Common::File::RenameFile(backup, real_to)) {
+			Common::File::DeleteFile(backup_meta);
 		}
 		return KERNEL_ERROR_EIO;
 	}
 	if (backup_created) {
 		std::error_code remove_error;
-		if (!std::filesystem::remove(backup, remove_error)) {
+		if (std::filesystem::remove(backup, remove_error)) {
+			std::filesystem::remove(backup_meta, remove_error);
+		} else {
 			LOGF("\tKernelRename: failed to remove backup %s\n",
 			     Common::PathToString(backup).c_str());
 		}
