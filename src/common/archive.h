@@ -41,6 +41,8 @@ private:
 [[nodiscard]] bool                        IsSupportedArchive(const std::filesystem::path& path);
 [[nodiscard]] bool                        IsArchivePath(const std::filesystem::path& path);
 [[nodiscard]] std::optional<File::Info>   GetArchiveInfo(const std::filesystem::path& path);
+[[nodiscard]] std::optional<File::Info>   GetArchiveInfo(
+    const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path);
 [[nodiscard]] std::optional<std::vector<File::DirEntry>> GetArchiveDirEntries(
     const std::filesystem::path& path);
 [[nodiscard]] std::optional<std::vector<File::DirEntry>> GetArchiveDirEntries(

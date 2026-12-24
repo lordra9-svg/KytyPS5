@@ -1,6 +1,8 @@
+diff --git a/include/zarchive/zarchivecommon.h b/include/zarchive/zarchivecommon.h
+index 44e6f90..cc1bd50 100644
 --- a/include/zarchive/zarchivecommon.h
 +++ b/include/zarchive/zarchivecommon.h
-@@ -256,7 +256,7 @@
+@@ -256,7 +256,7 @@ namespace _ZARCHIVE
  
  			bool IsWithinValidRange(uint64_t fileSize) const
  			{
@@ -9,17 +11,120 @@
  			}
  		};
  
+diff --git a/include/zarchive/zarchivereader.h b/include/zarchive/zarchivereader.h
+index 2352c91..df591a2 100644
+--- a/include/zarchive/zarchivereader.h
++++ b/include/zarchive/zarchivereader.h
+@@ -30,6 +30,8 @@ public:
+ 
+ 	~ZArchiveReader();
+ 
++	bool GetFileIdentity(uint64_t* device, uint64_t* inode) const;
++
+ 	ZArchiveNodeHandle LookUp(std::string_view path, bool allowFile = true, bool allowDirectory = true);
+ 	bool IsDirectory(ZArchiveNodeHandle nodeHandle) const;
+ 	bool IsFile(ZArchiveNodeHandle nodeHandle) const;
+@@ -60,7 +62,7 @@ private:
+ 	CacheBlock* m_lruChainLast;
+ 	std::unordered_map<uint64_t, CacheBlock*> m_blockLookup;
+ 
+-	ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize);
++	ZArchiveReader(std::FILE* file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize);
+ 
+ 	CacheBlock* GetCachedBlock(uint64_t blockIndex);
+ 	CacheBlock* RecycleLRUBlock(uint64_t newBlockIndex);
+@@ -72,7 +74,7 @@ private:
+ 
+ 	static std::string_view GetName(const std::vector<uint8_t>& nameTable, uint32_t nameOffset);
+ 
+-	std::ifstream m_file;
++	std::FILE* m_file;
+ 	std::vector<_ZARCHIVE::CompressionOffsetRecord> m_offsetRecords;
+ 	std::vector<uint8_t> m_nameTable;
+ 	std::vector<_ZARCHIVE::FileDirectoryEntry> m_fileTree;
+diff --git a/src/zarchivereader.cpp b/src/zarchivereader.cpp
+index 127b58c..2ac58df 100644
 --- a/src/zarchivereader.cpp
 +++ b/src/zarchivereader.cpp
-@@ -14,6 +14,7 @@
+@@ -1,22 +1,51 @@
+ #include "zarchive/zarchivereader.h"
+ #include "zarchive/zarchivecommon.h"
  
- static bool _ifstream_readBytes(std::ifstream& file, uint64_t offset, void* buffer, uint32_t size)
+-#include <fstream>
++#include <cstdio>
++#include <memory>
++
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <io.h>
++#include <windows.h>
++#else
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
+ 
+ #include <zstd.h>
+ #include <cassert>
+ 
+-static uint64_t _ifstream_getFileSize(std::ifstream& file)
++static bool _ifstream_seek(std::FILE* file, uint64_t offset)
  {
-+	file.clear();
- 	file.seekg(offset, std::ios_base::beg);
- 	file.read((char*)buffer, size);
- 	return file.gcount() == size;
-@@ -80,9 +81,27 @@
+-	file.seekg(0, std::ios_base::end);
+-	return (uint64_t)file.tellg();
++#if defined(_WIN32)
++	return _fseeki64(file, (__int64)offset, SEEK_SET) == 0;
++#else
++	return fseeko(file, (off_t)offset, SEEK_SET) == 0;
++#endif
+ }
+ 
+-static bool _ifstream_readBytes(std::ifstream& file, uint64_t offset, void* buffer, uint32_t size)
++static uint64_t _ifstream_getFileSize(std::FILE* file)
+ {
+-	file.seekg(offset, std::ios_base::beg);
+-	file.read((char*)buffer, size);
+-	return file.gcount() == size;
++#if defined(_WIN32)
++	if (_fseeki64(file, 0, SEEK_END) != 0)
++		return 0;
++	auto end = _ftelli64(file);
++#else
++	if (fseeko(file, 0, SEEK_END) != 0)
++		return 0;
++	auto end = ftello(file);
++#endif
++	return end >= 0 ? (uint64_t)end : 0;
++}
++
++static bool _ifstream_readBytes(std::FILE* file, uint64_t offset, void* buffer, uint32_t size)
++{
++	if (!_ifstream_seek(file, offset))
++		return false;
++	return std::fread(buffer, 1, size, file) == size;
+ }
+ 
+ static uint64_t _getValidElementCount(uint64_t size, uint64_t elementSize)
+@@ -28,10 +57,14 @@ static uint64_t _getValidElementCount(uint64_t size, uint64_t elementSize)
+ 
+ ZArchiveReader* ZArchiveReader::OpenFromFile(const std::filesystem::path& path)
+ {
+-	std::ifstream file;
+-	file.open(path, std::ios_base::in | std::ios_base::binary);
+-	if (!file.is_open())
++#if defined(_WIN32)
++	std::FILE* file = _wfopen(path.c_str(), L"rb");
++#else
++	std::FILE* file = std::fopen(path.c_str(), "rb");
++#endif
++	if (file == nullptr)
+ 		return nullptr;
++	std::unique_ptr<std::FILE, int (*)(std::FILE*)> fileGuard(file, std::fclose);
+ 	uint64_t fileSize = _ifstream_getFileSize(file);
+ 	if (fileSize <= sizeof(_ZARCHIVE::Footer))
+ 		return nullptr;
+@@ -80,18 +113,36 @@ ZArchiveReader* ZArchiveReader::OpenFromFile(const std::filesystem::path& path)
  	// verify file tree
  	if (fileTree[0].IsFile())
  		return nullptr; // first entry must be root directory
@@ -49,7 +154,51 @@
  	// read meta data
  	// todo
  
-@@ -238,7 +257,7 @@
+-	ZArchiveReader* cfs = new ZArchiveReader(std::move(file), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size);
++	ZArchiveReader* cfs = new ZArchiveReader(fileGuard.release(), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size);
+ 	return cfs;
+ }
+ 
+-ZArchiveReader::ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize) :
+-	m_file(std::move(file)), m_offsetRecords(std::move(offsetRecords)), m_nameTable(std::move(nameTable)), m_fileTree(std::move(fileTree)),
++ZArchiveReader::ZArchiveReader(std::FILE* file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize) :
++	m_file(file), m_offsetRecords(std::move(offsetRecords)), m_nameTable(std::move(nameTable)), m_fileTree(std::move(fileTree)),
+ 	m_compressedDataOffset(compressedDataOffset), m_compressedDataSize(compressedDataSize)
+ {
+ 	m_blockCount = (uint64_t)m_offsetRecords.size() * _ZARCHIVE::ENTRIES_PER_OFFSETRECORD;
+@@ -119,7 +170,31 @@ ZArchiveReader::ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::Comp
+ 
+ ZArchiveReader::~ZArchiveReader()
+ {
++	if (m_file != nullptr)
++		std::fclose(m_file);
++}
+ 
++bool ZArchiveReader::GetFileIdentity(uint64_t* device, uint64_t* inode) const
++{
++	if (m_file == nullptr)
++		return false;
++#if defined(_WIN32)
++	intptr_t osHandle = _get_osfhandle(_fileno(m_file));
++	if (osHandle == -1)
++		return false;
++	BY_HANDLE_FILE_INFORMATION info {};
++	if (!GetFileInformationByHandle(reinterpret_cast<HANDLE>(osHandle), &info))
++		return false;
++	*device = info.dwVolumeSerialNumber;
++	*inode = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
++#else
++	struct stat fileStat {};
++	if (fstat(fileno(m_file), &fileStat) != 0)
++		return false;
++	*device = (uint64_t)fileStat.st_dev;
++	*inode = (uint64_t)fileStat.st_ino;
++#endif
++	return true;
+ }
+ 
+ ZArchiveNodeHandle ZArchiveReader::LookUp(std::string_view path, bool allowFile, bool allowDirectory)
+@@ -238,7 +313,7 @@ uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t of
  		uint32_t stepSize = std::min<uint32_t>(remainingBytes, _ZARCHIVE::COMPRESSED_BLOCK_SIZE - blockOffset);
  		CacheBlock* block = GetCachedBlock(blockIdx);
  		if (!block)
@@ -58,7 +207,7 @@
  		std::memcpy(bufferU8, block->data + blockOffset, stepSize);
  		rawReadOffset += stepSize;
  		remainingBytes -= stepSize;
-@@ -325,14 +344,18 @@
+@@ -325,14 +400,18 @@ bool ZArchiveReader::LoadBlock(CacheBlock* block)
  	// determine offset and size of compressed block
  	auto& record = m_offsetRecords[recordIndex];
  	uint64_t offset = record.baseOffset;
@@ -80,7 +229,7 @@
  		return false;
  	offset += m_compressedDataOffset;
  	if (compressedSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
-@@ -350,7 +373,7 @@
+@@ -350,7 +429,7 @@ bool ZArchiveReader::LoadBlock(CacheBlock* block)
  // returns empty view on failure
  std::string_view ZArchiveReader::GetName(const std::vector<uint8_t>& nameTable, uint32_t nameOffset)
  {
@@ -89,7 +238,7 @@
  		return "";
  	// parse header
  	uint16_t nameLength = nameTable[nameOffset] & 0x7F;
-@@ -359,7 +382,7 @@
+@@ -359,7 +438,7 @@ std::string_view ZArchiveReader::GetName(const std::vector<uint8_t>& nameTable,
  		// extended 2-byte length
  		if (nameOffset + 1 >= nameTable.size())
  			return "";

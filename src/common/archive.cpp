@@ -101,9 +101,10 @@ std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
 		return nullptr;
 	}
 	std::optional<sys_file_identity_t> identity;
-	sys_file_identity_t                file_identity {};
-	if (SysFileGetIdentity(path, file_identity)) {
-		identity = file_identity;
+	uint64_t                           device = 0;
+	uint64_t                           inode  = 0;
+	if (reader->GetFileIdentity(&device, &inode)) {
+		identity = sys_file_identity_t {device, inode};
 	}
 	return std::make_shared<ZArchiveReaderBackend>(std::move(reader), identity);
 }
@@ -397,6 +398,18 @@ std::optional<File::Info> GetArchiveInfo(const std::filesystem::path& path) {
 				return File::Info {entry->is_file, entry->size};
 			}
 		}
+	}
+	return {};
+}
+
+std::optional<File::Info> GetArchiveInfo(const std::shared_ptr<ArchiveReader>& reader,
+                                         const std::filesystem::path& path) {
+	const auto parsed = ParsePath(path);
+	if (!parsed || !reader) {
+		return {};
+	}
+	if (auto entry = reader->Find(parsed->member)) {
+		return File::Info {entry->is_file, entry->size};
 	}
 	return {};
 }

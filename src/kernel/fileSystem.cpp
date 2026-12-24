@@ -784,7 +784,19 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			}
 		}
 		const auto candidate = current_host / Common::PathFromUtf8(std::string(component));
-		const auto resolved  = ResolveHostComponentPath(candidate);
+		if (!Common::IsArchivePath(current_mount->dir) &&
+		    Common::IsArchivePath(Common::PathFromUtf8(std::string(component)))) {
+			const auto archive_host = Common::GetArchiveHostPath(
+			    Common::PathFromUtf8(std::string(component)));
+			const auto resolved_archive =
+			    ResolveHostComponentPath(current_host / archive_host);
+			const auto canonical_archive = ResolveCanonicalHostPath(resolved_archive);
+			if (canonical_archive.empty() ||
+			    !IsHostPathWithinMount(canonical_archive, current_mount->dir)) {
+				return {};
+			}
+		}
+		const auto resolved = ResolveHostComponentPath(candidate);
 		std::error_code error;
 		const auto      status = std::filesystem::symlink_status(resolved, error);
 		if (!error && std::filesystem::is_symlink(status)) {

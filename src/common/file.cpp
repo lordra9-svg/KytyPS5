@@ -118,6 +118,11 @@ bool File::OpenDirectory(const std::filesystem::path& name) {
 			SysFileClose(host_handle);
 			return false;
 		}
+		const auto reader_info = GetArchiveInfo(reader, name);
+		if (!reader_info || reader_info->is_file) {
+			SysFileClose(host_handle);
+			return false;
+		}
 		m_p->archive_host   = host_handle;
 		m_p->archive_reader = std::move(reader);
 		return true;

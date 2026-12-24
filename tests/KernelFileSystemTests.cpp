@@ -2155,6 +2155,24 @@ void CheckArchiveMount(const std::filesystem::path &root) {
         "archive mount with trailing separator supports parent traversal");
   FileSystem::Umount("/arc");
 #ifndef _WIN32
+  const auto native_archive_root = root / "native-archive-mount";
+  std::filesystem::create_directories(native_archive_root);
+  const auto outside_archive = root / "outside-archive.zar";
+  const auto inside_archive = native_archive_root / "inside.zar";
+  const auto escape_archive = native_archive_root / "escape.zar";
+  std::error_code native_archive_error;
+  std::filesystem::copy_file(archive, outside_archive, native_archive_error);
+  std::filesystem::copy_file(archive, inside_archive, native_archive_error);
+  std::filesystem::create_symlink(outside_archive, escape_archive, native_archive_error);
+  if (!native_archive_error) {
+    FileSystem::Mount(native_archive_root, "/native");
+    const int escaped_archive = FileSystem::KernelOpen("/native/escape.zar!/eboot.bin", 0, 0);
+    const int contained_archive = FileSystem::KernelOpen("/native/inside.zar!/eboot.bin", 0, 0);
+    Check(escaped_archive == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              contained_archive >= 3 && FileSystem::KernelClose(contained_archive) == OK,
+          "native mount archive spellings cannot follow symlinks outside the mount");
+    FileSystem::Umount("/native");
+  }
   const auto handle_archive = root / "archive-handle.zar";
   std::error_code handle_error;
   std::filesystem::copy_file(archive, handle_archive, handle_error);
