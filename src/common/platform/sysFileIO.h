@@ -29,6 +29,7 @@ void        SysFileWrite(const void* data, uint32_t size, sys_file_t& f,
                          uint32_t* bytes_written = nullptr); // NOLINT(google-runtime-references)
 // The open functions return nullptr on failure.
 sys_file_t* SysFileCreate(const std::filesystem::path& file_name);
+sys_file_t* SysFileCreateExclusive(const std::filesystem::path& file_name);
 sys_file_t* SysFileOpenR(const std::filesystem::path& file_name);
 sys_file_t* SysFileOpenW(const std::filesystem::path& file_name);
 sys_file_t* SysFileOpenRw(const std::filesystem::path& file_name);

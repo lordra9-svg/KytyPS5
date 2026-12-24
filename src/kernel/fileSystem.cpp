@@ -506,6 +506,14 @@ static bool IsRenameRecoveryName(std::string_view name) {
 	return true;
 }
 
+static bool IsRenameTempName(std::string_view name) {
+	if (!IsRenameRecoveryName(name)) {
+		return false;
+	}
+	const auto lower = Common::ToLower(name);
+	return lower.find(".meta.tmp-") != std::string::npos;
+}
+
 static bool ReadRenameRecoveryFile(const std::filesystem::path& path, std::string& contents) {
 	contents.clear();
 	std::error_code status_error;
@@ -636,23 +644,34 @@ static std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(std::stri
 
 static bool WriteRenameRecoveryMetadata(const std::filesystem::path& meta_path,
                                         const std::string&           contents) {
-	const auto temp_path = Common::PathFromUtf8(Common::PathToString(meta_path) + ".tmp");
-	Common::File meta_file;
-	if (!meta_file.Create(temp_path)) {
-		return false;
+	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
+		const auto temp_path = Common::PathFromUtf8(Common::PathToString(meta_path) +
+		                                            ".tmp-" + std::to_string(attempt));
+		if (PathEntryExists(temp_path)) {
+			continue;
+		}
+		auto* meta_file = SysFileCreateExclusive(temp_path);
+		if (meta_file == nullptr) {
+			if (PathEntryExists(temp_path)) {
+				continue;
+			}
+			return false;
+		}
+		uint32_t bytes_written = 0;
+		SysFileWrite(contents.data(), static_cast<uint32_t>(contents.size()), *meta_file,
+		             &bytes_written);
+		SysFileClose(meta_file);
+		if (bytes_written != contents.size()) {
+			Common::File::DeleteFile(temp_path);
+			return false;
+		}
+		if (!Common::File::RenameFileReplace(temp_path, meta_path)) {
+			Common::File::DeleteFile(temp_path);
+			return false;
+		}
+		return true;
 	}
-	uint32_t bytes_written = 0;
-	meta_file.Write(contents.data(), static_cast<uint32_t>(contents.size()), &bytes_written);
-	meta_file.Close();
-	if (bytes_written != contents.size()) {
-		Common::File::DeleteFile(temp_path);
-		return false;
-	}
-	if (!Common::File::RenameFileReplace(temp_path, meta_path)) {
-		Common::File::DeleteFile(temp_path);
-		return false;
-	}
-	return true;
+	return false;
 }
 
 static std::string SerializeRenamePointer(std::string_view target_meta) {
@@ -695,7 +714,8 @@ static bool IsRenameRecoveryArtifact(const std::filesystem::path& directory,
 static void HideRenameRecoveryEntries(const std::filesystem::path&         directory,
                                       std::vector<Common::File::DirEntry>& entries) {
 	std::erase_if(entries, [&directory](const auto& entry) {
-		return IsRenameRecoveryArtifact(directory, entry.name);
+		return IsRenameTempName(entry.name) ||
+		       IsRenameRecoveryArtifact(directory, entry.name);
 	});
 }
 
@@ -779,6 +799,9 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 }
 
 static void ReconcileRenameBackups(const std::filesystem::path& directory) {
+	if (g_mount_points == nullptr || g_mount_points->IsHostPathReadOnly(directory)) {
+		return;
+	}
 	std::error_code                iterator_error;
 	std::filesystem::directory_iterator iterator(directory, iterator_error);
 	if (iterator_error) {
@@ -791,6 +814,11 @@ static void ReconcileRenameBackups(const std::filesystem::path& directory) {
 			break;
 		}
 		const auto name = Common::PathToString(iterator->path().filename());
+		if (IsRenameTempName(name)) {
+			std::error_code remove_error;
+			std::filesystem::remove(iterator->path(), remove_error);
+			continue;
+		}
 		if (!IsRenameRecoveryName(name) || !name.ends_with(suffix)) {
 			continue;
 		}
@@ -1033,7 +1061,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		}
 		if (IsRenameRecoveryName(component) && !in_virtual_archive &&
 		    !(current_mount != nullptr && Common::IsArchivePath(current_mount->dir))) {
-			if (current_mount == nullptr || IsRenameRecoveryArtifact(current_host, component)) {
+			if (IsRenameTempName(component) || current_mount == nullptr ||
+			    IsRenameRecoveryArtifact(current_host, component) ||
+			    !PathEntryExists(current_host / Common::PathFromUtf8(std::string(component)))) {
 				return {};
 			}
 		}
@@ -2783,7 +2813,6 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
 	ReconcileRenameBackups(real_name.parent_path());
-	ReconcileRenameBackups(real_name);
 
 	std::error_code link_error;
 	if (std::filesystem::is_symlink(std::filesystem::symlink_status(real_name, link_error))) {
@@ -2798,6 +2827,8 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 	if (info->is_file) {
 		return KERNEL_ERROR_ENOTDIR;
 	}
+
+	ReconcileRenameBackups(real_name);
 
 	std::error_code error;
 	if (!std::filesystem::remove(real_name, error)) {

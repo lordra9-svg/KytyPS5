@@ -69,6 +69,20 @@ sys_file_t* SysFileCreate(const std::filesystem::path& file_name) {
 	return ret;
 }
 
+sys_file_t* SysFileCreateExclusive(const std::filesystem::path& file_name) {
+	auto real_name = get_internal_name(file_name);
+	int  fd = open(real_name.string().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+	if (fd < 0) {
+		return nullptr;
+	}
+	FILE* f = fdopen(fd, "w");
+	if (f == nullptr) {
+		close(fd);
+		return nullptr;
+	}
+	return new sys_file_t {f};
+}
+
 sys_file_t* SysFileOpenR(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, "r");
 }

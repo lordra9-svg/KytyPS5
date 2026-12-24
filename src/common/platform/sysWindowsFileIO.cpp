@@ -60,6 +60,15 @@ sys_file_t* SysFileCreate(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, READ_WRITE_DELETE, CREATE_ALWAYS);
 }
 
+sys_file_t* SysFileCreateExclusive(const std::filesystem::path& file_name) {
+	HANDLE handle = CreateFileW(file_name.c_str(), GENERIC_WRITE, FILE_SHARE_POSIX, nullptr,
+	                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return nullptr;
+	}
+	return new sys_file_t {handle};
+}
+
 sys_file_t* SysFileOpenR(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, GENERIC_READ, OPEN_EXISTING);
 }
