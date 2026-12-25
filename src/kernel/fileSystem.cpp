@@ -660,8 +660,9 @@ static bool WriteRenameRecoveryMetadata(const std::filesystem::path& meta_path,
 		uint32_t bytes_written = 0;
 		SysFileWrite(contents.data(), static_cast<uint32_t>(contents.size()), *meta_file,
 		             &bytes_written);
+		const bool flushed = bytes_written == contents.size() && SysFileFlush(*meta_file);
 		SysFileClose(meta_file);
-		if (bytes_written != contents.size()) {
+		if (!flushed) {
 			Common::File::DeleteFile(temp_path);
 			return false;
 		}
@@ -689,6 +690,10 @@ static std::optional<std::filesystem::path> ParseRenamePointer(std::string_view 
 	return Common::PathFromUtf8(target);
 }
 
+static bool IsRenameMetaName(std::string_view name) {
+	return Common::ToLower(name).ends_with(".meta");
+}
+
 static bool IsRenameRecoveryArtifact(const std::filesystem::path& directory,
                                      std::string_view             name) {
 	if (!IsRenameRecoveryName(name)) {
@@ -696,7 +701,7 @@ static bool IsRenameRecoveryArtifact(const std::filesystem::path& directory,
 	}
 	constexpr std::string_view suffix = ".meta";
 	std::filesystem::path      meta_path;
-	if (name.ends_with(suffix)) {
+	if (IsRenameMetaName(name)) {
 		meta_path = directory / std::string(name);
 	} else {
 		meta_path = directory / (std::string(name) + std::string(suffix));
@@ -730,7 +735,7 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	}
 	if (const auto pointer = ParseRenamePointer(contents)) {
 		const auto pointer_name = Common::PathToString(pointer->filename());
-		if (depth < 2 && pointer_name.ends_with(".meta") &&
+		if (depth < 2 && IsRenameMetaName(pointer_name) &&
 		    IsRenameRecoveryName(pointer_name) && *pointer != meta_path) {
 			if (PathEntryExists(*pointer)) {
 				ReconcileRenameRecoveryFile(*pointer, depth + 1);
@@ -749,9 +754,9 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	if (!record) {
 		return;
 	}
-	const auto meta_name   = Common::PathToString(meta_path.filename());
+	const auto meta_name = Common::PathToString(meta_path.filename());
 	constexpr std::string_view suffix = ".meta";
-	if (!meta_name.ends_with(suffix)) {
+	if (!IsRenameMetaName(meta_name)) {
 		return;
 	}
 	const auto backup_name = meta_name.substr(0, meta_name.size() - suffix.size());
@@ -819,7 +824,7 @@ static void ReconcileRenameBackups(const std::filesystem::path& directory) {
 			std::filesystem::remove(iterator->path(), remove_error);
 			continue;
 		}
-		if (!IsRenameRecoveryName(name) || !name.ends_with(suffix)) {
+		if (!IsRenameRecoveryName(name) || !IsRenameMetaName(name)) {
 			continue;
 		}
 		ReconcileRenameRecoveryFile(iterator->path(), 0);
@@ -2553,8 +2558,7 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
-	if (read_only ||
-	    (!mount_root.empty() && g_mount_points->IsHostPathReadOnly(real_name))) {
+	if (read_only) {
 		if (!Common::File::GetInfo(real_name)) {
 			return KERNEL_ERROR_ENOENT;
 		}

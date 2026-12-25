@@ -80,6 +80,7 @@ sys_file_t* SysFileCreateExclusive(const std::filesystem::path& file_name) {
 		close(fd);
 		return nullptr;
 	}
+	setvbuf(f, nullptr, _IONBF, 0);
 	return new sys_file_t {f};
 }
 
