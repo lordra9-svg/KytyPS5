@@ -24,6 +24,11 @@ struct sys_file_t {
 	FILE* f;
 };
 
+// NOLINTNEXTLINE(readability-identifier-naming)
+struct sys_dir_sync_t {
+	int fd;
+};
+
 // Darwin uses BSD timestamp member names.
 #if defined(__APPLE__)
 #define KYTY_STAT_ATIME_NS(st) ((st).st_atimespec.tv_nsec)
@@ -378,15 +383,22 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
 
-bool SysFileSyncDirectory(const std::filesystem::path& path) {
+sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
 	auto real_path = get_internal_name(path);
 	int  fd = open(real_path.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (fd < 0) {
-		return false;
+		return nullptr;
 	}
-	const bool ok = fsync(fd) == 0;
-	close(fd);
-	return ok;
+	return new sys_dir_sync_t {fd};
+}
+
+bool SysFileSyncDir(sys_dir_sync_t& sync) {
+	return fsync(sync.fd) == 0;
+}
+
+void SysFileCloseDirSync(sys_dir_sync_t* sync) {
+	close(sync->fd);
+	delete sync;
 }
 
 bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {

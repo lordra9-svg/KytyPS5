@@ -18,6 +18,11 @@ struct sys_file_t {
 	HANDLE handle;
 };
 
+// NOLINTNEXTLINE(readability-identifier-naming)
+struct sys_dir_sync_t {
+	HANDLE handle;
+};
+
 // IWYU pragma: no_include <fileapi.h>
 // IWYU pragma: no_include <handleapi.h>
 // IWYU pragma: no_include <minwinbase.h>
@@ -319,21 +324,37 @@ bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesyste
 	                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
-bool SysFileSyncDirectory(const std::filesystem::path& path) {
+sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
 	HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_POSIX, nullptr,
 	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 	if (handle == INVALID_HANDLE_VALUE) {
 		const DWORD error = GetLastError();
 		// Some filesystems and network shares do not allow a writable directory handle; their
 		// metadata ordering is handled by the filesystem itself.
-		return error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_FUNCTION ||
-		       error == ERROR_NOT_SUPPORTED || error == ERROR_SHARING_VIOLATION;
+		if (error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_FUNCTION ||
+		    error == ERROR_NOT_SUPPORTED || error == ERROR_SHARING_VIOLATION) {
+			return new sys_dir_sync_t {nullptr};
+		}
+		return nullptr;
 	}
-	const bool  flushed = FlushFileBuffers(handle) != 0;
+	return new sys_dir_sync_t {handle};
+}
+
+bool SysFileSyncDir(sys_dir_sync_t& sync) {
+	if (sync.handle == nullptr) {
+		return true;
+	}
+	const bool  flushed = FlushFileBuffers(sync.handle) != 0;
 	const DWORD error   = flushed ? ERROR_SUCCESS : GetLastError();
-	CloseHandle(handle);
 	return flushed || error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_FUNCTION ||
 	       error == ERROR_NOT_SUPPORTED;
+}
+
+void SysFileCloseDirSync(sys_dir_sync_t* sync) {
+	if (sync->handle != nullptr) {
+		CloseHandle(sync->handle);
+	}
+	delete sync;
 }
 
 #endif

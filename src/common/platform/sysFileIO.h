@@ -61,6 +61,9 @@ bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out);
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
 bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst);
 bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst);
-bool SysFileSyncDirectory(const std::filesystem::path& path);
+struct sys_dir_sync_t; // NOLINT(readability-identifier-naming)
+sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path);
+bool            SysFileSyncDir(sys_dir_sync_t& sync); // NOLINT(google-runtime-references)
+void            SysFileCloseDirSync(sys_dir_sync_t* sync);
 
 #endif /* KYTY_COMMON_PLATFORM_SYSFILEIO_H_ */

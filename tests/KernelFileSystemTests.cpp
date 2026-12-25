@@ -2127,6 +2127,46 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
   Check(write >= 3 && FileSystem::KernelClose(write) == OK &&
             std::filesystem::exists(folder / "written.bin"),
         "the folder stays writable through another mount");
+
+  const auto overlap_recovery = folder / "overlap-recovery";
+  std::filesystem::create_directories(overlap_recovery);
+  const auto overlap_backup = overlap_recovery / ".kyty-rename-0";
+  const auto overlap_meta = overlap_recovery / ".kyty-rename-0.meta";
+  const auto overlap_source = overlap_recovery / "source";
+  Common::File overlap_backup_file;
+  Common::File overlap_source_file;
+  Common::File overlap_meta_file;
+  Check(overlap_backup_file.Create(overlap_backup) &&
+            overlap_source_file.Create(overlap_source) &&
+            overlap_meta_file.Create(overlap_meta),
+        "create overlapping read-only mount recovery fixtures");
+  overlap_backup_file.Close();
+  overlap_source_file.Close();
+  const std::string overlap_destination_name = "restored.dat";
+  const std::string overlap_source_string = Common::PathToString(overlap_source);
+  sys_file_identity_t overlap_source_identity {};
+  const bool overlap_source_known =
+      SysFileGetEntryIdentity(overlap_source, overlap_source_identity);
+  const std::string overlap_meta_contents =
+      "kyty-rename-v2\nstate=staged\nsource_identity=" +
+      std::string(overlap_source_known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(overlap_source_identity.device) + "\nsource_inode=" +
+      std::to_string(overlap_source_identity.inode) + "\ndestination_length=" +
+      std::to_string(overlap_destination_name.size()) + "\nsource_length=" +
+      std::to_string(overlap_source_string.size()) + "\n" + overlap_destination_name +
+      overlap_source_string;
+  uint32_t overlap_written = 0;
+  overlap_meta_file.Write(overlap_meta_contents.data(),
+                          static_cast<uint32_t>(overlap_meta_contents.size()),
+                          &overlap_written);
+  overlap_meta_file.Close();
+  Check(FileSystem::KernelRename("/hostapp/overlap-recovery/source",
+                                 "/hostapp/overlap-recovery/other-destination") == OK &&
+            std::filesystem::is_regular_file(overlap_recovery / overlap_destination_name) &&
+            !std::filesystem::exists(overlap_backup) &&
+            !std::filesystem::exists(overlap_meta) &&
+            std::filesystem::is_regular_file(overlap_recovery / "other-destination"),
+        "recovery runs when a writable mount overlaps a read-only mount");
   FileSystem::Umount("/hostapp");
   FileSystem::Umount("/app0");
 }
