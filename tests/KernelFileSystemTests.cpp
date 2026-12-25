@@ -1221,6 +1221,28 @@ void TestUtimes() {
             !std::filesystem::exists(mount_root / ".kyty-rename-0"),
         "rename replaces a maximum-length destination using a short backup name");
   Check(Common::File::DeleteFile(long_destination), "remove long-name rename fixture");
+#ifndef _WIN32
+  const auto no_read_dir = mount_root / "utimes-no-read-rename";
+  std::filesystem::create_directories(no_read_dir);
+  Common::File no_read_source;
+  Check(no_read_source.Create(no_read_dir / "source"),
+        "create no-read rename directory fixture");
+  no_read_source.Close();
+  std::error_code no_read_error;
+  std::filesystem::permissions(no_read_dir,
+                               std::filesystem::perms::owner_write |
+                                   std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::replace, no_read_error);
+  if (!no_read_error) {
+    Check(FileSystem::KernelRename("/savedata0/utimes-no-read-rename/source",
+                                   "/savedata0/utimes-no-read-rename/destination") == OK &&
+              std::filesystem::is_regular_file(no_read_dir / "destination"),
+          "rename works in a directory without read permission");
+  }
+  std::filesystem::permissions(no_read_dir, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, no_read_error);
+  std::filesystem::remove_all(no_read_dir);
+#endif
   const auto recovery_dir = mount_root / "utimes-rename-recovery";
   std::filesystem::create_directories(recovery_dir);
   const auto interrupted_backup = recovery_dir / ".kyty-rename-0";
@@ -1257,13 +1279,25 @@ void TestUtimes() {
   Check(FileSystem::KernelOpen("/savedata0/utimes-rename-recovery/.kyty-rename-0.meta", 0, 0) ==
             Libs::LibKernel::KERNEL_ERROR_ENOENT,
         "guest paths cannot access rename recovery namespace");
+  const auto recovery_alias = recovery_dir / "utimes-recovery-alias";
+  std::filesystem::create_symlink(interrupted_meta, recovery_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelOpen("/savedata0/utimes-rename-recovery/utimes-recovery-alias",
+                                 0, 0) == Libs::LibKernel::KERNEL_ERROR_ENOENT,
+          "symlink aliases cannot access rename recovery records");
+  }
+  const auto legacy_temp = recovery_dir / ".kyty-rename-legacy.meta.tmp-0";
+  Common::File legacy_temp_file;
+  Check(legacy_temp_file.Create(legacy_temp), "create legacy recovery temp fixture");
+  legacy_temp_file.Close();
   Check(FileSystem::KernelRename("/savedata0/utimes-rename-recovery/source",
                                  "/savedata0/utimes-rename-recovery/other-destination") == OK &&
             std::filesystem::is_regular_file(recovery_dir / "utimes-restored.dat") &&
             !std::filesystem::exists(interrupted_backup) &&
             !std::filesystem::exists(interrupted_meta) &&
+            std::filesystem::exists(legacy_temp) &&
             std::filesystem::is_regular_file(recovery_dir / "other-destination"),
-        "later rename reconciles an interrupted destination backup");
+        "later rename reconciles an interrupted destination backup without deleting legacy temps");
   std::filesystem::remove_all(recovery_dir);
 
   const auto unlink_alias = mount_root / "utimes-unlink-alias";

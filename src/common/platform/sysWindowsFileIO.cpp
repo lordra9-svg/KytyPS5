@@ -328,32 +328,21 @@ sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
 	HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_POSIX, nullptr,
 	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 	if (handle == INVALID_HANDLE_VALUE) {
-		const DWORD error = GetLastError();
-		// Some filesystems and network shares do not allow a writable directory handle; their
-		// metadata ordering is handled by the filesystem itself.
-		if (error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_FUNCTION ||
-		    error == ERROR_NOT_SUPPORTED || error == ERROR_SHARING_VIOLATION) {
-			return new sys_dir_sync_t {nullptr};
-		}
 		return nullptr;
 	}
 	return new sys_dir_sync_t {handle};
 }
 
+sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
+	return SysFileOpenDirSync(path);
+}
+
 bool SysFileSyncDir(sys_dir_sync_t& sync) {
-	if (sync.handle == nullptr) {
-		return true;
-	}
-	const bool  flushed = FlushFileBuffers(sync.handle) != 0;
-	const DWORD error   = flushed ? ERROR_SUCCESS : GetLastError();
-	return flushed || error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_FUNCTION ||
-	       error == ERROR_NOT_SUPPORTED;
+	return FlushFileBuffers(sync.handle) != 0;
 }
 
 void SysFileCloseDirSync(sys_dir_sync_t* sync) {
-	if (sync->handle != nullptr) {
-		CloseHandle(sync->handle);
-	}
+	CloseHandle(sync->handle);
 	delete sync;
 }
 

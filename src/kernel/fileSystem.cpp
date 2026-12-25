@@ -766,6 +766,22 @@ static bool IsRenameRecoveryArtifact(const std::filesystem::path& directory,
 	return ParseRenameRecoveryMetadata(contents).has_value();
 }
 
+static bool IsRenameRecoveryArtifactPath(const std::filesystem::path& path) {
+	const auto name = Common::PathToString(path.filename());
+	return IsRenameRecoveryName(name) &&
+	       IsRenameRecoveryArtifact(path.parent_path(), name);
+}
+
+static bool SyncRenameDirectory(const std::filesystem::path& directory) {
+	auto* dir_sync = SysFileOpenDirSync(directory);
+	if (dir_sync == nullptr) {
+		return false;
+	}
+	const bool synced = SysFileSyncDir(*dir_sync);
+	SysFileCloseDirSync(dir_sync);
+	return synced;
+}
+
 static void HideRenameRecoveryEntries(const std::filesystem::path&         directory,
                                       std::vector<Common::File::DirEntry>& entries) {
 	std::erase_if(entries, [&directory](const auto& entry) {
@@ -830,7 +846,8 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	const auto destination = directory / record->destination_name;
 	if (record->committed) {
 		std::error_code remove_error;
-		if (std::filesystem::remove(backup_path, remove_error)) {
+		if (std::filesystem::remove(backup_path, remove_error) &&
+		    SyncRenameDirectory(directory)) {
 			std::filesystem::remove(meta_path, remove_error);
 		}
 		return;
@@ -843,7 +860,8 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		    destination_identity.device == record->source_identity.device &&
 		    destination_identity.inode == record->source_identity.inode) {
 			std::error_code remove_error;
-			if (std::filesystem::remove(backup_path, remove_error)) {
+			if (std::filesystem::remove(backup_path, remove_error) &&
+			    SyncRenameDirectory(directory)) {
 				std::filesystem::remove(meta_path, remove_error);
 			}
 		}
@@ -858,7 +876,8 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 			source_intact = true;
 		}
 	}
-	if (source_intact && Common::File::RenameFileNoReplace(backup_path, destination)) {
+	if (source_intact && Common::File::RenameFileNoReplace(backup_path, destination) &&
+	    SyncRenameDirectory(directory)) {
 		std::error_code remove_error;
 		std::filesystem::remove(meta_path, remove_error);
 	}
@@ -880,8 +899,8 @@ static void ReconcileRenameBackups(const std::filesystem::path& directory) {
 		}
 		const auto name = Common::PathToString(iterator->path().filename());
 		if (IsRenameTempName(name)) {
-			std::error_code remove_error;
-			std::filesystem::remove(iterator->path(), remove_error);
+			// Temporary-looking names are hidden from guests, but their contents are not
+			// authenticated, so never delete pre-existing backing entries by name alone.
 			continue;
 		}
 		if (!IsRenameRecoveryName(name) || !IsRenameMetaName(name)) {
@@ -1225,12 +1244,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			in_virtual_archive = true;
 		}
 		const auto resolved = ResolveHostComponentPath(candidate);
-		if (!in_virtual_archive && !Common::IsArchivePath(current_mount->dir)) {
-			const auto resolved_name = Common::PathToString(resolved.filename());
-			if (IsRenameRecoveryName(resolved_name) &&
-			    IsRenameRecoveryArtifact(resolved.parent_path(), resolved_name)) {
-				return {};
-			}
+		if (!in_virtual_archive && !Common::IsArchivePath(current_mount->dir) &&
+		    IsRenameRecoveryArtifactPath(resolved)) {
+			return {};
 		}
 		std::error_code error;
 		const auto      status = std::filesystem::symlink_status(resolved, error);
@@ -1248,9 +1264,13 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				if (target_relative.empty()) {
 					return {};
 				}
-				current_host = target_relative == "."
-				                   ? current_mount->dir
-				                   : current_mount->dir / target_relative;
+				const auto target_path = target_relative == "."
+				                             ? current_mount->dir
+				                             : current_mount->dir / target_relative;
+				if (!in_virtual_archive && IsRenameRecoveryArtifactPath(target_path)) {
+					return {};
+				}
+				current_host = target_path;
 				via_symlink = true;
 			} else {
 				if (directory_qualified && !allow_missing_directory) {
@@ -2442,20 +2462,26 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 
 	Common::File::CreateDirectories(real_to.parent_path());
 
+	const bool needs_staging = to_is_link || to_is_regular;
 	RenameDirSync dir_sync;
-	dir_sync.to = SysFileOpenDirSync(real_to.parent_path());
+	dir_sync.to = needs_staging ? SysFileOpenDirSync(real_to.parent_path())
+	                             : SysFileOpenDirSyncOptional(real_to.parent_path());
 	if (dir_sync.to == nullptr) {
 		return KERNEL_ERROR_EIO;
 	}
-	dir_sync.from = SysFileOpenDirSync(real_from.parent_path());
+	dir_sync.from = needs_staging ? SysFileOpenDirSync(real_from.parent_path())
+	                               : SysFileOpenDirSyncOptional(real_from.parent_path());
 	if (dir_sync.from == nullptr) {
 		return KERNEL_ERROR_EIO;
 	}
 
 	sys_file_identity_t source_identity {};
 	const bool          source_identity_known = SysFileGetEntryIdentity(real_from, source_identity);
-	const std::string   source_path_string    = Common::PathToString(real_from);
-	const bool          cross_directory =
+	if (needs_staging && !source_identity_known) {
+		return KERNEL_ERROR_EIO;
+	}
+	const std::string source_path_string = Common::PathToString(real_from);
+	const bool        cross_directory =
 	    StripTrailingSeparators(real_from.parent_path()) !=
 	    StripTrailingSeparators(real_to.parent_path());
 	const uint64_t transaction_id = NextRenameTransactionId();
@@ -2465,7 +2491,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	std::filesystem::path backup_pointer;
 	bool                  backup_created  = false;
 	bool                  pointer_created = false;
-	if (to_is_link || to_is_regular) {
+	if (needs_staging) {
 		for (uint64_t attempt = 0;; ++attempt) {
 			const auto candidate = real_to.parent_path() /
 			                       (".kyty-rename-" + std::to_string(attempt));
@@ -2546,6 +2572,19 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 					}
 				}
 			}
+			return KERNEL_ERROR_EIO;
+		}
+		bool source_at_destination = !PathEntryExists(real_from) && PathEntryExists(real_to);
+		if (source_at_destination && source_identity_known) {
+			sys_file_identity_t destination_identity {};
+			source_at_destination =
+			    SysFileGetEntryIdentity(real_to, destination_identity) &&
+			    destination_identity.device == source_identity.device &&
+			    destination_identity.inode == source_identity.inode;
+		}
+		if (source_at_destination) {
+			LOGF("\tKernelRename: rollback failed after sync error; rename remains applied\n");
+			return OK;
 		}
 		return KERNEL_ERROR_EIO;
 	}

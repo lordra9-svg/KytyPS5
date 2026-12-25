@@ -383,21 +383,36 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
 
-sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
+static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path, bool optional) {
 	auto real_path = get_internal_name(path);
 	int  fd = open(real_path.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (fd < 0) {
+		if (optional && (errno == EACCES || errno == EPERM)) {
+			// A caller can rename in a directory without read permission; no portable directory
+			// sync handle exists there, so treat synchronization as unsupported.
+			return new sys_dir_sync_t {-1};
+		}
 		return nullptr;
 	}
 	return new sys_dir_sync_t {fd};
 }
 
+sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
+	return OpenDirSync(path, false);
+}
+
+sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
+	return OpenDirSync(path, true);
+}
+
 bool SysFileSyncDir(sys_dir_sync_t& sync) {
-	return fsync(sync.fd) == 0;
+	return sync.fd < 0 || fsync(sync.fd) == 0;
 }
 
 void SysFileCloseDirSync(sys_dir_sync_t* sync) {
-	close(sync->fd);
+	if (sync->fd >= 0) {
+		close(sync->fd);
+	}
 	delete sync;
 }
 
