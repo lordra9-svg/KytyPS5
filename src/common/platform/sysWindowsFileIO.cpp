@@ -318,4 +318,8 @@ bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesyste
 	return MoveFileExW(src_wide.c_str(), dst_wide.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 }
 
+bool SysFileSyncDirectory(const std::filesystem::path& /*path*/) {
+	return true;
+}
+
 #endif

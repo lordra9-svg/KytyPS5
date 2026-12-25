@@ -377,6 +377,17 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
 
+bool SysFileSyncDirectory(const std::filesystem::path& path) {
+	auto real_path = get_internal_name(path);
+	int  fd = open(real_path.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	const bool ok = fsync(fd) == 0;
+	close(fd);
+	return ok;
+}
+
 bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
 	auto real_src = get_internal_name(src);
 	auto real_dst = get_internal_name(dst);

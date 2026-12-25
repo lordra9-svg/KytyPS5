@@ -61,5 +61,6 @@ bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out);
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
 bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst);
 bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst);
+bool SysFileSyncDirectory(const std::filesystem::path& path);
 
 #endif /* KYTY_COMMON_PLATFORM_SYSFILEIO_H_ */

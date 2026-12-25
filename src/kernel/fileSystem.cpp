@@ -85,7 +85,7 @@ public:
 	                                                bool allow_missing_directory = false,
 	                                                std::filesystem::path* mount_root = nullptr,
 	                                                bool follow_final_symlink = true);
-	[[nodiscard]] bool IsHostPathReadOnly(const std::filesystem::path& path);
+	[[nodiscard]] bool IsRecoveryPathWritable(const std::filesystem::path& path);
 	[[nodiscard]] bool                  IsMountPoint(const std::string& point);
 
 private:
@@ -493,6 +493,15 @@ static constexpr std::string_view kRenameBackupMagic    = "kyty-rename-v2\n";
 static constexpr std::string_view kRenamePointerMagic   = "kyty-rename-pointer-v1\n";
 static constexpr std::string_view kRenameBackupPrefix   = ".kyty-rename-";
 constexpr uint64_t                kRenameRecoveryMaxSize = 128u * 1024u;
+static std::atomic<uint64_t>      g_rename_transaction_counter {0};
+
+static uint64_t NextRenameTransactionId() {
+	static const auto seed =
+	    static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+	auto id = seed ^ (g_rename_transaction_counter.fetch_add(1, std::memory_order_relaxed) *
+	                  0x9e3779b97f4a7c15ull);
+	return id == 0 ? 1 : id;
+}
 
 static bool IsRenameRecoveryName(std::string_view name) {
 	if (name.size() < kRenameBackupPrefix.size()) {
@@ -551,6 +560,8 @@ struct RenameRecoveryRecord {
 	std::filesystem::path source_path;
 	bool                  committed             = false;
 	bool                  source_identity_known = false;
+	bool                  has_transaction       = false;
+	uint64_t              transaction_id        = 0;
 	sys_file_identity_t   source_identity {};
 };
 
@@ -558,9 +569,11 @@ static std::string SerializeRenameRecoveryMetadata(std::string_view destination_
                                                    std::string_view source_path,
                                                    bool committed,
                                                    bool source_identity_known,
-                                                   const sys_file_identity_t& source_identity) {
+                                                   const sys_file_identity_t& source_identity,
+                                                   uint64_t transaction_id) {
 	std::string out(kRenameBackupMagic);
 	out += committed ? "state=committed\n" : "state=staged\n";
+	out += "transaction=" + std::to_string(transaction_id) + "\n";
 	out += source_identity_known ? "source_identity=1\n" : "source_identity=0\n";
 	out += "source_device=" + std::to_string(source_identity.device) + "\n";
 	out += "source_inode=" + std::to_string(source_identity.inode) + "\n";
@@ -598,6 +611,11 @@ static std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(std::stri
 			record.committed = false;
 		} else if (line == "state=committed") {
 			record.committed = true;
+		} else if (line.starts_with("transaction=")) {
+			if (!parse_u64(line.substr(12), record.transaction_id)) {
+				return {};
+			}
+			record.has_transaction = true;
 		} else if (line.starts_with("source_identity=")) {
 			record.source_identity_known = line.substr(16) == "1";
 		} else if (line.starts_with("source_device=")) {
@@ -670,24 +688,43 @@ static bool WriteRenameRecoveryMetadata(const std::filesystem::path& meta_path,
 			Common::File::DeleteFile(temp_path);
 			return false;
 		}
+		SysFileSyncDirectory(meta_path.parent_path());
 		return true;
 	}
 	return false;
 }
 
-static std::string SerializeRenamePointer(std::string_view target_meta) {
-	return std::string(kRenamePointerMagic) + std::string(target_meta);
+static std::string SerializeRenamePointer(uint64_t transaction_id, std::string_view target_meta) {
+	return std::string(kRenamePointerMagic) + std::to_string(transaction_id) + "\n" +
+	       std::string(target_meta);
 }
 
-static std::optional<std::filesystem::path> ParseRenamePointer(std::string_view contents) {
+struct RenamePointer {
+	uint64_t              transaction_id = 0;
+	std::filesystem::path target_meta;
+};
+
+static std::optional<RenamePointer> ParseRenamePointer(std::string_view contents) {
 	if (!contents.starts_with(kRenamePointerMagic)) {
 		return {};
 	}
-	const auto target = contents.substr(kRenamePointerMagic.size());
+	const auto rest     = contents.substr(kRenamePointerMagic.size());
+	const auto line_end = rest.find('\n');
+	if (line_end == std::string_view::npos) {
+		return {};
+	}
+	uint64_t   transaction_id = 0;
+	const auto id_text        = rest.substr(0, line_end);
+	const auto result =
+	    std::from_chars(id_text.data(), id_text.data() + id_text.size(), transaction_id);
+	if (result.ec != std::errc() || result.ptr != id_text.data() + id_text.size()) {
+		return {};
+	}
+	const auto target = rest.substr(line_end + 1);
 	if (target.empty()) {
 		return {};
 	}
-	return Common::PathFromUtf8(target);
+	return RenamePointer {transaction_id, Common::PathFromUtf8(target)};
 }
 
 static bool IsRenameMetaName(std::string_view name) {
@@ -726,7 +763,7 @@ static void HideRenameRecoveryEntries(const std::filesystem::path&         direc
 
 static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, int depth) {
 	const auto directory = meta_path.parent_path();
-	if (g_mount_points == nullptr || g_mount_points->IsHostPathReadOnly(directory)) {
+	if (g_mount_points == nullptr || !g_mount_points->IsRecoveryPathWritable(directory)) {
 		return;
 	}
 	std::string contents;
@@ -734,13 +771,24 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		return;
 	}
 	if (const auto pointer = ParseRenamePointer(contents)) {
-		const auto pointer_name = Common::PathToString(pointer->filename());
+		const auto pointer_name = Common::PathToString(pointer->target_meta.filename());
 		if (depth < 2 && IsRenameMetaName(pointer_name) &&
-		    IsRenameRecoveryName(pointer_name) && *pointer != meta_path) {
-			if (PathEntryExists(*pointer)) {
-				ReconcileRenameRecoveryFile(*pointer, depth + 1);
+		    IsRenameRecoveryName(pointer_name) && pointer->target_meta != meta_path) {
+			std::string target_contents;
+			bool        transaction_matches = false;
+			if (ReadRenameRecoveryFile(pointer->target_meta, target_contents)) {
+				const auto target_record = ParseRenameRecoveryMetadata(target_contents);
+				transaction_matches =
+				    target_record && target_record->has_transaction &&
+				    target_record->transaction_id == pointer->transaction_id;
 			}
-			if (!PathEntryExists(*pointer)) {
+			if (transaction_matches) {
+				ReconcileRenameRecoveryFile(pointer->target_meta, depth + 1);
+				if (!PathEntryExists(pointer->target_meta)) {
+					std::error_code remove_error;
+					std::filesystem::remove(meta_path, remove_error);
+				}
+			} else if (!PathEntryExists(pointer->target_meta)) {
 				std::error_code remove_error;
 				std::filesystem::remove(meta_path, remove_error);
 			}
@@ -804,7 +852,7 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 }
 
 static void ReconcileRenameBackups(const std::filesystem::path& directory) {
-	if (g_mount_points == nullptr || g_mount_points->IsHostPathReadOnly(directory)) {
+	if (g_mount_points == nullptr || !g_mount_points->IsRecoveryPathWritable(directory)) {
 		return;
 	}
 	std::error_code                iterator_error;
@@ -1251,12 +1299,19 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	return current_host;
 }
 
-bool MountPoints::IsHostPathReadOnly(const std::filesystem::path& path) {
+bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
 	Common::LockGuard lock(m_mutex);
-	return std::ranges::any_of(m_mount_pairs, [&path](const MountPair& mount) {
-		return !Common::IsArchivePath(mount.dir) && mount.read_only &&
-		       IsHostPathWithinMount(path, mount.dir);
-	});
+	bool             writable = false;
+	for (const auto& mount: m_mount_pairs) {
+		if (Common::IsArchivePath(mount.dir) || !IsHostPathWithinMount(path, mount.dir)) {
+			continue;
+		}
+		if (mount.read_only) {
+			return false;
+		}
+		writable = true;
+	}
+	return writable;
 }
 
 void Initialize() {
@@ -2385,6 +2440,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	const bool          cross_directory =
 	    StripTrailingSeparators(real_from.parent_path()) !=
 	    StripTrailingSeparators(real_to.parent_path());
+	const uint64_t transaction_id = NextRenameTransactionId();
 
 	std::filesystem::path backup;
 	std::filesystem::path backup_meta;
@@ -2405,7 +2461,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		}
 		const std::string meta_contents = SerializeRenameRecoveryMetadata(
 		    Common::PathToString(real_to.filename()), source_path_string, false,
-		    source_identity_known, source_identity);
+		    source_identity_known, source_identity, transaction_id);
 		if (!ParseRenameRecoveryMetadata(meta_contents).has_value() ||
 		    !WriteRenameRecoveryMetadata(backup_meta, meta_contents)) {
 			return KERNEL_ERROR_EIO;
@@ -2418,8 +2474,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 					break;
 				}
 			}
-			const std::string pointer_contents =
-			    SerializeRenamePointer(Common::PathToString(backup_meta));
+			const std::string pointer_contents = SerializeRenamePointer(
+			    transaction_id, Common::PathToString(backup_meta));
 			if (!ParseRenamePointer(pointer_contents).has_value() ||
 			    !WriteRenameRecoveryMetadata(backup_pointer, pointer_contents)) {
 				Common::File::DeleteFile(backup_meta);
@@ -2434,6 +2490,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			}
 			return KERNEL_ERROR_EIO;
 		}
+		SysFileSyncDirectory(real_to.parent_path());
 		backup_created = true;
 	}
 
@@ -2446,10 +2503,12 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		}
 		return KERNEL_ERROR_EIO;
 	}
+	SysFileSyncDirectory(real_from.parent_path());
+	SysFileSyncDirectory(real_to.parent_path());
 	if (backup_created) {
 		const std::string committed_meta = SerializeRenameRecoveryMetadata(
 		    Common::PathToString(real_to.filename()), source_path_string, true,
-		    source_identity_known, source_identity);
+		    source_identity_known, source_identity, transaction_id);
 		if (ParseRenameRecoveryMetadata(committed_meta).has_value() &&
 		    WriteRenameRecoveryMetadata(backup_meta, committed_meta)) {
 			std::error_code remove_error;
