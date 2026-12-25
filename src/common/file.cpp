@@ -95,10 +95,6 @@ bool File::OpenDirectory(const std::filesystem::path& name) {
 
 	m_file_name = name;
 	if (IsArchivePath(name)) {
-		const auto info = GetArchiveInfo(name);
-		if (!info || info->is_file) {
-			return false;
-		}
 		if (m_p->archive_host != nullptr) {
 			SysFileClose(m_p->archive_host);
 			m_p->archive_host = nullptr;
@@ -239,6 +235,16 @@ bool File::Unlink() {
 		return false;
 	}
 
+	sys_file_identity_t handle_identity {};
+	sys_file_identity_t entry_identity {};
+	const bool          same_entry =
+	    SysFileGetIdentity(*m_p->f, handle_identity) &&
+	    SysFileGetEntryIdentity(m_file_name, entry_identity) &&
+	    handle_identity.device == entry_identity.device &&
+	    handle_identity.inode == entry_identity.inode;
+	if (!same_entry) {
+		return SysFileDeleteFile(m_file_name);
+	}
 	return SysFileUnlink(*m_p->f, m_file_name);
 }
 

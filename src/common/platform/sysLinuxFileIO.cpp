@@ -77,6 +77,7 @@ sys_file_t* SysFileCreateExclusive(const std::filesystem::path& file_name) {
 	}
 	FILE* f = fdopen(fd, "w");
 	if (f == nullptr) {
+		unlink(real_name.string().c_str());
 		close(fd);
 		return nullptr;
 	}

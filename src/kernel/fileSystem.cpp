@@ -688,8 +688,7 @@ static bool WriteRenameRecoveryMetadata(const std::filesystem::path& meta_path,
 			Common::File::DeleteFile(temp_path);
 			return false;
 		}
-		SysFileSyncDirectory(meta_path.parent_path());
-		return true;
+		return SysFileSyncDirectory(meta_path.parent_path());
 	}
 	return false;
 }
@@ -860,7 +859,6 @@ static void ReconcileRenameBackups(const std::filesystem::path& directory) {
 	if (iterator_error) {
 		return;
 	}
-	constexpr std::string_view suffix = ".meta";
 	for (; iterator != std::filesystem::directory_iterator();
 	     iterator.increment(iterator_error)) {
 		if (iterator_error) {
@@ -2490,7 +2488,15 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			}
 			return KERNEL_ERROR_EIO;
 		}
-		SysFileSyncDirectory(real_to.parent_path());
+		if (!SysFileSyncDirectory(real_to.parent_path())) {
+			if (Common::File::RenameFileNoReplace(backup, real_to)) {
+				Common::File::DeleteFile(backup_meta);
+				if (pointer_created) {
+					Common::File::DeleteFile(backup_pointer);
+				}
+			}
+			return KERNEL_ERROR_EIO;
+		}
 		backup_created = true;
 	}
 
@@ -2503,26 +2509,30 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		}
 		return KERNEL_ERROR_EIO;
 	}
-	SysFileSyncDirectory(real_from.parent_path());
-	SysFileSyncDirectory(real_to.parent_path());
+	const bool from_synced = SysFileSyncDirectory(real_from.parent_path());
+	const bool to_synced   = SysFileSyncDirectory(real_to.parent_path());
+	if (!from_synced || !to_synced) {
+		LOGF("\tKernelRename: failed to sync renamed directories\n");
+		return KERNEL_ERROR_EIO;
+	}
 	if (backup_created) {
 		const std::string committed_meta = SerializeRenameRecoveryMetadata(
 		    Common::PathToString(real_to.filename()), source_path_string, true,
 		    source_identity_known, source_identity, transaction_id);
-		if (ParseRenameRecoveryMetadata(committed_meta).has_value() &&
-		    WriteRenameRecoveryMetadata(backup_meta, committed_meta)) {
-			std::error_code remove_error;
-			if (std::filesystem::remove(backup, remove_error)) {
-				std::filesystem::remove(backup_meta, remove_error);
-				if (pointer_created) {
-					std::filesystem::remove(backup_pointer, remove_error);
-				}
-			} else {
-				LOGF("\tKernelRename: failed to remove backup %s\n",
-				     Common::PathToString(backup).c_str());
+		if (!ParseRenameRecoveryMetadata(committed_meta).has_value() ||
+		    !WriteRenameRecoveryMetadata(backup_meta, committed_meta)) {
+			LOGF("\tKernelRename: failed to mark recovery record committed\n");
+			return KERNEL_ERROR_EIO;
+		}
+		std::error_code remove_error;
+		if (std::filesystem::remove(backup, remove_error)) {
+			std::filesystem::remove(backup_meta, remove_error);
+			if (pointer_created) {
+				std::filesystem::remove(backup_pointer, remove_error);
 			}
 		} else {
-			LOGF("\tKernelRename: failed to mark recovery record committed\n");
+			LOGF("\tKernelRename: failed to remove backup %s\n",
+			     Common::PathToString(backup).c_str());
 		}
 	}
 

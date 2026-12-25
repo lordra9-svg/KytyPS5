@@ -1181,6 +1181,27 @@ void TestUtimes() {
             !std::filesystem::exists(replace_destination.string() + ".kyty-rename-0"),
         "rename replaces an existing destination and removes its backup");
   Check(Common::File::DeleteFile(replace_destination), "remove rename replacement fixture");
+  const auto stale_unlink_old = mount_root / "utimes-stale-unlink-old";
+  const auto stale_unlink_source = mount_root / "utimes-stale-unlink-source";
+  Common::File stale_unlink_old_file;
+  Common::File stale_unlink_source_file;
+  Check(stale_unlink_old_file.Create(stale_unlink_old) &&
+            stale_unlink_source_file.Create(stale_unlink_source),
+        "create stale descriptor rename fixtures");
+  stale_unlink_old_file.Close();
+  stale_unlink_source_file.Close();
+  const int stale_unlink_fd =
+      FileSystem::KernelOpen("/savedata0/utimes-stale-unlink-old", 0x602, 0777);
+  Check(stale_unlink_fd >= 3 &&
+            FileSystem::KernelRename("/savedata0/utimes-stale-unlink-source",
+                                     "/savedata0/utimes-stale-unlink-old") == OK,
+        "rename replaces a destination with a retained descriptor");
+  Check(FileSystem::KernelUnlink("/savedata0/utimes-stale-unlink-old") == OK &&
+            !std::filesystem::exists(stale_unlink_old) &&
+            !std::filesystem::exists(stale_unlink_source),
+        "unlink removes the current directory entry after an overwrite rename");
+  Check(FileSystem::KernelClose(stale_unlink_fd) == OK,
+        "close retained overwrite rename descriptor");
   const auto long_source = mount_root / std::string(255, 's');
   const auto long_destination = mount_root / std::string(255, 'd');
   Common::File long_source_file;
