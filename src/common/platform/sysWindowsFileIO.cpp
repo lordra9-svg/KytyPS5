@@ -21,6 +21,7 @@ struct sys_file_t {
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_dir_sync_t {
 	HANDLE handle;
+	bool   optional;
 };
 
 // IWYU pragma: no_include <fileapi.h>
@@ -330,19 +331,46 @@ sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
 	if (handle == INVALID_HANDLE_VALUE) {
 		return nullptr;
 	}
-	return new sys_dir_sync_t {handle};
+	return new sys_dir_sync_t {handle, false};
 }
 
 sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
-	return SysFileOpenDirSync(path);
+	HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_POSIX, nullptr,
+	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		const DWORD error = GetLastError();
+		if (error == ERROR_ACCESS_DENIED) {
+			// A caller may rename without permission to open the parent directory for write.
+			// FlushFileBuffers requires that access, so treat synchronization as unsupported
+			// instead of rejecting an otherwise permitted rename.
+			return new sys_dir_sync_t {INVALID_HANDLE_VALUE, true};
+		}
+		return nullptr;
+	}
+	return new sys_dir_sync_t {handle, true};
 }
 
 bool SysFileSyncDir(sys_dir_sync_t& sync) {
-	return FlushFileBuffers(sync.handle) != 0;
+	if (sync.handle == INVALID_HANDLE_VALUE) {
+		return true;
+	}
+	if (FlushFileBuffers(sync.handle) != 0) {
+		return true;
+	}
+	const DWORD error = GetLastError();
+	if (sync.optional && (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED)) {
+		// Some filesystems permit the move but do not implement flushing a directory handle.
+		// Only optional synchronization may treat that as unsupported; required callers still
+		// receive the failure.
+		return true;
+	}
+	return false;
 }
 
 void SysFileCloseDirSync(sys_dir_sync_t* sync) {
-	CloseHandle(sync->handle);
+	if (sync->handle != INVALID_HANDLE_VALUE) {
+		CloseHandle(sync->handle);
+	}
 	delete sync;
 }
 

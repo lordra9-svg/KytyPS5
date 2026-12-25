@@ -1225,9 +1225,12 @@ void TestUtimes() {
   const auto no_read_dir = mount_root / "utimes-no-read-rename";
   std::filesystem::create_directories(no_read_dir);
   Common::File no_read_source;
-  Check(no_read_source.Create(no_read_dir / "source"),
-        "create no-read rename directory fixture");
+  Common::File no_read_destination;
+  Check(no_read_source.Create(no_read_dir / "source") &&
+            no_read_destination.Create(no_read_dir / "destination"),
+        "create no-read rename directory fixtures");
   no_read_source.Close();
+  no_read_destination.Close();
   std::error_code no_read_error;
   std::filesystem::permissions(no_read_dir,
                                std::filesystem::perms::owner_write |
@@ -1236,8 +1239,14 @@ void TestUtimes() {
   if (!no_read_error) {
     Check(FileSystem::KernelRename("/savedata0/utimes-no-read-rename/source",
                                    "/savedata0/utimes-no-read-rename/destination") == OK &&
-              std::filesystem::is_regular_file(no_read_dir / "destination"),
-          "rename works in a directory without read permission");
+              std::filesystem::is_regular_file(no_read_dir / "destination") &&
+              !std::filesystem::exists(no_read_dir / ".kyty-rename-0") &&
+              !std::filesystem::exists(no_read_dir / ".kyty-rename-0.meta"),
+          "rename replaces a destination in a directory without read permission");
+    Check(FileSystem::KernelRename("/savedata0/utimes-no-read-rename/destination",
+                                   "/savedata0/utimes-no-read-rename/moved") == OK &&
+              std::filesystem::is_regular_file(no_read_dir / "moved"),
+          "rename moves to a vacant destination without directory read permission");
   }
   std::filesystem::permissions(no_read_dir, std::filesystem::perms::owner_all,
                                std::filesystem::perm_options::replace, no_read_error);
@@ -1299,6 +1308,63 @@ void TestUtimes() {
             std::filesystem::is_regular_file(recovery_dir / "other-destination"),
         "later rename reconciles an interrupted destination backup without deleting legacy temps");
   std::filesystem::remove_all(recovery_dir);
+
+  const auto create_interrupted_rename_fixture =
+      [&](const std::filesystem::path& directory, const std::string& destination_name) {
+        std::filesystem::create_directories(directory);
+        const auto backup_path = directory / ".kyty-rename-0";
+        const auto source_path = directory / "source";
+        const auto meta_path   = directory / ".kyty-rename-0.meta";
+        Common::File backup_file;
+        Common::File source_file;
+        Common::File meta_file;
+        if (!backup_file.Create(backup_path) || !source_file.Create(source_path) ||
+            !meta_file.Create(meta_path)) {
+          return false;
+        }
+        uint32_t written = 0;
+        backup_file.Write("o", 1, &written);
+        backup_file.Close();
+        source_file.Close();
+        sys_file_identity_t source_identity {};
+        const bool source_known = SysFileGetEntryIdentity(source_path, source_identity);
+        const std::string source_string = Common::PathToString(source_path);
+        const std::string meta =
+            "kyty-rename-v2\nstate=staged\nsource_identity=" +
+            std::string(source_known ? "1" : "0") + "\nsource_device=" +
+            std::to_string(source_identity.device) + "\nsource_inode=" +
+            std::to_string(source_identity.inode) + "\ndestination_length=" +
+            std::to_string(destination_name.size()) + "\nsource_length=" +
+            std::to_string(source_string.size()) + "\n" + destination_name + source_string;
+        meta_file.Write(meta.data(), static_cast<uint32_t>(meta.size()), &written);
+        meta_file.Close();
+        return true;
+      };
+  const auto open_recovery_dir = mount_root / "utimes-open-recovery";
+  Check(create_interrupted_rename_fixture(open_recovery_dir, "restored-by-open.dat"),
+        "create open recovery fixture");
+  const int recovered_fd =
+      FileSystem::KernelOpen("/savedata0/utimes-open-recovery/restored-by-open.dat", 0, 0);
+  Check(recovered_fd >= 3 &&
+            std::filesystem::is_regular_file(open_recovery_dir / "restored-by-open.dat") &&
+            !std::filesystem::exists(open_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(open_recovery_dir / ".kyty-rename-0.meta"),
+        "open reconciles an interrupted rename before checking the destination");
+  if (recovered_fd >= 3) {
+    FileSystem::KernelClose(recovered_fd);
+  }
+  std::filesystem::remove_all(open_recovery_dir);
+  const auto stat_recovery_dir = mount_root / "utimes-stat-recovery";
+  Check(create_interrupted_rename_fixture(stat_recovery_dir, "restored-by-stat.dat"),
+        "create stat recovery fixture");
+  FileSystem::FileStat recovered_stat {};
+  Check(FileSystem::KernelStat("/savedata0/utimes-stat-recovery/restored-by-stat.dat",
+                               &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(stat_recovery_dir / "restored-by-stat.dat") &&
+            !std::filesystem::exists(stat_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(stat_recovery_dir / ".kyty-rename-0.meta"),
+        "stat reconciles an interrupted rename before reporting the destination");
+  std::filesystem::remove_all(stat_recovery_dir);
 
   const auto unlink_alias = mount_root / "utimes-unlink-alias";
   std::filesystem::create_symlink(mutation_target, unlink_alias, link_error);

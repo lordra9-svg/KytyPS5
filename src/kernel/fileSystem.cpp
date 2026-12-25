@@ -910,6 +910,22 @@ static void ReconcileRenameBackups(const std::filesystem::path& directory) {
 	}
 }
 
+static void ReconcileRenameBackupsForPath(const std::filesystem::path& path) {
+	if (path.empty() || g_mount_points == nullptr) {
+		return;
+	}
+	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
+	ReconcileRenameBackups(path.parent_path());
+}
+
+static void ReconcileRenameBackupsForDirectory(const std::filesystem::path& directory) {
+	if (directory.empty() || g_mount_points == nullptr) {
+		return;
+	}
+	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
+	ReconcileRenameBackups(directory);
+}
+
 static std::filesystem::path StripTrailingSeparators(std::filesystem::path path) {
 	while (path.filename().empty() && path.has_parent_path() && path != path.root_path()) {
 		path = path.parent_path();
@@ -1453,6 +1469,7 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		g_files->DeleteDescriptor(descriptor);
 		return KERNEL_ERROR_ENOENT;
 	}
+	ReconcileRenameBackupsForPath(file->real_name);
 
 	const auto info = Common::File::GetInfo(file->real_name);
 	const bool dir_exist = info && !info->is_file;
@@ -1487,6 +1504,8 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		}
 
 		EXIT_NOT_IMPLEMENTED(rw_mode != Common::File::Mode::Read);
+
+		ReconcileRenameBackupsForDirectory(file->real_name);
 
 		// Keep the opened directory so the cached entries and fstat describe this directory even
 		// if the path is removed and recreated.
@@ -2123,7 +2142,9 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 		return StatHostPath(real_root, sb);
 	}
 
-	return StatHostPath(g_mount_points->ResolvePath(path), sb);
+	const auto real_name = g_mount_points->ResolvePath(path);
+	ReconcileRenameBackupsForPath(real_name);
+	return StatHostPath(real_name, sb);
 }
 
 int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
@@ -2245,6 +2266,7 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
+	ReconcileRenameBackupsForPath(real_name);
 	if (read_only) {
 		const auto info = Common::File::GetInfo(real_name);
 		if (!info) {
@@ -2557,8 +2579,17 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		}
 		return KERNEL_ERROR_EIO;
 	}
-	const bool from_synced = SysFileSyncDir(*dir_sync.from);
-	const bool to_synced   = SysFileSyncDir(*dir_sync.to);
+	bool from_synced = SysFileSyncDir(*dir_sync.from);
+	bool to_synced   = SysFileSyncDir(*dir_sync.to);
+	if (!from_synced || !to_synced) {
+		// Retry once before giving up on durability; transient flush failures may clear.
+		if (!from_synced) {
+			from_synced = SysFileSyncDir(*dir_sync.from);
+		}
+		if (!to_synced) {
+			to_synced = SysFileSyncDir(*dir_sync.to);
+		}
+	}
 	if (!from_synced || !to_synced) {
 		LOGF("\tKernelRename: failed to sync renamed directories\n");
 		if (Common::File::RenameFileNoReplace(real_to, real_from)) {
@@ -2583,8 +2614,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			    destination_identity.inode == source_identity.inode;
 		}
 		if (source_at_destination) {
-			LOGF("\tKernelRename: rollback failed after sync error; rename remains applied\n");
-			return OK;
+			LOGF("\tKernelRename: rollback failed after sync error; rename remains applied but "
+			     "durability is unconfirmed\n");
 		}
 		return KERNEL_ERROR_EIO;
 	}
@@ -2702,6 +2733,7 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
+	ReconcileRenameBackupsForPath(real_name);
 	if (read_only) {
 		if (!Common::File::GetInfo(real_name)) {
 			return KERNEL_ERROR_ENOENT;
@@ -2806,6 +2838,13 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 			result = ::futimens(fd, native_times);
 #else
 			result = ::utimensat(fd, "", native_times, AT_EMPTY_PATH);
+			if (result != 0 && (errno == EINVAL || errno == ENOSYS)) {
+				// Linux kernels before 5.8 reject AT_EMPTY_PATH for utimensat. Address the
+				// verified descriptor through procfs so the update still targets that object.
+				char proc_path[64] {};
+				std::snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+				result = ::utimensat(AT_FDCWD, proc_path, native_times, 0);
+			}
 #endif
 			const int error = result != 0 ? errno : 0;
 			::close(fd);
@@ -3006,6 +3045,7 @@ int KYTY_SYSV_ABI KernelCheckReachability(const char* path) {
 	}
 
 	auto real_name = g_mount_points->ResolvePath(mounted_path);
+	ReconcileRenameBackupsForPath(real_name);
 
 	return Common::File::GetInfo(real_name) ? OK : KERNEL_ERROR_ENOENT;
 }

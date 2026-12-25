@@ -383,13 +383,14 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
 
-static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path, bool optional) {
+static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
 	auto real_path = get_internal_name(path);
 	int  fd = open(real_path.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (fd < 0) {
-		if (optional && (errno == EACCES || errno == EPERM)) {
-			// A caller can rename in a directory without read permission; no portable directory
-			// sync handle exists there, so treat synchronization as unsupported.
+		if (errno == EACCES || errno == EPERM) {
+			// A caller can rename in a directory without read permission. O_PATH descriptors
+			// cannot be fsynced, so record that synchronization must fall back to a
+			// process-wide sync that does not require directory read access.
 			return new sys_dir_sync_t {-1};
 		}
 		return nullptr;
@@ -398,15 +399,21 @@ static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path, bool optio
 }
 
 sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
-	return OpenDirSync(path, false);
+	return OpenDirSync(path);
 }
 
 sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
-	return OpenDirSync(path, true);
+	return OpenDirSync(path);
 }
 
 bool SysFileSyncDir(sys_dir_sync_t& sync) {
-	return sync.fd < 0 || fsync(sync.fd) == 0;
+	if (sync.fd < 0) {
+		// No readable directory handle is available, but the caller still needs durability
+		// confirmation; sync all filesystems so the rename is not acknowledged before writeback.
+		::sync();
+		return true;
+	}
+	return fsync(sync.fd) == 0;
 }
 
 void SysFileCloseDirSync(sys_dir_sync_t* sync) {
