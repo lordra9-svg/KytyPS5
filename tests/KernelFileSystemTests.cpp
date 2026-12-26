@@ -1428,6 +1428,28 @@ void TestUtimes() {
         "installing recovery leaves the backup when source and destination are both absent");
   std::filesystem::remove_all(installing_missing_recovery_dir);
 
+  const auto installing_destination_recovery_dir =
+      mount_root / "utimes-installing-destination-recovery";
+  Check(create_interrupted_rename_fixture(installing_destination_recovery_dir,
+                                          "matched-installing.dat", "installing"),
+        "create installing-state matched-destination recovery fixture");
+  std::error_code hard_link_error;
+  std::filesystem::create_hard_link(installing_destination_recovery_dir / "source",
+                                    installing_destination_recovery_dir /
+                                        "matched-installing.dat",
+                                    hard_link_error);
+  Check(!hard_link_error &&
+            FileSystem::KernelStat(
+                "/savedata0/utimes-installing-destination-recovery/matched-installing.dat",
+                &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                installing_destination_recovery_dir / "matched-installing.dat") &&
+            !std::filesystem::exists(installing_destination_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(
+                installing_destination_recovery_dir / ".kyty-rename-0.meta"),
+        "installing recovery cleans up the backup when the destination matches source");
+  std::filesystem::remove_all(installing_destination_recovery_dir);
+
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
   const auto recovery_escape_target =
       mount_root.parent_path() / (mount_root.filename().string() + "-recovery-escape-target.dat");

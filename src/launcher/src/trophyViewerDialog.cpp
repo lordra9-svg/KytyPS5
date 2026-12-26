@@ -207,16 +207,19 @@ Common::Trophies::UnlockData LoadUnlocks(const Configuration& info,
 	    GameContent::ToPath(runtime_directory), info.title_id.toStdString(), info.user_id, label));
 }
 
-Progress GetGameProgress(const Configuration* info, const QString& runtime_directory) {
+Progress GetGameProgress(const Configuration* info, const QString& runtime_directory,
+                         bool& listing_failed) {
+	listing_failed = false;
 	Progress result;
-	if (info == nullptr) {
+	if (info == nullptr || info->basedir.isEmpty()) {
 		return result;
 	}
+	const auto reader       = Common::OpenArchive(GameContent::ToPath(info->basedir));
 	const auto trophy_files = FindTrophyFiles(info);
 	if (!trophy_files) {
+		listing_failed = true;
 		return result;
 	}
-	const auto reader = Common::OpenArchive(GameContent::ToPath(info->basedir));
 	for (const auto& file: *trophy_files) {
 		const auto package =
 		    Common::Trophies::LoadPackage(GameContent::ToPath(file), info->console_language);
@@ -316,8 +319,11 @@ void TrophyViewerDialog::ShowOverview(const std::vector<const Configuration*>& g
 	};
 	std::vector<GameProgress> trophy_games;
 	Progress                  totals;
+	bool                      incomplete = false;
 	for (const auto* game: games) {
-		const auto progress = GetGameProgress(game, runtime_directory);
+		bool       listing_failed = false;
+		const auto progress       = GetGameProgress(game, runtime_directory, listing_failed);
+		incomplete                = incomplete || listing_failed;
 		if (progress.total == 0) {
 			continue;
 		}
@@ -341,6 +347,14 @@ void TrophyViewerDialog::ShowOverview(const std::vector<const Configuration*>& g
 		header->addWidget(MakeGradeCount(&dialog, grade, totals.earned_grade[grade], 32, 18));
 	}
 	layout->addLayout(header);
+	if (incomplete) {
+		auto* note = new QLabel(
+		    QObject::tr("Some games could not be listed; totals are incomplete."), &dialog);
+		note->setAlignment(Qt::AlignCenter);
+		note->setWordWrap(true);
+		note->setStyleSheet(QStringLiteral("font-size: 14px;"));
+		layout->addWidget(note);
+	}
 
 	auto* list = new QListWidget(&dialog);
 	list->setSelectionMode(QAbstractItemView::SingleSelection);

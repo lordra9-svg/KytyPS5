@@ -2721,8 +2721,24 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				    destination_identity.device == source_identity.device &&
 				    destination_identity.inode == source_identity.inode;
 			}
-			if (destination_matches_source &&
-			    Common::File::RenameFileNoReplace(real_to, real_from)) {
+			bool rollback_ready = destination_matches_source;
+			if (rollback_ready && backup_created) {
+				// Publish a rollback-capable state before moving the installed destination back, so
+				// a crash mid-rollback can restore the previous destination instead of treating the
+				// move as a retired successor and discarding the backup.
+				const std::string rollback_meta = SerializeRenameRecoveryMetadata(
+				    Common::PathToString(real_to.filename()), source_path_string,
+				    RenameRecoveryState::Installing, source_identity_known, source_identity,
+				    transaction_id);
+				rollback_ready =
+				    ParseRenameRecoveryMetadata(rollback_meta).has_value() &&
+				    WriteRenameRecoveryMetadata(backup_meta, rollback_meta, *dir_sync.to);
+				if (!rollback_ready) {
+					LOGF("\tKernelRename: failed to publish rollback recovery state; "
+					     "leaving installed destination in place\n");
+				}
+			}
+			if (rollback_ready && Common::File::RenameFileNoReplace(real_to, real_from)) {
 				const bool restored =
 				    !backup_created || Common::File::RenameFileNoReplace(backup, real_to);
 				if (restored && SysFileSyncDir(*dir_sync.from) && SysFileSyncDir(*dir_sync.to)) {
@@ -2732,20 +2748,9 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 							Common::File::DeleteFile(backup_pointer);
 						}
 					}
-				} else if (backup_created) {
-					// The rename was reverted; describe the pre-rename state so replay restores
-					// the old destination if the backup could not be put back here.
-					const std::string installing_meta = SerializeRenameRecoveryMetadata(
-					    Common::PathToString(real_to.filename()), source_path_string,
-					    RenameRecoveryState::Installing, source_identity_known,
-					    source_identity, transaction_id);
-					if (!ParseRenameRecoveryMetadata(installing_meta).has_value() ||
-					    !WriteRenameRecoveryMetadata(backup_meta, installing_meta,
-					                                 *dir_sync.to)) {
-						LOGF("\tKernelRename: failed to update recovery record after "
-						     "rollback\n");
-					}
 				}
+				// On restore/sync failure the recovery record is already rollback-capable, so
+				// replay restores the old destination from the backup.
 				return KERNEL_ERROR_EIO;
 			}
 			if (!destination_matches_source) {
