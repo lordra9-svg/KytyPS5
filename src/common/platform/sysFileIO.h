@@ -64,6 +64,7 @@ bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesyste
 struct sys_dir_sync_t; // NOLINT(readability-identifier-naming)
 sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path);
 sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path);
+bool            SysFileDirSyncEnumerable(const sys_dir_sync_t& sync);
 bool            SysFileSyncDir(sys_dir_sync_t& sync); // NOLINT(google-runtime-references)
 void            SysFileCloseDirSync(sys_dir_sync_t* sync);
 

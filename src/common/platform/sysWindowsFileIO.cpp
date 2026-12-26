@@ -350,6 +350,10 @@ sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
 	return new sys_dir_sync_t {handle, true};
 }
 
+bool SysFileDirSyncEnumerable(const sys_dir_sync_t& sync) {
+	return sync.handle != INVALID_HANDLE_VALUE;
+}
+
 bool SysFileSyncDir(sys_dir_sync_t& sync) {
 	if (sync.handle == INVALID_HANDLE_VALUE) {
 		return true;

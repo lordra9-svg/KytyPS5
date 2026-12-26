@@ -1366,6 +1366,60 @@ void TestUtimes() {
         "stat reconciles an interrupted rename before reporting the destination");
   std::filesystem::remove_all(stat_recovery_dir);
 
+  const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
+  const auto recovery_escape_target =
+      mount_root.parent_path() / (mount_root.filename().string() + "-recovery-escape-target.dat");
+  Common::File recovery_escape_file;
+  Check(recovery_escape_file.Create(recovery_escape_target),
+        "create recovery escape target fixture");
+  uint32_t escape_written = 0;
+  recovery_escape_file.Write("keep", 4, &escape_written);
+  recovery_escape_file.Close();
+  std::filesystem::create_directories(recovery_escape_dir);
+  const auto escape_backup = recovery_escape_dir / ".kyty-rename-0";
+  const auto escape_source = recovery_escape_dir / "source";
+  const auto escape_meta = recovery_escape_dir / ".kyty-rename-0.meta";
+  Common::File escape_source_file;
+  Common::File escape_meta_file;
+  std::error_code escape_error;
+  std::filesystem::create_symlink(recovery_escape_target, escape_backup, escape_error);
+  Check(!escape_error && escape_source_file.Create(escape_source) &&
+            escape_meta_file.Create(escape_meta),
+        "create interrupted rename symlink escape fixture");
+  escape_source_file.Close();
+  sys_file_identity_t escape_source_identity {};
+  const bool escape_source_known =
+      SysFileGetEntryIdentity(escape_source, escape_source_identity);
+  const std::string escape_destination = "restored-escape-link";
+  const std::string escape_source_string = Common::PathToString(escape_source);
+  const std::string escape_meta_contents =
+      "kyty-rename-v2\nstate=staged\nsource_identity=" +
+      std::string(escape_source_known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(escape_source_identity.device) + "\nsource_inode=" +
+      std::to_string(escape_source_identity.inode) + "\ndestination_length=" +
+      std::to_string(escape_destination.size()) + "\nsource_length=" +
+      std::to_string(escape_source_string.size()) + "\n" + escape_destination +
+      escape_source_string;
+  escape_meta_file.Write(escape_meta_contents.data(),
+                         static_cast<uint32_t>(escape_meta_contents.size()),
+                         &escape_written);
+  escape_meta_file.Close();
+  const std::string escape_guest =
+      "/savedata0/utimes-recovery-escape/" + escape_destination;
+  Check(FileSystem::KernelOpen(escape_guest.c_str(), 0x401, 0777) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelStat(escape_guest.c_str(), &recovered_stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelTruncate(escape_guest.c_str(), 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelCheckReachability(escape_guest.c_str()) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::is_symlink(recovery_escape_dir / escape_destination) &&
+            std::filesystem::file_size(recovery_escape_target) == 4,
+        "recovery restores a symlink without following it outside the mount");
+  std::filesystem::remove_all(recovery_escape_dir);
+  std::filesystem::remove(recovery_escape_target, escape_error);
+
   const auto unlink_alias = mount_root / "utimes-unlink-alias";
   std::filesystem::create_symlink(mutation_target, unlink_alias, link_error);
   if (!link_error) {

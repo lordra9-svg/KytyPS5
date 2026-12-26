@@ -26,7 +26,8 @@ struct sys_file_t {
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_dir_sync_t {
-	int fd;
+	int  fd;
+	bool sync_filesystem;
 };
 
 // Darwin uses BSD timestamp member names.
@@ -386,16 +387,26 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
 	auto real_path = get_internal_name(path);
 	int  fd = open(real_path.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd < 0) {
-		if (errno == EACCES || errno == EPERM) {
-			// A caller can rename in a directory without read permission. O_PATH descriptors
-			// cannot be fsynced, so record that synchronization must fall back to a
-			// process-wide sync that does not require directory read access.
-			return new sys_dir_sync_t {-1};
-		}
+	if (fd >= 0) {
+		return new sys_dir_sync_t {fd, false};
+	}
+	if (errno != EACCES && errno != EPERM) {
 		return nullptr;
 	}
-	return new sys_dir_sync_t {fd};
+#if defined(O_TMPFILE) && !defined(__APPLE__)
+	// A caller can rename in a directory without read permission. Open an unnamed file in that
+	// directory so syncfs can report filesystem writeback errors without requiring a readable
+	// directory handle or listing the directory.
+	int dir_fd = open(real_path.string().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (dir_fd >= 0) {
+		int tmp_fd = openat(dir_fd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+		close(dir_fd);
+		if (tmp_fd >= 0) {
+			return new sys_dir_sync_t {tmp_fd, true};
+		}
+	}
+#endif
+	return nullptr;
 }
 
 sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
@@ -406,12 +417,17 @@ sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
 	return OpenDirSync(path);
 }
 
+bool SysFileDirSyncEnumerable(const sys_dir_sync_t& sync) {
+	return sync.fd >= 0 && !sync.sync_filesystem;
+}
+
 bool SysFileSyncDir(sys_dir_sync_t& sync) {
-	if (sync.fd < 0) {
-		// No readable directory handle is available, but the caller still needs durability
-		// confirmation; sync all filesystems so the rename is not acknowledged before writeback.
-		::sync();
-		return true;
+	if (sync.sync_filesystem) {
+#if !defined(__APPLE__) && defined(SYS_syncfs)
+		return syscall(SYS_syncfs, sync.fd) == 0;
+#else
+		return false;
+#endif
 	}
 	return fsync(sync.fd) == 0;
 }
