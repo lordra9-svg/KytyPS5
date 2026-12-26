@@ -2622,37 +2622,39 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		LOGF("\tKernelRename: failed to sync renamed directories\n");
 
 		if (replace_without_staging) {
-			LOGF("\tKernelRename: atomic replacement remains applied but durability is "
+			// The unstaged replacement has already discarded the previous destination and has
+			// no rollback record. Report the applied rename as successful instead of returning
+			// an error the guest cannot recover from; durability remains unconfirmed.
+			LOGF("\tKernelRename: atomic replacement remains applied; durability is "
 			     "unconfirmed\n");
-			return KERNEL_ERROR_EIO;
-		}
-
-		if (Common::File::RenameFileNoReplace(real_to, real_from)) {
-			const bool restored =
-			    !backup_created || Common::File::RenameFileNoReplace(backup, real_to);
-			if (restored && SysFileSyncDir(*dir_sync.from) && SysFileSyncDir(*dir_sync.to)) {
-				if (backup_created) {
-					Common::File::DeleteFile(backup_meta);
-					if (pointer_created) {
-						Common::File::DeleteFile(backup_pointer);
+		} else {
+			if (Common::File::RenameFileNoReplace(real_to, real_from)) {
+				const bool restored =
+				    !backup_created || Common::File::RenameFileNoReplace(backup, real_to);
+				if (restored && SysFileSyncDir(*dir_sync.from) && SysFileSyncDir(*dir_sync.to)) {
+					if (backup_created) {
+						Common::File::DeleteFile(backup_meta);
+						if (pointer_created) {
+							Common::File::DeleteFile(backup_pointer);
+						}
 					}
 				}
+				return KERNEL_ERROR_EIO;
+			}
+			bool source_at_destination = !PathEntryExists(real_from) && PathEntryExists(real_to);
+			if (source_at_destination && source_identity_known) {
+				sys_file_identity_t destination_identity {};
+				source_at_destination =
+				    SysFileGetEntryIdentity(real_to, destination_identity) &&
+				    destination_identity.device == source_identity.device &&
+				    destination_identity.inode == source_identity.inode;
+			}
+			if (source_at_destination) {
+				LOGF("\tKernelRename: rollback failed after sync error; rename remains applied but "
+				     "durability is unconfirmed\n");
 			}
 			return KERNEL_ERROR_EIO;
 		}
-		bool source_at_destination = !PathEntryExists(real_from) && PathEntryExists(real_to);
-		if (source_at_destination && source_identity_known) {
-			sys_file_identity_t destination_identity {};
-			source_at_destination =
-			    SysFileGetEntryIdentity(real_to, destination_identity) &&
-			    destination_identity.device == source_identity.device &&
-			    destination_identity.inode == source_identity.inode;
-		}
-		if (source_at_destination) {
-			LOGF("\tKernelRename: rollback failed after sync error; rename remains applied but "
-			     "durability is unconfirmed\n");
-		}
-		return KERNEL_ERROR_EIO;
 	}
 	if (backup_created) {
 		const std::string committed_meta = SerializeRenameRecoveryMetadata(

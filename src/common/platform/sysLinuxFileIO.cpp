@@ -440,9 +440,7 @@ static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
 					return new sys_dir_sync_t {ancestor_fd, true, {}};
 				}
 				close(ancestor_fd);
-				break;
-			}
-			if (errno != EACCES && errno != EPERM) {
+			} else if (errno != EACCES && errno != EPERM) {
 				break;
 			}
 			const auto parent = ancestor.parent_path();
