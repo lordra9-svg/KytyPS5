@@ -319,19 +319,23 @@ int main() {
         "lookup Unicode archive member");
 
   const auto entries = Common::File::GetDirEntries(root);
-  Check(std::ranges::any_of(entries,
-                            [](const auto &entry) {
-                              return entry.is_file && entry.name == "eboot.bin";
-                            }),
+  Check(entries.has_value(), "enumerate archive root");
+  Check(entries && std::ranges::any_of(*entries,
+                                       [](const auto &entry) {
+                                         return entry.is_file && entry.name == "eboot.bin";
+                                       }),
         "enumerate root file");
-  Check(std::ranges::any_of(entries,
-                            [](const auto &entry) {
-                              return !entry.is_file && entry.name == "assets";
-                            }),
+  Check(entries && std::ranges::any_of(*entries,
+                                       [](const auto &entry) {
+                                         return !entry.is_file && entry.name == "assets";
+                                       }),
         "enumerate root directory");
-  Check(std::ranges::any_of(entries, [](const auto &entry) {
-          return entry.is_file && entry.name == ArchiveTests::UnicodeFilename;
-        }), "enumerate Unicode member names as UTF-8");
+  Check(entries && std::ranges::any_of(*entries,
+                                       [](const auto &entry) {
+                                         return entry.is_file &&
+                                                entry.name == ArchiveTests::UnicodeFilename;
+                                       }),
+        "enumerate Unicode member names as UTF-8");
 
   const auto data_path = root / "assets/subdir/data.bin";
   Check(Common::File::Size(data_path) == payload.size(), "report member size");

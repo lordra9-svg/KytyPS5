@@ -18,6 +18,13 @@ struct sys_file_t {
 	HANDLE handle;
 };
 
+// NOLINTNEXTLINE(readability-identifier-naming)
+struct sys_dir_sync_t {
+	HANDLE handle;
+	bool   optional;
+	bool   enumerable;
+};
+
 // IWYU pragma: no_include <fileapi.h>
 // IWYU pragma: no_include <handleapi.h>
 // IWYU pragma: no_include <minwinbase.h>
@@ -29,6 +36,16 @@ constexpr DWORD FILE_SHARE_POSIX = static_cast<DWORD>(FILE_SHARE_READ) |
                                    static_cast<DWORD>(FILE_SHARE_DELETE);
 constexpr DWORD READ_WRITE_DELETE = static_cast<DWORD>(GENERIC_READ) |
                                     static_cast<DWORD>(GENERIC_WRITE) | static_cast<DWORD>(DELETE);
+
+static bool ProbeDirEnumerable(const std::filesystem::path& path) {
+	HANDLE handle = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_POSIX, nullptr,
+	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	CloseHandle(handle);
+	return true;
+}
 
 void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read) {
 	DWORD r = 0;
@@ -60,6 +77,15 @@ sys_file_t* SysFileCreate(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, READ_WRITE_DELETE, CREATE_ALWAYS);
 }
 
+sys_file_t* SysFileCreateExclusive(const std::filesystem::path& file_name) {
+	HANDLE handle = CreateFileW(file_name.c_str(), GENERIC_WRITE, FILE_SHARE_POSIX, nullptr,
+	                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return nullptr;
+	}
+	return new sys_file_t {handle};
+}
+
 sys_file_t* SysFileOpenR(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, GENERIC_READ, OPEN_EXISTING);
 }
@@ -73,6 +99,23 @@ sys_file_t* SysFileOpenRw(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, READ_WRITE_DELETE, OPEN_EXISTING);
 }
 
+sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name) {
+	// A backup-semantics handle opens a directory and queries its times through the handle,
+	// not the pathname.
+	HANDLE handle = CreateFileW(file_name.c_str(), GENERIC_READ, FILE_SHARE_POSIX, nullptr,
+	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return nullptr;
+	}
+	BY_HANDLE_FILE_INFORMATION info {};
+	if (!GetFileInformationByHandle(handle, &info) ||
+	    (info.dwFileAttributes & static_cast<DWORD>(FILE_ATTRIBUTE_DIRECTORY)) == 0u) {
+		CloseHandle(handle);
+		return nullptr;
+	}
+	return new sys_file_t {handle};
+}
+
 void SysFileClose(sys_file_t* f) {
 	CloseHandle(f->handle);
 	delete f;
@@ -82,6 +125,51 @@ uint64_t SysFileSize(sys_file_t& f) {
 	LARGE_INTEGER s;
 	GetFileSizeEx(f.handle, &s);
 	return s.QuadPart;
+}
+
+bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& out) {
+	HANDLE handle = CreateFileW(path.c_str(), 0, FILE_SHARE_POSIX, nullptr, OPEN_EXISTING,
+	                            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	BY_HANDLE_FILE_INFORMATION info {};
+	const bool ok = GetFileInformationByHandle(handle, &info) != 0;
+	CloseHandle(handle);
+	if (!ok) {
+		return false;
+	}
+	out.device = info.dwVolumeSerialNumber;
+	out.inode  = (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+	return true;
+}
+
+bool SysFileGetEntryIdentity(const std::filesystem::path& path, sys_file_identity_t& out) {
+	HANDLE handle = CreateFileW(path.c_str(), 0, FILE_SHARE_POSIX, nullptr, OPEN_EXISTING,
+	                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+	                            nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	BY_HANDLE_FILE_INFORMATION info {};
+	const bool ok = GetFileInformationByHandle(handle, &info) != 0;
+	CloseHandle(handle);
+	if (!ok) {
+		return false;
+	}
+	out.device = info.dwVolumeSerialNumber;
+	out.inode  = (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+	return true;
+}
+
+bool SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out) {
+	BY_HANDLE_FILE_INFORMATION info {};
+	if (GetFileInformationByHandle(f.handle, &info) == 0) {
+		return false;
+	}
+	out.device = info.dwVolumeSerialNumber;
+	out.inode  = (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+	return true;
 }
 
 bool SysFileGetInfo(const std::filesystem::path& name, bool* is_file, uint64_t* size) {
@@ -159,13 +247,16 @@ SysFileTimeStruct SysFileGetLastWriteTimeUtc(const std::filesystem::path& name) 
 
 void SysFileGetLastAccessAndWriteTimeUtc(const std::filesystem::path& name, SysFileTimeStruct& a,
                                          SysFileTimeStruct& w) {
-	sys_file_t* f = SysFileOpenR(name);
-	if (f == nullptr) {
+	// A backup-semantics handle follows symbolic links (GetFileAttributesExW would report the
+	// link itself) and can also open directories, whose timestamps the guest reads too.
+	const HANDLE handle = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_POSIX, nullptr,
+	                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
 		a.is_invalid = w.is_invalid = true;
 		return;
 	}
-	SysFileGetLastAccessAndWriteTimeUtc(*f, a, w);
-	SysFileClose(f);
+	a.is_invalid = w.is_invalid = (GetFileTime(handle, nullptr, &a.time, &w.time) == 0);
+	CloseHandle(handle);
 }
 
 void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a,
@@ -173,14 +264,19 @@ void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a,
 	a.is_invalid = w.is_invalid = (GetFileTime(f.handle, nullptr, &a.time, &w.time) == 0);
 }
 
-void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out) {
+bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out) {
 	const auto pattern = path / L"*";
 
 	WIN32_FIND_DATAW data {};
 	HANDLE           h = FindFirstFileW(pattern.c_str(), &data);
 
 	if (h == INVALID_HANDLE_VALUE) {
-		return;
+		if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+			return false;
+		}
+		// ERROR_FILE_NOT_FOUND can also mean an existing directory has no entries.
+		std::error_code error;
+		return std::filesystem::is_directory(path, error) && !error;
 	}
 
 	do {
@@ -194,14 +290,103 @@ void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 		out.push_back(std::move(r));
 
 	} while (FindNextFileW(h, &data) != 0);
+	const bool ok = GetLastError() == ERROR_NO_MORE_FILES;
 
 	FindClose(h);
+	return ok;
+}
+
+bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
+	std::vector<std::uint8_t> buffer(64 * 1024);
+	for (;;) {
+		if (GetFileInformationByHandleEx(f.handle, FileIdBothDirectoryInfo, buffer.data(),
+		                                 static_cast<DWORD>(buffer.size())) == 0) {
+			const DWORD error = GetLastError();
+			return error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND;
+		}
+		for (std::size_t offset = 0;;) {
+			const auto* info = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer.data() + offset);
+			sys_dir_entry_t r {};
+			r.is_file = (info->FileAttributes & static_cast<DWORD>(FILE_ATTRIBUTE_DIRECTORY)) == 0u;
+			r.name = Common::PathToString(std::filesystem::path(
+			    std::wstring(info->FileName, info->FileNameLength / sizeof(WCHAR))));
+			out.push_back(std::move(r));
+			if (info->NextEntryOffset == 0) {
+				break;
+			}
+			offset += info->NextEntryOffset;
+		}
+	}
 }
 
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst) {
 	auto src_wide = src.wstring();
 	auto dst_wide = dst.wstring();
-	return MoveFileW(src_wide.c_str(), dst_wide.c_str()) != 0;
+	return MoveFileExW(src_wide.c_str(), dst_wide.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+	return SysFileRenameFile(src, dst);
+}
+
+bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+	auto src_wide = src.wstring();
+	auto dst_wide = dst.wstring();
+	return MoveFileExW(src_wide.c_str(), dst_wide.c_str(),
+	                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
+	HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_POSIX, nullptr,
+	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return nullptr;
+	}
+	return new sys_dir_sync_t {handle, false, ProbeDirEnumerable(path)};
+}
+
+sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
+	HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_POSIX, nullptr,
+	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		const DWORD error = GetLastError();
+		if (error == ERROR_ACCESS_DENIED) {
+			// A caller may rename without permission to open the parent directory for write.
+			// FlushFileBuffers requires that access, so treat synchronization as unsupported
+			// instead of rejecting an otherwise permitted rename.
+			return new sys_dir_sync_t {INVALID_HANDLE_VALUE, true, ProbeDirEnumerable(path)};
+		}
+		return nullptr;
+	}
+	return new sys_dir_sync_t {handle, true, ProbeDirEnumerable(path)};
+}
+
+bool SysFileDirSyncEnumerable(const sys_dir_sync_t& sync) {
+	return sync.enumerable;
+}
+
+bool SysFileSyncDir(sys_dir_sync_t& sync) {
+	if (sync.handle == INVALID_HANDLE_VALUE) {
+		return true;
+	}
+	if (FlushFileBuffers(sync.handle) != 0) {
+		return true;
+	}
+	const DWORD error = GetLastError();
+	if (sync.optional && (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED)) {
+		// Some filesystems permit the move but do not implement flushing a directory handle.
+		// Only optional synchronization may treat that as unsupported; required callers still
+		// receive the failure.
+		return true;
+	}
+	return false;
+}
+
+void SysFileCloseDirSync(sys_dir_sync_t* sync) {
+	if (sync->handle != INVALID_HANDLE_VALUE) {
+		CloseHandle(sync->handle);
+	}
+	delete sync;
 }
 
 #endif

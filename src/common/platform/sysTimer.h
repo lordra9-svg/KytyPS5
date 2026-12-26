@@ -35,7 +35,26 @@ inline int64_t SysFileTimeToNs(const SysFileTimeStruct& f) {
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 
 inline int64_t SysFileTimeToNs(const SysFileTimeStruct& f) {
-	return int64_t {f.time} * 1000000000 + f.nanos;
+	constexpr uint64_t NanosPerSecond = 1000000000ull;
+	const auto         seconds        = static_cast<int64_t>(f.time);
+	const auto         nanos          = static_cast<uint64_t>(f.nanos);
+	if (seconds >= 0) {
+		const auto limit = static_cast<uint64_t>(INT64_MAX) - nanos;
+		if (static_cast<uint64_t>(seconds) > limit / NanosPerSecond) {
+			return INT64_MAX;
+		}
+		return static_cast<int64_t>(static_cast<uint64_t>(seconds) * NanosPerSecond + nanos);
+	}
+	const auto magnitude = uint64_t {0} - static_cast<uint64_t>(seconds);
+	const auto limit     = (uint64_t {1} << 63u) + nanos;
+	if (magnitude > limit / NanosPerSecond) {
+		return INT64_MIN;
+	}
+	const auto amount = magnitude * NanosPerSecond - nanos;
+	if (amount == (uint64_t {1} << 63u)) {
+		return INT64_MIN;
+	}
+	return -static_cast<int64_t>(amount);
 }
 
 #endif

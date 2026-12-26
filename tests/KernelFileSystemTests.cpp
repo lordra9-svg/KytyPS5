@@ -7,6 +7,7 @@
 #include "ArchiveTestFixture.h"
 #include "FileTimeTestUtil.h"
 #include "common/logging/log.h"
+#include "common/platform/sysFileIO.h"
 #include "common/singleton.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
@@ -986,6 +987,617 @@ void TestStatTimes() {
   Check(FileSystem::KernelClose(fd) == OK, "close stat time fixture");
 }
 
+void TestUtimes() {
+  namespace Kernel = Libs::LibKernel;
+  Loader::SymbolDatabase symbols;
+  Libs::InitLibKernel_1(&symbols);
+  const auto* symbol = symbols.Find(
+      {"0Cq8ipKr9n0", "libkernel", "libkernel", Loader::SymbolType::Func});
+  Check(symbol != nullptr, "sceKernelUtimes export resolves");
+  const auto utimes = reinterpret_cast<int (KYTY_SYSV_ABI *)(
+      const char*, const Kernel::KernelTimeval *)>(symbol->vaddr);
+
+  constexpr char Path[] = "/savedata0/utimes-save.dat";
+  const int fd = FileSystem::KernelOpen(Path, 0x602, 0777);
+  Check(fd >= 3 && FileSystem::KernelClose(fd) == OK, "create utimes fixture");
+
+  const Kernel::KernelTimeval times[2] {{1600000000, 0}, {1700000000, 0}};
+  FileSystem::FileStat stat {};
+  Check(utimes(Path, times) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
+            stat.st_atim.tv_sec == 1600000000 &&
+            stat.st_mtim.tv_sec == 1700000000,
+        "sceKernelUtimes sets access and modification times");
+
+  // A null times pointer must store the current time, in both fields, not an old value.
+  const auto now_seconds = [] {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  };
+  const auto update_current = [&](const char* path, const char* text) {
+    const auto before = now_seconds();
+    Check(utimes(path, nullptr) == OK && FileSystem::KernelStat(path, &stat) == OK, text);
+    const auto after = now_seconds();
+    // Coarse filesystems may round down; allow two seconds on either side.
+    Check(stat.st_atim.tv_sec >= before - 2 && stat.st_atim.tv_sec <= after + 2 &&
+              stat.st_mtim.tv_sec >= before - 2 && stat.st_mtim.tv_sec <= after + 2,
+          text);
+  };
+
+  const Kernel::KernelTimeval precise[2] {{1600000000, 123456}, {1700000000, 654321}};
+  Check(utimes(Path, precise) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
+            stat.st_atim.tv_sec == 1600000000 && stat.st_atim.tv_nsec == 123456000 &&
+            stat.st_mtim.tv_sec == 1700000000 && stat.st_mtim.tv_nsec == 654321000,
+        "sceKernelUtimes preserves microseconds");
+
+  auto mount_root = FileSystem::GetRealFilename("/savedata0");
+  if (mount_root.filename().empty()) {
+    mount_root = mount_root.parent_path();
+  }
+  const auto outside = mount_root.parent_path() / (mount_root.filename().string() + "-utimes-outside.dat");
+  Common::File outside_file;
+  Check(outside_file.Create(outside), "create outside utimes fixture");
+  outside_file.Close();
+  SetUnixWriteTime(outside, 1600000000000000000);
+  const auto outside_before = Common::File::GetTimes(outside);
+  const std::string escaped = "/savedata0/../" + outside.filename().string();
+  const auto outside_after_check = utimes(escaped.c_str(), times);
+  const auto outside_after = Common::File::GetTimes(outside);
+  Check(outside_after_check == Kernel::KERNEL_ERROR_ENOENT && outside_before && outside_after &&
+            outside_before->access_ns == outside_after->access_ns &&
+            outside_before->write_ns == outside_after->write_ns,
+        "sceKernelUtimes rejects traversal outside the guest namespace");
+  Check(utimes("/savedata0/utimes-save.dat/.", times) == Kernel::KERNEL_ERROR_ENOENT,
+        "sceKernelUtimes rejects a terminal dot on a regular file");
+#ifndef _WIN32
+  const auto outside_link = mount_root / "utimes-outside-link";
+  std::error_code link_error;
+  std::filesystem::create_symlink(outside, outside_link, link_error);
+  Check(!link_error && std::filesystem::is_symlink(outside_link),
+        "create outside symlink fixture");
+  if (!link_error) {
+    const auto outside_before_link = Common::File::GetTimes(outside);
+    const auto link_check = utimes("/savedata0/utimes-outside-link", times);
+    const auto outside_after_link = Common::File::GetTimes(outside);
+    Check(link_check == Kernel::KERNEL_ERROR_ENOENT && outside_before_link && outside_after_link &&
+              outside_before_link->access_ns == outside_after_link->access_ns &&
+              outside_before_link->write_ns == outside_after_link->write_ns,
+          "sceKernelUtimes rejects symlinks escaping the mount");
+    std::filesystem::remove(outside_link, link_error);
+  }
+  const auto archive_link = mount_root / "utimes-link.zar!";
+  std::filesystem::create_directory_symlink(mount_root.parent_path(), archive_link, link_error);
+  if (!link_error) {
+    const std::string archive_escape =
+        "/savedata0/utimes-link.zar!/" + outside.filename().string();
+    const auto archive_before = Common::File::GetTimes(outside);
+    const auto archive_check = utimes(archive_escape.c_str(), times);
+    const auto archive_after = Common::File::GetTimes(outside);
+    Check(archive_check == Kernel::KERNEL_ERROR_ENOENT && archive_before && archive_after &&
+              archive_before->access_ns == archive_after->access_ns &&
+              archive_before->write_ns == archive_after->write_ns,
+          "sceKernelUtimes rejects archive-spelled symlinks escaping the mount");
+    std::filesystem::remove(archive_link, link_error);
+  }
+  const auto backslash_sibling =
+      mount_root.parent_path() / (mount_root.filename().string() + "\\other");
+  std::filesystem::create_directories(backslash_sibling);
+  Common::File backslash_target;
+  Check(backslash_target.Create(backslash_sibling / "target"),
+        "create backslash sibling fixture");
+  backslash_target.Close();
+  const auto backslash_link = mount_root / "utimes-backslash-link";
+  std::filesystem::create_directory_symlink(backslash_sibling, backslash_link, link_error);
+  if (!link_error) {
+    Check(utimes("/savedata0/utimes-backslash-link/target", times) ==
+              Kernel::KERNEL_ERROR_ENOENT,
+          "sceKernelUtimes compares canonical paths by path components");
+    std::filesystem::remove(backslash_link, link_error);
+  }
+  std::filesystem::remove_all(backslash_sibling, link_error);
+  const auto inside_link = mount_root / "utimes-inside-link";
+  std::filesystem::create_symlink(mount_root / "utimes-save.dat", inside_link, link_error);
+  if (!link_error) {
+    Check(utimes("/savedata0/utimes-inside-link", precise) == OK &&
+              FileSystem::KernelStat(Path, &stat) == OK &&
+              stat.st_atim.tv_nsec == 123456000 && stat.st_mtim.tv_nsec == 654321000,
+          "sceKernelUtimes follows symlinks inside the mount");
+    std::filesystem::remove(inside_link, link_error);
+  }
+  const auto link_target_root = mount_root / "utimes-link-target";
+  const auto link_target_dir = link_target_root / "dir";
+  std::filesystem::create_directories(link_target_dir);
+  std::filesystem::create_directories(link_target_root / "temp");
+  Common::File link_victim;
+  Check(link_victim.Create(link_target_root / "victim") &&
+            FileSystem::GetRealFilename("/savedata0/utimes-link-target/victim") ==
+                link_target_root / "victim",
+        "create symlink parent traversal victim fixture");
+  link_victim.Close();
+  const auto root_victim = mount_root / "victim";
+  Common::File root_victim_file;
+  Check(root_victim_file.Create(root_victim), "create mount-root victim fixture");
+  root_victim_file.Close();
+  SetUnixWriteTime(root_victim, 1500000000000000000);
+  const auto dotdot_link = mount_root / "utimes-dotdot-link";
+  std::filesystem::create_directory_symlink(link_target_dir, dotdot_link, link_error);
+  if (!link_error) {
+    FileSystem::FileStat link_stat {};
+    const auto root_victim_before = Common::File::GetTimes(root_victim);
+    Check(utimes("/savedata0/utimes-dotdot-link/../victim", times) == OK &&
+              FileSystem::KernelStat("/savedata0/utimes-link-target/victim", &link_stat) == OK &&
+              link_stat.st_mtim.tv_sec == 1700000000,
+          "parent traversal after a directory symlink follows the symlink target");
+    const Kernel::KernelTimeval second_times[2] {{1710000000, 0}, {1720000000, 0}};
+    Check(utimes("/savedata0/utimes-dotdot-link/../temp/../victim", second_times) == OK &&
+              FileSystem::KernelStat("/savedata0/utimes-link-target/victim", &link_stat) == OK &&
+              link_stat.st_mtim.tv_sec == 1720000000,
+          "multiple parent traversals after a directory symlink use resolved directories");
+    const auto root_victim_after = Common::File::GetTimes(root_victim);
+    Check(root_victim_before && root_victim_after &&
+              root_victim_before->write_ns == root_victim_after->write_ns,
+          "parent traversal after a directory symlink does not update the mount-root file");
+    std::filesystem::remove(dotdot_link, link_error);
+  }
+  std::filesystem::remove_all(link_target_root, link_error);
+  Check(Common::File::DeleteFile(root_victim), "remove symlink parent traversal fixtures");
+
+  const auto write_only_host = mount_root / "utimes-write-only.dat";
+  Common::File write_only;
+  Check(write_only.Create(write_only_host), "create write-only utimes fixture");
+  write_only.Close();
+  std::error_code permission_error;
+  std::filesystem::permissions(write_only_host, std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::replace, permission_error);
+  if (!permission_error) {
+    Check(utimes("/savedata0/utimes-write-only.dat", times) == OK &&
+              FileSystem::KernelStat("/savedata0/utimes-write-only.dat", &stat) == OK &&
+              stat.st_mtim.tv_sec == 1700000000,
+          "sceKernelUtimes updates a write-only file without read permission");
+  }
+  std::filesystem::permissions(write_only_host,
+                               std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, permission_error);
+  Check(Common::File::DeleteFile(write_only_host), "remove write-only utimes fixture");
+
+  const auto mutation_target = mount_root / "utimes-mutation-target.dat";
+  Common::File mutation_file;
+  Check(mutation_file.Create(mutation_target), "create symlink mutation target fixture");
+  mutation_file.Close();
+  const auto replace_source = mount_root / "utimes-replace-source";
+  const auto replace_destination = mount_root / "utimes-replace-destination";
+  Common::File replace_source_file;
+  Common::File replace_destination_file;
+  Check(replace_source_file.Create(replace_source) &&
+            replace_destination_file.Create(replace_destination),
+        "create rename replacement fixtures");
+  replace_source_file.Close();
+  replace_destination_file.Close();
+  Check(FileSystem::KernelRename("/savedata0/utimes-replace-source",
+                                 "/savedata0/utimes-replace-destination") == OK &&
+            std::filesystem::symlink_status(replace_source).type() ==
+                std::filesystem::file_type::not_found &&
+            std::filesystem::is_regular_file(replace_destination) &&
+            !std::filesystem::exists(replace_destination.string() + ".kyty-rename-0"),
+        "rename replaces an existing destination and removes its backup");
+  Check(Common::File::DeleteFile(replace_destination), "remove rename replacement fixture");
+  const auto stale_unlink_old = mount_root / "utimes-stale-unlink-old";
+  const auto stale_unlink_source = mount_root / "utimes-stale-unlink-source";
+  Common::File stale_unlink_old_file;
+  Common::File stale_unlink_source_file;
+  Check(stale_unlink_old_file.Create(stale_unlink_old) &&
+            stale_unlink_source_file.Create(stale_unlink_source),
+        "create stale descriptor rename fixtures");
+  stale_unlink_old_file.Close();
+  stale_unlink_source_file.Close();
+  const int stale_unlink_fd =
+      FileSystem::KernelOpen("/savedata0/utimes-stale-unlink-old", 0x602, 0777);
+  Check(stale_unlink_fd >= 3 &&
+            FileSystem::KernelRename("/savedata0/utimes-stale-unlink-source",
+                                     "/savedata0/utimes-stale-unlink-old") == OK,
+        "rename replaces a destination with a retained descriptor");
+  Check(FileSystem::KernelUnlink("/savedata0/utimes-stale-unlink-old") == OK &&
+            !std::filesystem::exists(stale_unlink_old) &&
+            !std::filesystem::exists(stale_unlink_source),
+        "unlink removes the current directory entry after an overwrite rename");
+  Check(FileSystem::KernelClose(stale_unlink_fd) == OK,
+        "close retained overwrite rename descriptor");
+  const auto long_source = mount_root / std::string(255, 's');
+  const auto long_destination = mount_root / std::string(255, 'd');
+  Common::File long_source_file;
+  Common::File long_destination_file;
+  Check(long_source_file.Create(long_source) && long_destination_file.Create(long_destination),
+        "create long-name rename replacement fixtures");
+  long_source_file.Close();
+  long_destination_file.Close();
+  const std::string long_source_guest = "/savedata0/" + long_source.filename().string();
+  const std::string long_destination_guest =
+      "/savedata0/" + long_destination.filename().string();
+  Check(FileSystem::KernelRename(long_source_guest.c_str(),
+                                 long_destination_guest.c_str()) == OK &&
+            std::filesystem::symlink_status(long_source).type() ==
+                std::filesystem::file_type::not_found &&
+            std::filesystem::is_regular_file(long_destination) &&
+            !std::filesystem::exists(mount_root / ".kyty-rename-0"),
+        "rename replaces a maximum-length destination using a short backup name");
+  Check(Common::File::DeleteFile(long_destination), "remove long-name rename fixture");
+#ifndef _WIN32
+  const auto no_read_dir = mount_root / "utimes-no-read-rename";
+  std::filesystem::create_directories(no_read_dir);
+  Common::File no_read_source;
+  Common::File no_read_destination;
+  Check(no_read_source.Create(no_read_dir / "source") &&
+            no_read_destination.Create(no_read_dir / "destination"),
+        "create no-read rename directory fixtures");
+  no_read_source.Close();
+  no_read_destination.Close();
+  std::error_code no_read_error;
+  std::filesystem::permissions(no_read_dir,
+                               std::filesystem::perms::owner_write |
+                                   std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::replace, no_read_error);
+  if (!no_read_error) {
+    Check(FileSystem::KernelRename("/savedata0/utimes-no-read-rename/source",
+                                   "/savedata0/utimes-no-read-rename/destination") == OK &&
+              std::filesystem::is_regular_file(no_read_dir / "destination") &&
+              !std::filesystem::exists(no_read_dir / ".kyty-rename-0") &&
+              !std::filesystem::exists(no_read_dir / ".kyty-rename-0.meta"),
+          "rename replaces a destination in a directory without read permission");
+    Check(FileSystem::KernelRename("/savedata0/utimes-no-read-rename/destination",
+                                   "/savedata0/utimes-no-read-rename/moved") == OK &&
+              std::filesystem::is_regular_file(no_read_dir / "moved"),
+          "rename moves to a vacant destination without directory read permission");
+  }
+  std::filesystem::permissions(no_read_dir, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, no_read_error);
+  std::filesystem::remove_all(no_read_dir);
+#endif
+  const auto recovery_dir = mount_root / "utimes-rename-recovery";
+  std::filesystem::create_directories(recovery_dir);
+  const auto interrupted_backup = recovery_dir / ".kyty-rename-0";
+  const auto interrupted_meta = recovery_dir / ".kyty-rename-0.meta";
+  const auto recovery_source = recovery_dir / "source";
+  Common::File recovery_backup_file;
+  Common::File recovery_source_file;
+  Common::File recovery_meta_file;
+  Check(recovery_backup_file.Create(interrupted_backup) &&
+            recovery_source_file.Create(recovery_source) &&
+            recovery_meta_file.Create(interrupted_meta),
+        "create interrupted rename recovery fixtures");
+  uint32_t recovery_written = 0;
+  recovery_backup_file.Write("o", 1, &recovery_written);
+  recovery_backup_file.Close();
+  recovery_source_file.Close();
+  const std::string recovery_destination_name = "utimes-restored.dat";
+  const std::string recovery_source_string = Common::PathToString(recovery_source);
+  sys_file_identity_t recovery_source_identity {};
+  const bool recovery_source_known =
+      SysFileGetEntryIdentity(recovery_source, recovery_source_identity);
+  const std::string recovery_meta =
+      "kyty-rename-v2\nstate=staged\nsource_identity=" +
+      std::string(recovery_source_known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(recovery_source_identity.device) + "\nsource_inode=" +
+      std::to_string(recovery_source_identity.inode) + "\ndestination_length=" +
+      std::to_string(recovery_destination_name.size()) + "\nsource_length=" +
+      std::to_string(recovery_source_string.size()) + "\n" + recovery_destination_name +
+      recovery_source_string;
+  recovery_meta_file.Write(recovery_meta.data(),
+                           static_cast<uint32_t>(recovery_meta.size()),
+                           &recovery_written);
+  recovery_meta_file.Close();
+  Check(FileSystem::KernelOpen("/savedata0/utimes-rename-recovery/.kyty-rename-0.meta", 0, 0) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT,
+        "guest paths cannot access rename recovery namespace");
+  const auto recovery_alias = recovery_dir / "utimes-recovery-alias";
+  std::filesystem::create_symlink(interrupted_meta, recovery_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelOpen("/savedata0/utimes-rename-recovery/utimes-recovery-alias",
+                                 0, 0) == Libs::LibKernel::KERNEL_ERROR_ENOENT,
+          "symlink aliases cannot access rename recovery records");
+  }
+  const auto legacy_temp = recovery_dir / ".kyty-rename-legacy.meta.tmp-0";
+  Common::File legacy_temp_file;
+  Check(legacy_temp_file.Create(legacy_temp), "create legacy recovery temp fixture");
+  legacy_temp_file.Close();
+  Check(FileSystem::KernelRename("/savedata0/utimes-rename-recovery/source",
+                                 "/savedata0/utimes-rename-recovery/other-destination") == OK &&
+            std::filesystem::is_regular_file(recovery_dir / "utimes-restored.dat") &&
+            !std::filesystem::exists(interrupted_backup) &&
+            !std::filesystem::exists(interrupted_meta) &&
+            std::filesystem::exists(legacy_temp) &&
+            std::filesystem::is_regular_file(recovery_dir / "other-destination"),
+        "later rename reconciles an interrupted destination backup without deleting legacy temps");
+  std::filesystem::remove_all(recovery_dir);
+
+  const auto create_interrupted_rename_fixture =
+      [&](const std::filesystem::path& directory, const std::string& destination_name) {
+        std::filesystem::create_directories(directory);
+        const auto backup_path = directory / ".kyty-rename-0";
+        const auto source_path = directory / "source";
+        const auto meta_path   = directory / ".kyty-rename-0.meta";
+        Common::File backup_file;
+        Common::File source_file;
+        Common::File meta_file;
+        if (!backup_file.Create(backup_path) || !source_file.Create(source_path) ||
+            !meta_file.Create(meta_path)) {
+          return false;
+        }
+        uint32_t written = 0;
+        backup_file.Write("o", 1, &written);
+        backup_file.Close();
+        source_file.Close();
+        sys_file_identity_t source_identity {};
+        const bool source_known = SysFileGetEntryIdentity(source_path, source_identity);
+        const std::string source_string = Common::PathToString(source_path);
+        const std::string meta =
+            "kyty-rename-v2\nstate=staged\nsource_identity=" +
+            std::string(source_known ? "1" : "0") + "\nsource_device=" +
+            std::to_string(source_identity.device) + "\nsource_inode=" +
+            std::to_string(source_identity.inode) + "\ndestination_length=" +
+            std::to_string(destination_name.size()) + "\nsource_length=" +
+            std::to_string(source_string.size()) + "\n" + destination_name + source_string;
+        meta_file.Write(meta.data(), static_cast<uint32_t>(meta.size()), &written);
+        meta_file.Close();
+        return true;
+      };
+  const auto open_recovery_dir = mount_root / "utimes-open-recovery";
+  Check(create_interrupted_rename_fixture(open_recovery_dir, "restored-by-open.dat"),
+        "create open recovery fixture");
+  const int recovered_fd =
+      FileSystem::KernelOpen("/savedata0/utimes-open-recovery/restored-by-open.dat", 0, 0);
+  Check(recovered_fd >= 3 &&
+            std::filesystem::is_regular_file(open_recovery_dir / "restored-by-open.dat") &&
+            !std::filesystem::exists(open_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(open_recovery_dir / ".kyty-rename-0.meta"),
+        "open reconciles an interrupted rename before checking the destination");
+  if (recovered_fd >= 3) {
+    FileSystem::KernelClose(recovered_fd);
+  }
+  std::filesystem::remove_all(open_recovery_dir);
+  const auto stat_recovery_dir = mount_root / "utimes-stat-recovery";
+  Check(create_interrupted_rename_fixture(stat_recovery_dir, "restored-by-stat.dat"),
+        "create stat recovery fixture");
+  FileSystem::FileStat recovered_stat {};
+  Check(FileSystem::KernelStat("/savedata0/utimes-stat-recovery/restored-by-stat.dat",
+                               &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(stat_recovery_dir / "restored-by-stat.dat") &&
+            !std::filesystem::exists(stat_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(stat_recovery_dir / ".kyty-rename-0.meta"),
+        "stat reconciles an interrupted rename before reporting the destination");
+  std::filesystem::remove_all(stat_recovery_dir);
+  const auto missing_source_recovery_dir = mount_root / "utimes-missing-source-recovery";
+  Check(create_interrupted_rename_fixture(missing_source_recovery_dir,
+                                           "restored-without-source.dat"),
+        "create missing-source recovery fixture");
+  std::filesystem::remove(missing_source_recovery_dir / "source");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-missing-source-recovery/restored-without-source.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                missing_source_recovery_dir / "restored-without-source.dat") &&
+            std::filesystem::file_size(
+                missing_source_recovery_dir / "restored-without-source.dat") == 1 &&
+            !std::filesystem::exists(missing_source_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(missing_source_recovery_dir / ".kyty-rename-0.meta"),
+        "recovery restores an interrupted destination after the source is removed");
+  std::filesystem::remove_all(missing_source_recovery_dir);
+
+  const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
+  const auto recovery_escape_target =
+      mount_root.parent_path() / (mount_root.filename().string() + "-recovery-escape-target.dat");
+  Common::File recovery_escape_file;
+  Check(recovery_escape_file.Create(recovery_escape_target),
+        "create recovery escape target fixture");
+  uint32_t escape_written = 0;
+  recovery_escape_file.Write("keep", 4, &escape_written);
+  recovery_escape_file.Close();
+  std::filesystem::create_directories(recovery_escape_dir);
+  const auto escape_backup = recovery_escape_dir / ".kyty-rename-0";
+  const auto escape_source = recovery_escape_dir / "source";
+  const auto escape_meta = recovery_escape_dir / ".kyty-rename-0.meta";
+  Common::File escape_source_file;
+  Common::File escape_meta_file;
+  std::error_code escape_error;
+  std::filesystem::create_symlink(recovery_escape_target, escape_backup, escape_error);
+  Check(!escape_error && escape_source_file.Create(escape_source) &&
+            escape_meta_file.Create(escape_meta),
+        "create interrupted rename symlink escape fixture");
+  escape_source_file.Close();
+  sys_file_identity_t escape_source_identity {};
+  const bool escape_source_known =
+      SysFileGetEntryIdentity(escape_source, escape_source_identity);
+  const std::string escape_destination = "restored-escape-link";
+  const std::string escape_source_string = Common::PathToString(escape_source);
+  const std::string escape_meta_contents =
+      "kyty-rename-v2\nstate=staged\nsource_identity=" +
+      std::string(escape_source_known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(escape_source_identity.device) + "\nsource_inode=" +
+      std::to_string(escape_source_identity.inode) + "\ndestination_length=" +
+      std::to_string(escape_destination.size()) + "\nsource_length=" +
+      std::to_string(escape_source_string.size()) + "\n" + escape_destination +
+      escape_source_string;
+  escape_meta_file.Write(escape_meta_contents.data(),
+                         static_cast<uint32_t>(escape_meta_contents.size()),
+                         &escape_written);
+  escape_meta_file.Close();
+  const std::string escape_guest =
+      "/savedata0/utimes-recovery-escape/" + escape_destination;
+  Check(FileSystem::KernelOpen(escape_guest.c_str(), 0x401, 0777) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelStat(escape_guest.c_str(), &recovered_stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelTruncate(escape_guest.c_str(), 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelCheckReachability(escape_guest.c_str()) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::is_symlink(recovery_escape_dir / escape_destination) &&
+            std::filesystem::file_size(recovery_escape_target) == 4,
+        "recovery restores a symlink without following it outside the mount");
+  std::filesystem::remove_all(recovery_escape_dir);
+  std::filesystem::remove(recovery_escape_target, escape_error);
+
+  const auto unlink_alias = mount_root / "utimes-unlink-alias";
+  std::filesystem::create_symlink(mutation_target, unlink_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelUnlink("/savedata0/utimes-unlink-alias") == OK &&
+              !std::filesystem::exists(unlink_alias) &&
+              std::filesystem::is_regular_file(mutation_target),
+          "unlink removes the named symlink instead of its target");
+  }
+  const auto outside_unlink_alias = mount_root / "utimes-outside-unlink";
+  std::filesystem::create_symlink(outside, outside_unlink_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelUnlink("/savedata0/utimes-outside-unlink") == OK &&
+              !std::filesystem::exists(outside_unlink_alias) &&
+              std::filesystem::exists(outside),
+          "unlink removes an in-mount symlink pointing outside without affecting its target");
+  }
+  const auto rename_alias = mount_root / "utimes-rename-alias";
+  const auto rename_destination = mount_root / "utimes-rename-destination";
+  std::filesystem::create_symlink(mutation_target, rename_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelRename("/savedata0/utimes-rename-alias",
+                                   "/savedata0/utimes-rename-destination") == OK &&
+              !std::filesystem::exists(rename_alias) &&
+              std::filesystem::is_symlink(rename_destination) &&
+              std::filesystem::is_regular_file(mutation_target),
+          "rename moves the named symlink instead of its target");
+    std::filesystem::remove(rename_destination, link_error);
+  }
+  const auto dangling_alias = mount_root / "utimes-rename-dangling";
+  const auto dangling_destination = mount_root / "utimes-rename-dangling-destination";
+  std::filesystem::create_symlink(mount_root / "utimes-missing-target",
+                                  dangling_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelRename("/savedata0/utimes-rename-dangling",
+                                   "/savedata0/utimes-rename-dangling") == OK &&
+              std::filesystem::is_symlink(dangling_alias),
+          "rename of an identical dangling symlink is a no-op");
+    Check(FileSystem::KernelRename("/savedata0/utimes-rename-dangling",
+                                   "/savedata0/utimes-rename-dangling-destination") == OK &&
+              std::filesystem::symlink_status(dangling_alias).type() ==
+                  std::filesystem::file_type::not_found &&
+              std::filesystem::is_symlink(dangling_destination),
+          "rename moves a dangling source symlink as a directory entry");
+    std::filesystem::remove(dangling_destination, link_error);
+  }
+  const auto rmdir_target = mount_root / "utimes-rmdir-target";
+  std::filesystem::create_directories(rmdir_target);
+  const auto rmdir_alias = mount_root / "utimes-rmdir-alias";
+  std::filesystem::create_directory_symlink(rmdir_target, rmdir_alias, link_error);
+  if (!link_error) {
+    Check(FileSystem::KernelMkdir("/savedata0/utimes-rmdir-alias/", 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_EEXIST &&
+              FileSystem::KernelUnlink("/savedata0/utimes-rmdir-alias/") != OK &&
+              FileSystem::KernelUnlink("/savedata0/utimes-rmdir-alias/.") != OK &&
+              std::filesystem::is_symlink(rmdir_alias) &&
+              std::filesystem::is_directory(rmdir_target),
+          "mkdir reports and unlink rejects directory-qualified symlink paths");
+    Check(FileSystem::KernelRmdir("/savedata0/utimes-rmdir-alias") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOTDIR &&
+              std::filesystem::is_symlink(rmdir_alias) &&
+              std::filesystem::is_directory(rmdir_target),
+          "rmdir rejects a symlink to an empty directory");
+    std::filesystem::remove(rmdir_alias, link_error);
+  }
+  std::filesystem::remove(rmdir_target, link_error);
+  Check(Common::File::DeleteFile(mutation_target), "remove symlink mutation fixtures");
+#endif
+  Check(Common::File::DeleteFile(outside), "remove outside utimes fixture");
+
+  const Kernel::KernelTimeval overflow_access[2] {{10413792000, 123456}, {1700000000, 0}};
+  const Kernel::KernelTimeval overflow_modify[2] {{1600000000, 0}, {10413792000, 0}};
+  const Kernel::KernelTimeval overflow_low[2] {{-9223372038, 0}, {1700000000, 0}};
+  const Kernel::KernelTimeval overflow_low_usec[2] {{-9223372037, 145224},
+                                                   {1700000000, 0}};
+  Check(utimes(Path, overflow_access) == Kernel::KERNEL_ERROR_EOVERFLOW &&
+            utimes(Path, overflow_modify) == Kernel::KERNEL_ERROR_EOVERFLOW &&
+            utimes(Path, overflow_low) == Kernel::KERNEL_ERROR_EOVERFLOW &&
+            utimes(Path, overflow_low_usec) == Kernel::KERNEL_ERROR_EOVERFLOW &&
+            FileSystem::KernelStat(Path, &stat) == OK && stat.st_atim.tv_sec == 1600000000 &&
+            stat.st_atim.tv_nsec == 123456000 && stat.st_mtim.tv_sec == 1700000000 &&
+            stat.st_mtim.tv_nsec == 654321000,
+        "sceKernelUtimes rejects timestamps that do not fit the stat readback");
+
+  constexpr char DirPath[] = "/savedata0/utimes-dir";
+  Check(FileSystem::KernelMkdir(DirPath, 0777) == OK, "create utimes directory fixture");
+  Check(utimes(DirPath, times) == OK && FileSystem::KernelStat(DirPath, &stat) == OK &&
+            stat.st_mtim.tv_sec == 1700000000,
+        "sceKernelUtimes updates directory times");
+  const std::string contained = std::string(DirPath) + "/../utimes-save.dat";
+  Check(utimes(contained.c_str(), times) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
+            stat.st_mtim.tv_sec == 1700000000,
+        "sceKernelUtimes resolves parent components inside the guest namespace");
+  Check(utimes(DirPath, times) == OK && FileSystem::KernelStat(DirPath, &stat) == OK &&
+            stat.st_atim.tv_sec == 1600000000 &&
+            FileSystem::KernelStat(DirPath, &stat) == OK &&
+            stat.st_atim.tv_sec == 1600000000,
+        "directory stat preserves access time across calls");
+  update_current(DirPath, "sceKernelUtimes without times updates directories");
+  Check(FileSystem::KernelRmdir(DirPath) == OK, "remove utimes directory fixture");
+
+#ifndef _WIN32
+  // Windows cannot remove an open directory; POSIX keeps the unlinked directory readable
+  // through its descriptor.
+  constexpr char ReplacedDirPath[] = "/savedata0/utimes-dir-replaced";
+  Check(FileSystem::KernelMkdir(ReplacedDirPath, 0777) == OK,
+        "create replaced directory fixture");
+  const int replaced_fd = FileSystem::KernelOpen(ReplacedDirPath, 0x00020000, 0);
+  const Kernel::KernelTimeval original_dir[2] {{1600000000, 0}, {1610000000, 0}};
+  Check(replaced_fd >= 3 && utimes(ReplacedDirPath, original_dir) == OK &&
+            FileSystem::KernelRmdir(ReplacedDirPath) == OK &&
+            FileSystem::KernelMkdir(ReplacedDirPath, 0777) == OK,
+        "replace an opened directory");
+  const Kernel::KernelTimeval replacement_dir[2] {{1620000000, 0}, {1630000000, 0}};
+  FileSystem::FileStat directory_stat {};
+  Check(utimes(ReplacedDirPath, replacement_dir) == OK &&
+            FileSystem::KernelFstat(replaced_fd, &directory_stat) == OK &&
+            directory_stat.st_mtim.tv_sec == 1610000000,
+        "fstat reads the opened directory's times, not the replacement path's");
+  constexpr char ReplacedChild[] = "/savedata0/utimes-dir-replaced/child";
+  const int child = FileSystem::KernelOpen(ReplacedChild, 0x602, 0777);
+  std::array<char, 512> entries {};
+  const int bytes = FileSystem::KernelGetdents(replaced_fd, entries.data(), entries.size());
+  const std::string listing(entries.data(), static_cast<size_t>(bytes > 0 ? bytes : 0));
+  Check(child >= 3 && FileSystem::KernelClose(child) == OK && bytes >= 0 &&
+            listing.find("child") == std::string::npos,
+        "getdents reads the opened directory's entries, not the replacement path's");
+  Check(FileSystem::KernelUnlink(ReplacedChild) == OK && FileSystem::KernelClose(replaced_fd) == OK &&
+            FileSystem::KernelRmdir(ReplacedDirPath) == OK,
+        "remove replaced directory fixture");
+#endif
+
+  SetUnixWriteTime(FileSystem::GetRealFilename(Path), -500000000);
+  Check(FileSystem::KernelStat(Path, &stat) == OK && stat.st_mtim.tv_sec == -1 &&
+            stat.st_mtim.tv_nsec == 500000000,
+        "negative host times normalize the nanosecond field");
+  SetUnixWriteTime(FileSystem::GetRealFilename(Path), 1600000000000000000);
+  Check(FileSystem::KernelStat(Path, &stat) == OK &&
+            stat.st_mtim.tv_sec == 1600000000,
+        "reset utimes modification time");
+  update_current(Path, "sceKernelUtimes without times uses the current time");
+
+  const Kernel::KernelTimeval invalid[2] {{1700000000, -1}, {1700000000, 0}};
+  const Kernel::KernelTimeval invalid_high[2] {{1700000000, 1000000},
+                                                {1700000000, 0}};
+  Check(utimes(Path, invalid) == Kernel::KERNEL_ERROR_EINVAL &&
+            utimes(Path, invalid_high) == Kernel::KERNEL_ERROR_EINVAL,
+        "sceKernelUtimes rejects out-of-range microseconds");
+  Check(utimes(nullptr, nullptr) == Kernel::KERNEL_ERROR_EFAULT &&
+            utimes("", nullptr) == Kernel::KERNEL_ERROR_ENOENT &&
+            utimes("/unmapped/utimes.dat", nullptr) ==
+                Kernel::KERNEL_ERROR_ENOENT,
+        "sceKernelUtimes reports null, empty and unmapped paths");
+  const std::string separated =
+      "/savedata0/" + std::string(128, 'a') + "\\" + std::string(128, 'b');
+  Check(utimes(separated.c_str(), nullptr) == Kernel::KERNEL_ERROR_ENOENT,
+        "backslashes separate pathname components for the limit");
+  const std::string too_long = "/savedata0/" + std::string(1100, 'a');
+  Check(utimes(too_long.c_str(), nullptr) == Kernel::KERNEL_ERROR_ENAMETOOLONG,
+        "overlong guest pathnames are rejected");
+  Check(FileSystem::KernelUnlink(Path) == OK, "remove utimes fixture");
+}
+
 void TestFsync() {
   Loader::SymbolDatabase symbols;
   Libs::InitLibKernel_1(&symbols);
@@ -1383,6 +1995,173 @@ void CheckMountRoot(const std::filesystem::path &root) {
         "resolve mount descendant");
   Check(FileSystem::GetRealFilename("/app01/rpf.cache").empty(),
         "mount prefix must end at a path component");
+  std::filesystem::create_directories(root / "nested");
+  Check(FileSystem::GetRealFilename("/app0/nested/../rpf.cache") == root / "rpf.cache" &&
+            FileSystem::GetRealFilename("/app0/missing/../rpf.cache").empty() &&
+            FileSystem::GetRealFilename("/app0/rpf.cache/../rpf.cache").empty() &&
+            FileSystem::KernelOpen("/app0/missing/../rpf.cache", 0, 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelRmdir("/app0/missing/../nested") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::exists(root / "nested"),
+        "parent traversal requires the cancelled component to exist inside the mount");
+  FileSystem::FileStat stat {};
+  const int dot_dir = FileSystem::KernelOpen("/app0/nested/.", 0x00020000, 0);
+  Check(dot_dir >= 3 && FileSystem::KernelClose(dot_dir) == OK &&
+            FileSystem::KernelOpen("/app0/rpf.cache/.", 0x401, 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelStat("/app0/rpf.cache/.", &stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::GetRealFilename("/app0/rpf.cache/.").empty() &&
+            FileSystem::GetRealFilename("/app0/nested/.") == root / "nested" &&
+            FileSystem::GetRealFilename("/missing/../app0/rpf.cache").empty() &&
+            FileSystem::GetRealFilename("/app0/missing/../app0/rpf.cache").empty() &&
+            FileSystem::GetRealFilename("/app0/../app0/rpf.cache") == root / "rpf.cache",
+        "terminal dot requires a directory and unmapped canceled components fail");
+  Check(FileSystem::KernelMkdir("/app0/trailing-new/", 0777) == OK &&
+            std::filesystem::is_directory(root / "trailing-new") &&
+            FileSystem::KernelRmdir("/app0/trailing-new/") == OK,
+        "mkdir accepts a missing directory with a trailing separator");
+  Check(FileSystem::KernelMkdir("/app0/trailing-dot/.", 0777) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(root / "trailing-dot"),
+        "mkdir rejects a terminal dot on a missing directory");
+
+#ifndef _WIN32
+  const auto alias_mount_a = root / "alias-mount-a";
+  const auto alias_mount_b = root / "alias-mount-b";
+  std::filesystem::create_directories(alias_mount_a / "sub" / "dir");
+  std::filesystem::create_directories(alias_mount_a / "b");
+  std::filesystem::create_directories(alias_mount_b);
+  Common::File mount_a_file;
+  Common::File mount_b_file;
+  Check(mount_a_file.Create(alias_mount_a / "b" / "file") &&
+            mount_b_file.Create(alias_mount_b / "file"),
+        "create symlink mount selection fixtures");
+  mount_a_file.Close();
+  mount_b_file.Close();
+  uint32_t written = 0;
+  Check(mount_a_file.Open(alias_mount_a / "b" / "file", Common::File::Mode::Write) &&
+            mount_b_file.Open(alias_mount_b / "file", Common::File::Mode::Write),
+        "populate symlink mount selection fixtures");
+  mount_a_file.Write("a", 1, &written);
+  mount_b_file.Write("b", 1, &written);
+  mount_a_file.Close();
+  mount_b_file.Close();
+  std::error_code alias_link_error;
+  std::filesystem::create_directory_symlink(alias_mount_a / "sub" / "dir",
+                                            alias_mount_a / "link", alias_link_error);
+  Check(!alias_link_error, "create symlink mount selection link");
+  if (!alias_link_error) {
+    FileSystem::Mount(alias_mount_a, "/a");
+    FileSystem::Mount(alias_mount_b, "/b");
+    const int alias_fd = FileSystem::KernelOpen("/a/link/../../b/file", 0x401, 0777);
+    Check(alias_fd >= 3 && FileSystem::KernelClose(alias_fd) == OK &&
+              Common::File::Size(alias_mount_a / "b" / "file") == 0 &&
+              Common::File::Size(alias_mount_b / "file") == 1,
+          "symlink parent traversal stays within the resolved mount");
+    FileSystem::Umount("/b");
+    FileSystem::Umount("/a");
+  }
+  const auto backing_target = root / "backing-mount-target";
+  std::filesystem::create_directories(backing_target / "child");
+  const auto backing_link = root / "backing-mount-link";
+  std::filesystem::create_directory_symlink(backing_target, backing_link, alias_link_error);
+  if (!alias_link_error) {
+    const auto nested_alias_a = root / "nested-alias-a";
+    const auto nested_alias_b = root / "nested-alias-b";
+    std::filesystem::create_directories(nested_alias_a / "sub" / "nested");
+    std::filesystem::create_directories(nested_alias_b);
+    Common::File nested_a_file;
+    Check(nested_a_file.Create(nested_alias_a / "sub" / "nested" / "file"),
+          "create nested alias mount fixture");
+    nested_a_file.Close();
+    std::filesystem::create_directory_symlink("sub", nested_alias_a / "parent", alias_link_error);
+    std::filesystem::create_directory_symlink("sub/nested", nested_alias_a / "direct",
+                                              alias_link_error);
+    FileSystem::Mount(nested_alias_a, "/outer");
+    FileSystem::Mount(nested_alias_b, "/outer/sub/nested");
+    Check(FileSystem::GetRealFilename("/outer/parent/nested/file") ==
+                nested_alias_a / "sub" / "nested" / "file" &&
+              FileSystem::GetRealFilename("/outer/direct/file") ==
+                  nested_alias_a / "sub" / "nested" / "file",
+          "symlinks into nested mount paths stay in the source mount consistently");
+    FileSystem::Umount("/outer/sub/nested");
+    FileSystem::Umount("/outer");
+
+    const auto case_mount_a = root / "case-mount-a";
+    const auto case_mount_b = root / "case-mount-b";
+    std::filesystem::create_directories(case_mount_a / "sub" / "nested");
+    std::filesystem::create_directories(case_mount_b);
+    Common::File case_a_file;
+    Check(case_a_file.Create(case_mount_a / "sub" / "nested" / "file"),
+          "create case-variant mount fixture");
+    case_a_file.Close();
+    FileSystem::Mount(case_mount_a, "/caseouter");
+    FileSystem::Mount(case_mount_b, "/caseouter/sub/nested");
+    Check(FileSystem::GetRealFilename("/caseouter/Sub/nested/file") ==
+              case_mount_a / "sub" / "nested" / "file",
+          "case-variant guest components keep the guest mount spelling");
+    FileSystem::Umount("/caseouter/sub/nested");
+    FileSystem::Umount("/caseouter");
+
+    FileSystem::Mount(backing_link / "", "/backing");
+    Check(FileSystem::KernelUnlink("/backing") == Libs::LibKernel::KERNEL_ERROR_EPERM &&
+              FileSystem::KernelUnlink("/backing/child/..") ==
+                  Libs::LibKernel::KERNEL_ERROR_EPERM &&
+              FileSystem::KernelUnlink("/backing/.") == Libs::LibKernel::KERNEL_ERROR_EPERM &&
+              FileSystem::KernelRename("/backing", "/app0/backing-moved") ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              FileSystem::KernelRename("/app0/rpf.cache", "/backing") ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              FileSystem::KernelRename("/backing/child/..", "/app0/backing-moved") ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              std::filesystem::is_symlink(backing_link) &&
+              std::filesystem::exists(root / "rpf.cache"),
+          "unlink and rename refuse the mount's backing directory symlink");
+    FileSystem::Umount("/backing");
+  }
+#endif
+
+  const auto root_mount_host = root / "root-mount-host";
+  std::filesystem::create_directories(root_mount_host / "dir");
+  Common::File root_mount_file;
+  Check(root_mount_file.Create(root_mount_host / "dir" / "file"),
+        "create root mount fixture");
+  root_mount_file.Close();
+  SetUnixWriteTime(root_mount_host, 1700000000123456700);
+  FileSystem::Mount(root_mount_host, "/");
+  const int root_fd = FileSystem::KernelOpen("/", 0x00020000, 0);
+  const int root_dot_fd = FileSystem::KernelOpen("/.", 0x00020000, 0);
+  FileSystem::FileStat root_stat {};
+  Check(FileSystem::GetRealFilename("/") == root_mount_host &&
+            FileSystem::GetRealFilename("/dir/file") == root_mount_host / "dir" / "file" &&
+            FileSystem::GetRealFilename("/app0/rpf.cache") == root / "rpf.cache" &&
+            root_fd >= 3 && FileSystem::KernelClose(root_fd) == OK && root_dot_fd >= 3 &&
+            FileSystem::KernelClose(root_dot_fd) == OK &&
+            FileSystem::KernelStat("/", &root_stat) == OK &&
+            root_stat.st_mtim.tv_sec == 1700000000 && root_stat.st_mtim.tv_nsec == 123456700,
+        "root mount serves descendants, the bare root, and root metadata");
+  FileSystem::Umount("/");
+  FileSystem::FileStat fallback_stat {};
+  Check(FileSystem::KernelStat("/", &fallback_stat) == OK &&
+            fallback_stat.st_mtim.tv_sec == 0,
+        "unmounted guest root keeps synthetic metadata");
+
+  const auto outer_host = root / "nested-mount-outer";
+  const auto nested_host = root / "nested-mount-inner";
+  std::filesystem::create_directories(outer_host);
+  std::filesystem::create_directories(nested_host);
+  Common::File outer_file;
+  Check(outer_file.Create(outer_host / "file"), "create nested mount outer file");
+  outer_file.Close();
+  FileSystem::Mount(outer_host, "/outer");
+  FileSystem::Mount(nested_host, "/outer/nested");
+  Check(FileSystem::GetRealFilename("/outer/nested/../file") == outer_host / "file" &&
+            FileSystem::GetRealFilename("/outer/nested/./../file") == outer_host / "file",
+        "canceled nested mount root does not require an outer host directory");
+  FileSystem::Umount("/outer/nested");
+  FileSystem::Umount("/outer");
 
   for (const char *path : {"/app0", "/app0/"}) {
     for (const int flags : {0, 0x00020000}) {
@@ -1491,6 +2270,9 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
   Check(FileSystem::KernelTruncate("/app0/data.bin", 0) == ReadOnly &&
             FileSystem::KernelTruncate("/app0/new.bin", 0) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
             FileSystem::KernelTruncate("/app0/dir", 0) == Libs::LibKernel::KERNEL_ERROR_EISDIR &&
+            FileSystem::KernelUtimes("/app0/data.bin", nullptr) == ReadOnly &&
+            FileSystem::KernelUtimes("/app0/missing-utimes", nullptr) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
             FileSystem::KernelUnlink("/app0/data.bin") == ReadOnly &&
             FileSystem::KernelMkdir("/app0/dir", 0777) == Libs::LibKernel::KERNEL_ERROR_EEXIST &&
             FileSystem::KernelMkdir("/app0/new-dir", 0777) == ReadOnly &&
@@ -1515,6 +2297,96 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
   Check(write >= 3 && FileSystem::KernelClose(write) == OK &&
             std::filesystem::exists(folder / "written.bin"),
         "the folder stays writable through another mount");
+
+  const auto overlap_recovery = folder / "overlap-recovery";
+  std::filesystem::create_directories(overlap_recovery);
+  const auto overlap_backup = overlap_recovery / ".kyty-rename-0";
+  const auto overlap_meta = overlap_recovery / ".kyty-rename-0.meta";
+  const auto overlap_source = overlap_recovery / "source";
+  Common::File overlap_backup_file;
+  Common::File overlap_source_file;
+  Common::File overlap_meta_file;
+  Check(overlap_backup_file.Create(overlap_backup) &&
+            overlap_source_file.Create(overlap_source) &&
+            overlap_meta_file.Create(overlap_meta),
+        "create overlapping read-only mount recovery fixtures");
+  overlap_backup_file.Close();
+  overlap_source_file.Close();
+  const std::string overlap_destination_name = "restored.dat";
+  const std::string overlap_source_string = Common::PathToString(overlap_source);
+  sys_file_identity_t overlap_source_identity {};
+  const bool overlap_source_known =
+      SysFileGetEntryIdentity(overlap_source, overlap_source_identity);
+  const std::string overlap_meta_contents =
+      "kyty-rename-v2\nstate=staged\nsource_identity=" +
+      std::string(overlap_source_known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(overlap_source_identity.device) + "\nsource_inode=" +
+      std::to_string(overlap_source_identity.inode) + "\ndestination_length=" +
+      std::to_string(overlap_destination_name.size()) + "\nsource_length=" +
+      std::to_string(overlap_source_string.size()) + "\n" + overlap_destination_name +
+      overlap_source_string;
+  uint32_t overlap_written = 0;
+  overlap_meta_file.Write(overlap_meta_contents.data(),
+                          static_cast<uint32_t>(overlap_meta_contents.size()),
+                          &overlap_written);
+  overlap_meta_file.Close();
+  Check(FileSystem::KernelRename("/hostapp/overlap-recovery/source",
+                                 "/hostapp/overlap-recovery/other-destination") == OK &&
+            std::filesystem::is_regular_file(overlap_recovery / overlap_destination_name) &&
+            !std::filesystem::exists(overlap_backup) &&
+            !std::filesystem::exists(overlap_meta) &&
+            std::filesystem::is_regular_file(overlap_recovery / "other-destination"),
+        "recovery runs when a writable mount overlaps a read-only mount");
+  const auto overlap_pending = folder / "overlap-pending";
+  std::filesystem::create_directories(overlap_pending);
+  const auto pending_backup = overlap_pending / ".kyty-rename-0";
+  const auto pending_meta = overlap_pending / ".kyty-rename-0.meta";
+  const auto pending_source = overlap_pending / "source";
+  Common::File pending_backup_file;
+  Common::File pending_source_file;
+  Common::File pending_meta_file;
+  Check(pending_backup_file.Create(pending_backup) &&
+            pending_source_file.Create(pending_source) &&
+            pending_meta_file.Create(pending_meta),
+        "create read-only pending recovery fixtures");
+  pending_backup_file.Close();
+  pending_source_file.Close();
+  const std::string pending_destination = "pending.dat";
+  const std::string pending_source_string = Common::PathToString(pending_source);
+  sys_file_identity_t pending_identity {};
+  const bool pending_identity_known =
+      SysFileGetEntryIdentity(pending_source, pending_identity);
+  const std::string pending_meta_contents =
+      "kyty-rename-v2\nstate=staged\nsource_identity=" +
+      std::string(pending_identity_known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(pending_identity.device) + "\nsource_inode=" +
+      std::to_string(pending_identity.inode) + "\ndestination_length=" +
+      std::to_string(pending_destination.size()) + "\nsource_length=" +
+      std::to_string(pending_source_string.size()) + "\n" + pending_destination +
+      pending_source_string;
+  uint32_t pending_written = 0;
+  pending_meta_file.Write(pending_meta_contents.data(),
+                          static_cast<uint32_t>(pending_meta_contents.size()),
+                          &pending_written);
+  pending_meta_file.Close();
+  Check(FileSystem::KernelUtimes("/app0/overlap-pending/pending.dat", nullptr) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelTruncate("/app0/overlap-pending/pending.dat", 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::exists(pending_backup) &&
+            std::filesystem::exists(pending_meta) &&
+            !std::filesystem::exists(overlap_pending / pending_destination),
+        "read-only mounts skip pending rename recovery for absent destinations");
+  Common::File pending_destination_file;
+  Check(pending_destination_file.Create(overlap_pending / pending_destination),
+        "create existing pending destination fixture");
+  pending_destination_file.Close();
+  Check(FileSystem::KernelUtimes("/app0/overlap-pending/pending.dat", nullptr) == ReadOnly &&
+            FileSystem::KernelTruncate("/app0/overlap-pending/pending.dat", 0) == ReadOnly &&
+            std::filesystem::exists(pending_backup) &&
+            std::filesystem::exists(pending_meta),
+        "read-only mounts skip pending rename recovery for existing destinations");
+  std::filesystem::remove_all(overlap_pending);
   FileSystem::Umount("/hostapp");
   FileSystem::Umount("/app0");
 }
@@ -1582,6 +2454,14 @@ void CheckArchiveMount(const std::filesystem::path &root) {
             descriptor_stat.st_size == payload.size() &&
             FileSystem::KernelLseek(fd, 0, 1) == payload.size(),
         "path truncate rejects a read-only archive and preserves its member");
+  const Libs::LibKernel::KernelTimeval archive_times[2] {{1600000000, 0}, {1700000000, 0}};
+  Check(FileSystem::KernelUtimes(GuestMember, archive_times) ==
+            Libs::LibKernel::KERNEL_ERROR_EROFS &&
+            FileSystem::KernelUtimes("/app0/missing.bin", archive_times) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelTruncate("/app0/missing.bin", 0) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT,
+        "timestamp and truncate updates reject archive members");
 
   const auto unicode_guest = std::string("/app0/") + std::string(ArchiveTests::UnicodeFilename);
   const int unicode = FileSystem::KernelOpen(unicode_guest.c_str(), 0, 0);
@@ -1591,10 +2471,102 @@ void CheckArchiveMount(const std::filesystem::path &root) {
         "open and read a Unicode archive member");
   Check(FileSystem::KernelClose(unicode) == OK, "close Unicode archive member");
 
+  Common::File archive_directory;
+  Check(archive_directory.OpenDirectory(archive_root) &&
+            archive_directory.GetDirEntries().has_value() &&
+            archive_directory.GetTimes().has_value(),
+        "archive directory handle lists entries and reports times");
+  Common::File missing_archive_directory;
+  Common::File file_archive_directory;
+  Check(!missing_archive_directory.OpenDirectory(archive_root / "missing") &&
+            !file_archive_directory.OpenDirectory(archive_root / "assets/subdir/data.bin"),
+        "archive directory open validates directory metadata");
+  const auto assets_mount = Common::MakeArchivePath(archive, "assets/");
+  FileSystem::Mount(assets_mount, "/arc");
+  const int archive_traversal_fd =
+      FileSystem::KernelOpen("/arc/subdir/../subdir/data.bin", 0, 0);
+  Check(archive_traversal_fd >= 3 &&
+            FileSystem::KernelClose(archive_traversal_fd) == OK,
+        "archive mount with trailing separator supports parent traversal");
+  FileSystem::Umount("/arc");
+#ifndef _WIN32
+  const auto native_archive_root = root / "native-archive-mount";
+  std::filesystem::create_directories(native_archive_root);
+  const auto outside_archive = root / "outside-archive.zar";
+  const auto inside_archive = native_archive_root / "inside.zar";
+  const auto escape_archive = native_archive_root / "escape.zar";
+  std::error_code native_archive_error;
+  std::filesystem::copy_file(archive, outside_archive, native_archive_error);
+  std::filesystem::copy_file(archive, inside_archive, native_archive_error);
+  std::filesystem::create_symlink(outside_archive, escape_archive, native_archive_error);
+  const auto native_escape = native_archive_root / "escape";
+  std::filesystem::create_symlink(outside_archive, native_escape, native_archive_error);
+  if (!native_archive_error) {
+    FileSystem::Mount(native_archive_root, "/native");
+    const int escaped_archive = FileSystem::KernelOpen("/native/escape.zar!/eboot.bin", 0, 0);
+    const int contained_archive = FileSystem::KernelOpen("/native/inside.zar!/eboot.bin", 0, 0);
+    Check(escaped_archive == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::KernelOpen("/native/inside.zar!/../escape", 1, 0) ==
+                  Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              contained_archive >= 3 && FileSystem::KernelClose(contained_archive) == OK,
+          "native mount archive spellings cannot follow symlinks outside the mount");
+    FileSystem::Umount("/native");
+  }
+  const auto handle_archive = root / "archive-handle.zar";
+  std::error_code handle_error;
+  std::filesystem::copy_file(archive, handle_archive, handle_error);
+  if (!handle_error) {
+    const auto handle_archive_root = Common::MakeArchivePath(handle_archive);
+    Common::File archive_handle_dir;
+    Check(archive_handle_dir.OpenDirectory(handle_archive_root) &&
+              !archive_handle_dir.IsInvalid(),
+          "open archive directory handle fixture");
+    const auto handle_times_before = archive_handle_dir.GetTimes();
+    const auto handle_entries_before = archive_handle_dir.GetDirEntries();
+    const auto moved_archive = root / "archive-handle.zar.moved";
+    std::filesystem::rename(handle_archive, moved_archive, handle_error);
+    if (!handle_error) {
+      const auto handle_times_after = archive_handle_dir.GetTimes();
+      const auto handle_entries_after = archive_handle_dir.GetDirEntries();
+      Check(handle_times_before && handle_times_after &&
+                handle_times_before->write_ns == handle_times_after->write_ns &&
+                handle_times_before->access_ns == handle_times_after->access_ns &&
+                handle_entries_before && handle_entries_after &&
+                handle_entries_before->size() == handle_entries_after->size(),
+            "archive directory times and listing use the retained archive handle");
+      std::filesystem::rename(moved_archive, handle_archive, handle_error);
+    }
+    const auto replacement_archive = root / "archive-replacement.zar";
+    std::error_code replacement_error;
+    std::filesystem::copy_file(archive, replacement_archive, replacement_error);
+    if (!replacement_error) {
+      SetUnixWriteTime(replacement_archive, 1600000000000000000);
+      std::filesystem::rename(replacement_archive, handle_archive, replacement_error);
+      if (!replacement_error) {
+        Common::File second_archive_dir;
+        const auto opened = second_archive_dir.OpenDirectory(handle_archive_root);
+        const auto second_times = second_archive_dir.GetTimes();
+        const auto second_entries = second_archive_dir.GetDirEntries();
+        const auto first_after = archive_handle_dir.GetTimes();
+        Check(opened && second_times && second_times->write_ns == 1600000000000000000 &&
+                  second_entries && handle_entries_before &&
+                  second_entries->size() == handle_entries_before->size() &&
+                  handle_times_before && first_after &&
+                  first_after->write_ns == handle_times_before->write_ns,
+              "new archive directory handle binds to the replacement archive object");
+        std::filesystem::remove(handle_archive, replacement_error);
+      } else {
+        std::filesystem::remove(replacement_archive, replacement_error);
+      }
+    }
+    std::filesystem::remove(handle_archive, handle_error);
+  }
+#endif
   const int directory = FileSystem::KernelOpen("/app0/", 0x00020000, 0);
   Check(directory >= 3, "open mounted archive directory");
   std::array<char, 512> block{};
   const auto expected_entries = Common::File::GetDirEntries(archive_root);
+  Check(expected_entries.has_value(), "enumerate archive root");
   size_t entries_seen = 0;
   for (;;) {
     const int length = FileSystem::KernelGetdents(directory, block.data(), block.size());
@@ -1610,14 +2582,14 @@ void CheckArchiveMount(const std::filesystem::path &root) {
       Check(record_length >= 9 + name_length && record_length <= length - offset,
             "archive directory record fits");
       const std::string_view name(block.data() + offset + 8, name_length);
-      Check(std::any_of(expected_entries.begin(), expected_entries.end(), [&](const auto &entry) {
+      Check(std::any_of(expected_entries->begin(), expected_entries->end(), [&](const auto &entry) {
         return entry.name == name && block[offset + 6] == (entry.is_file ? 8 : 4);
       }), "guest directory entry matches Common::File name and type");
       ++entries_seen;
       offset += record_length;
     }
   }
-  Check(entries_seen == expected_entries.size(), "guest enumerates every archive directory entry");
+  Check(entries_seen == expected_entries->size(), "guest enumerates every archive directory entry");
   Check(FileSystem::KernelClose(directory) == OK, "close archive directory");
 
   for (const int flags : {1, 2, 0x0400}) {
@@ -1670,7 +2642,7 @@ void CheckUnicodePaths(const std::filesystem::path &root) {
   fixture.Close();
 
   const auto entries = Common::File::GetDirEntries(nested_root);
-  Check(std::any_of(entries.begin(), entries.end(), [&](const auto &entry) {
+  Check(entries && std::any_of(entries->begin(), entries->end(), [&](const auto &entry) {
           return entry.is_file && entry.name == GuestFilename;
         }), "directory enumeration returns UTF-8 filenames");
 
@@ -3265,6 +4237,7 @@ int main(int argc, char** argv) {
   FileSystem::Mount(temporary.Path(), "/savedata0");
   TestSaveOpenVisibility();
   TestStatTimes();
+  TestUtimes();
   TestFsync();
   TestSaveTruncate();
   TestSaveWritev();

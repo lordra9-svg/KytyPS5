@@ -66,7 +66,11 @@ QStringList ListFiles(const QString& base, const QString& relative) {
 	const auto  directory = Resolve(base, relative);
 	const bool  archive   = Common::IsArchivePath(directory);
 	QStringList result;
-	for (const auto& entry: Common::File::GetDirEntries(directory)) {
+	const auto  entries = Common::File::GetDirEntries(directory);
+	if (!entries) {
+		return result;
+	}
+	for (const auto& entry: *entries) {
 		if (entry.is_file) {
 			const auto path = FromPath(directory / Common::PathFromUtf8(entry.name));
 			if (archive || !QFileInfo(path).isSymLink()) {

@@ -8,14 +8,38 @@
 
 #include <cerrno>
 #include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <stdio.h>
+#else
+#include <sys/syscall.h>
+#endif
+#include <string>
 #include <system_error>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#ifndef SYNC_VOLUME_FULLSYNC
+#define SYNC_VOLUME_FULLSYNC 0x01
+#endif
+#ifndef SYNC_VOLUME_WAIT
+#define SYNC_VOLUME_WAIT 0x02
+#endif
+extern "C" int sync_volume_np(const char* path, int flags);
+#endif
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_file_t {
 	FILE* f;
+};
+
+// NOLINTNEXTLINE(readability-identifier-naming)
+struct sys_dir_sync_t {
+	int         fd;
+	bool        sync_filesystem;
+	std::string sync_path;
 };
 
 // Darwin uses BSD timestamp member names.
@@ -63,6 +87,22 @@ sys_file_t* SysFileCreate(const std::filesystem::path& file_name) {
 	return ret;
 }
 
+sys_file_t* SysFileCreateExclusive(const std::filesystem::path& file_name) {
+	auto real_name = get_internal_name(file_name);
+	int  fd = open(real_name.string().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+	if (fd < 0) {
+		return nullptr;
+	}
+	FILE* f = fdopen(fd, "w");
+	if (f == nullptr) {
+		unlink(real_name.string().c_str());
+		close(fd);
+		return nullptr;
+	}
+	setvbuf(f, nullptr, _IONBF, 0);
+	return new sys_file_t {f};
+}
+
 sys_file_t* SysFileOpenR(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, "r");
 }
@@ -73,6 +113,21 @@ sys_file_t* SysFileOpenW(const std::filesystem::path& file_name) {
 
 sys_file_t* SysFileOpenRw(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, "r+");
+}
+
+sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name) {
+	// O_DIRECTORY keeps a regular file from being taken as the directory handle, and the open
+	// descriptor keeps the timestamps readable after the pathname is replaced.
+	int fd = open(get_internal_name(file_name).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) {
+		return nullptr;
+	}
+	FILE* f = fdopen(fd, "r");
+	if (f == nullptr) {
+		close(fd);
+		return nullptr;
+	}
+	return new sys_file_t {f};
 }
 
 void SysFileClose(sys_file_t* f) {
@@ -92,6 +147,38 @@ uint64_t SysFileSize(sys_file_t& f) {
 	const off_t size = ftello(f.f);
 	fseeko(f.f, pos, SEEK_SET);
 	return (size < 0 ? 0 : static_cast<uint64_t>(size));
+}
+
+bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& out) {
+	const auto real_name = get_internal_name(path).string();
+	struct stat s {};
+	if (0 != stat(real_name.c_str(), &s)) {
+		return false;
+	}
+	out.device = static_cast<uint64_t>(s.st_dev);
+	out.inode  = static_cast<uint64_t>(s.st_ino);
+	return true;
+}
+
+bool SysFileGetEntryIdentity(const std::filesystem::path& path, sys_file_identity_t& out) {
+	const auto real_name = get_internal_name(path).string();
+	struct stat s {};
+	if (0 != lstat(real_name.c_str(), &s)) {
+		return false;
+	}
+	out.device = static_cast<uint64_t>(s.st_dev);
+	out.inode  = static_cast<uint64_t>(s.st_ino);
+	return true;
+}
+
+bool SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out) {
+	struct stat s {};
+	if (0 != fstat(fileno(f.f), &s)) {
+		return false;
+	}
+	out.device = static_cast<uint64_t>(s.st_dev);
+	out.inode  = static_cast<uint64_t>(s.st_ino);
+	return true;
 }
 
 bool SysFileGetInfo(const std::filesystem::path& name, bool* is_file, uint64_t* size) {
@@ -218,14 +305,30 @@ void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a,
 }
 
 // Keep "." and ".." to match FindFirstFileW.
-void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out) {
+bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out) {
 	auto real_path = get_internal_name(path);
+	auto real_name = real_path.string();
 
-	DIR* dir = opendir(real_path.string().c_str());
+	int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#ifdef O_NOATIME
+	flags |= O_NOATIME;
+#endif
+	int fd = open(real_name.c_str(), flags);
+#ifdef O_NOATIME
+	if (fd < 0 && errno == EPERM) {
+		fd = open(real_name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	}
+#endif
+	if (fd < 0) {
+		return false;
+	}
+	DIR* dir = fdopendir(fd);
 	if (dir == nullptr) {
-		return;
+		close(fd);
+		return false;
 	}
 
+	errno = 0;
 	for (const dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
 		sys_dir_entry_t r {};
 
@@ -241,8 +344,43 @@ void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 
 		out.push_back(r);
 	}
+	const bool ok = errno == 0;
 
 	closedir(dir);
+	return ok;
+}
+
+// Enumerate the directory the open descriptor already refers to, so a pathname that was
+// replaced after the open does not change the listing.
+bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
+	const int fd = dup(fileno(f.f));
+	if (fd < 0) {
+		return false;
+	}
+	if (lseek(fd, 0, SEEK_SET) < 0) {
+		close(fd);
+		return false;
+	}
+	DIR* dir = fdopendir(fd);
+	if (dir == nullptr) {
+		close(fd);
+		return false;
+	}
+	errno = 0;
+	for (const dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
+		sys_dir_entry_t r {};
+		r.name = entry->d_name;
+		if (entry->d_type == DT_UNKNOWN) {
+			struct stat s {};
+			r.is_file = 0 == fstatat(dirfd(dir), r.name.c_str(), &s, AT_SYMLINK_NOFOLLOW) && S_ISREG(s.st_mode);
+		} else {
+			r.is_file = entry->d_type != DT_DIR;
+		}
+		out.push_back(r);
+	}
+	const bool ok = errno == 0;
+	closedir(dir);
+	return ok;
 }
 
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst) {
@@ -256,6 +394,128 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 	}
 
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
+}
+
+static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
+	auto real_path = get_internal_name(path);
+	int  fd = open(real_path.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd >= 0) {
+		return new sys_dir_sync_t {fd, false, {}};
+	}
+	if (errno != EACCES && errno != EPERM) {
+		return nullptr;
+	}
+#if defined(__APPLE__)
+	// A caller can rename in a directory without read permission. sync_volume_np reports
+	// volume writeback errors for the filesystem containing the path without requiring a
+	// readable directory handle or listing the directory.
+	return new sys_dir_sync_t {-1, true, real_path.string()};
+#else
+	// A caller can rename in a directory without read permission. Open an unnamed file in that
+	// directory so syncfs can report filesystem writeback errors without requiring a readable
+	// directory handle or listing the directory.
+#if defined(O_TMPFILE)
+	int dir_fd = open(real_path.string().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (dir_fd >= 0) {
+		int tmp_fd = openat(dir_fd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+		close(dir_fd);
+		if (tmp_fd >= 0) {
+			return new sys_dir_sync_t {tmp_fd, true, {}};
+		}
+	}
+#endif
+	// If the filesystem cannot create an unnamed file, use any readable ancestor directory on
+	// the same filesystem as the syncfs target.
+	struct stat target_stat {};
+	if (stat(real_path.string().c_str(), &target_stat) == 0) {
+		for (auto ancestor = real_path.parent_path(); !ancestor.empty();) {
+			int ancestor_fd =
+			    open(ancestor.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+			if (ancestor_fd >= 0) {
+				struct stat ancestor_stat {};
+				const bool  same_filesystem =
+				    fstat(ancestor_fd, &ancestor_stat) == 0 &&
+				    ancestor_stat.st_dev == target_stat.st_dev;
+				if (same_filesystem) {
+					return new sys_dir_sync_t {ancestor_fd, true, {}};
+				}
+				close(ancestor_fd);
+			} else if (errno != EACCES && errno != EPERM) {
+				break;
+			}
+			const auto parent = ancestor.parent_path();
+			if (parent == ancestor) {
+				break;
+			}
+			ancestor = parent;
+		}
+	}
+	return nullptr;
+#endif
+}
+
+sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
+	return OpenDirSync(path);
+}
+
+sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
+	return OpenDirSync(path);
+}
+
+bool SysFileDirSyncEnumerable(const sys_dir_sync_t& sync) {
+	return sync.fd >= 0 && !sync.sync_filesystem;
+}
+
+bool SysFileSyncDir(sys_dir_sync_t& sync) {
+	if (sync.sync_filesystem) {
+#if defined(__APPLE__)
+		int result = sync_volume_np(sync.sync_path.c_str(),
+		                            SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT);
+		if (result == -1) {
+			result = errno;
+		}
+		if (result == EINVAL || result == ENOTSUP || result == ENOTTY) {
+			result = sync_volume_np(sync.sync_path.c_str(), SYNC_VOLUME_WAIT);
+			if (result == -1) {
+				result = errno;
+			}
+		}
+		return result == 0;
+#elif defined(SYS_syncfs)
+		return sync.fd >= 0 && syscall(SYS_syncfs, sync.fd) == 0;
+#else
+		return false;
+#endif
+	}
+	return sync.fd >= 0 && fsync(sync.fd) == 0;
+}
+
+void SysFileCloseDirSync(sys_dir_sync_t* sync) {
+	if (sync->fd >= 0) {
+		close(sync->fd);
+	}
+	delete sync;
+}
+
+bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+	auto real_src = get_internal_name(src);
+	auto real_dst = get_internal_name(dst);
+	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
+}
+
+bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+	auto real_src = get_internal_name(src);
+	auto real_dst = get_internal_name(dst);
+#if defined(__APPLE__)
+	return 0 == renamex_np(real_src.string().c_str(), real_dst.string().c_str(), RENAME_EXCL);
+#elif defined(SYS_renameat2)
+	return 0 == syscall(SYS_renameat2, AT_FDCWD, real_src.string().c_str(), AT_FDCWD,
+	                    real_dst.string().c_str(), 1u);
+#else
+	(void)real_src;
+	(void)real_dst;
+	return false;
+#endif
 }
 
 #endif

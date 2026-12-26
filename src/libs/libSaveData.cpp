@@ -623,7 +623,11 @@ int KYTY_SYSV_ABI SaveDataDirNameSearch(const SaveDataDirNameSearchCond* cond,
 	std::vector<Found> dir_list;
 
 	if (Common::File::IsDirectoryExisting(root)) {
-		for (const auto& entry: Common::File::GetDirEntries(root)) {
+		const auto entries = Common::File::GetDirEntries(root);
+		if (!entries) {
+			return SAVE_DATA_ERROR_INTERNAL;
+		}
+		for (const auto& entry: *entries) {
 			if (!entry.is_file && entry.name != "." && entry.name != ".." &&
 			    !entry.name.starts_with("sce_") && valid_path_component(entry.name) &&
 			    Common::File::IsFileExisting(save_param_path(root / entry.name))) {

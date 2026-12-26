@@ -27,8 +27,10 @@
 namespace Common {
 
 struct File::FilePrivate {
-	sys_file_t*                  f;
-	std::unique_ptr<ArchiveFile> archive;
+	sys_file_t*                       f;
+	sys_file_t*                       archive_host = nullptr;
+	std::shared_ptr<ArchiveReader>    archive_reader;
+	std::unique_ptr<ArchiveFile>      archive;
 };
 
 File::File(): m_p(std::make_unique<FilePrivate>()) {
@@ -52,7 +54,7 @@ File::File(const std::filesystem::path& name, Mode mode): m_p(std::make_unique<F
 }
 
 bool File::IsInvalid() const {
-	return m_p->f == nullptr && m_p->archive == nullptr;
+	return m_p->f == nullptr && m_p->archive == nullptr && m_p->archive_host == nullptr;
 }
 
 bool File::Create(const std::filesystem::path& name) {
@@ -88,8 +90,50 @@ bool File::Open(const std::filesystem::path& name, Mode mode) {
 	return m_p->f != nullptr;
 }
 
+bool File::OpenDirectory(const std::filesystem::path& name) {
+	EXIT_IF(!IsInvalid());
+
+	m_file_name = name;
+	if (IsArchivePath(name)) {
+		if (m_p->archive_host != nullptr) {
+			SysFileClose(m_p->archive_host);
+			m_p->archive_host = nullptr;
+		}
+		m_p->archive_reader.reset();
+		auto host_handle = SysFileOpenR(GetArchiveHostPath(name));
+		if (host_handle == nullptr) {
+			return false;
+		}
+		sys_file_identity_t identity {};
+		if (!SysFileGetIdentity(*host_handle, identity)) {
+			SysFileClose(host_handle);
+			return false;
+		}
+		auto reader = OpenArchive(name);
+		if (!reader || !ArchiveReaderMatchesIdentity(reader, identity)) {
+			SysFileClose(host_handle);
+			return false;
+		}
+		const auto reader_info = GetArchiveInfo(reader, name);
+		if (!reader_info || reader_info->is_file) {
+			SysFileClose(host_handle);
+			return false;
+		}
+		m_p->archive_host   = host_handle;
+		m_p->archive_reader = std::move(reader);
+		return true;
+	}
+	m_p->f = SysFileOpenDir(name);
+	return m_p->f != nullptr;
+}
+
 void File::Close() {
 	m_p->archive.reset();
+	m_p->archive_reader.reset();
+	if (m_p->archive_host != nullptr) {
+		SysFileClose(m_p->archive_host);
+		m_p->archive_host = nullptr;
+	}
 	if (m_p->f != nullptr) {
 		SysFileClose(m_p->f);
 		m_p->f = nullptr;
@@ -149,10 +193,14 @@ std::optional<File::Times> File::GetTimes(const std::filesystem::path& name) {
 }
 
 std::optional<File::Times> File::GetTimes() const {
-	EXIT_IF(IsInvalid());
-
-	if (m_p->archive != nullptr) {
+	if (m_p->archive_host != nullptr) {
+		return QueryTimes(*m_p->archive_host);
+	}
+	if (IsArchivePath(m_file_name)) {
 		return GetTimes(m_file_name);
+	}
+	if (m_p->f == nullptr) {
+		return std::nullopt;
 	}
 	return QueryTimes(*m_p->f);
 }
@@ -163,6 +211,9 @@ bool File::Seek(uint64_t offset) {
 	if (m_p->archive != nullptr) {
 		return m_p->archive->Seek(offset);
 	}
+	if (m_p->f == nullptr) {
+		return false;
+	}
 
 	return SysFileSeek(*m_p->f, offset);
 }
@@ -170,7 +221,7 @@ bool File::Seek(uint64_t offset) {
 bool File::Truncate(uint64_t size) {
 	EXIT_IF(IsInvalid());
 
-	if (m_p->archive != nullptr) {
+	if (m_p->archive != nullptr || m_p->f == nullptr) {
 		return false;
 	}
 
@@ -180,10 +231,20 @@ bool File::Truncate(uint64_t size) {
 bool File::Unlink() {
 	EXIT_IF(IsInvalid());
 
-	if (m_p->archive != nullptr) {
+	if (m_p->archive != nullptr || m_p->f == nullptr) {
 		return false;
 	}
 
+	sys_file_identity_t handle_identity {};
+	sys_file_identity_t entry_identity {};
+	const bool          same_entry =
+	    SysFileGetIdentity(*m_p->f, handle_identity) &&
+	    SysFileGetEntryIdentity(m_file_name, entry_identity) &&
+	    handle_identity.device == entry_identity.device &&
+	    handle_identity.inode == entry_identity.inode;
+	if (!same_entry) {
+		return SysFileDeleteFile(m_file_name);
+	}
 	return SysFileUnlink(*m_p->f, m_file_name);
 }
 
@@ -192,6 +253,9 @@ uint64_t File::Tell() const {
 
 	if (m_p->archive != nullptr) {
 		return m_p->archive->Tell();
+	}
+	if (m_p->f == nullptr) {
+		return 0;
 	}
 
 	return SysFileTell(*m_p->f);
@@ -207,13 +271,15 @@ void File::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 
 	if (m_p->f != nullptr) {
 		SysFileRead(data, size, *m_p->f, bytes_read);
+	} else if (bytes_read != nullptr) {
+		*bytes_read = 0;
 	}
 }
 
 void File::Write(const void* data, uint32_t size, uint32_t* bytes_written) {
 	EXIT_IF(IsInvalid());
 
-	if (m_p->archive != nullptr) {
+	if (m_p->archive != nullptr || m_p->f == nullptr) {
 		if (bytes_written != nullptr) {
 			*bytes_written = 0;
 		}
@@ -323,6 +389,9 @@ bool File::Flush() {
 	if (m_p->archive != nullptr) {
 		return true;
 	}
+	if (m_p->f == nullptr) {
+		return false;
+	}
 
 	return SysFileFlush(*m_p->f);
 }
@@ -343,13 +412,15 @@ std::vector<std::byte> File::ReadWholeBuffer() {
 	return buf;
 }
 
-std::vector<File::DirEntry> File::GetDirEntries(const std::filesystem::path& path) {
+std::optional<std::vector<File::DirEntry>> File::GetDirEntries(
+    const std::filesystem::path& path) {
 	if (IsArchivePath(path)) {
 		return GetArchiveDirEntries(path);
 	}
 	std::vector<sys_dir_entry_t> files;
-
-	SysFileGetDents(path, files);
+	if (!SysFileGetDents(path, files)) {
+		return std::nullopt;
+	}
 
 	std::vector<File::DirEntry> ret;
 	ret.reserve(files.size());
@@ -358,6 +429,30 @@ std::vector<File::DirEntry> File::GetDirEntries(const std::filesystem::path& pat
 		ret.emplace_back(std::move(f.name), f.is_file);
 	}
 
+	return ret;
+}
+
+std::optional<std::vector<File::DirEntry>> File::GetDirEntries() const {
+	if (m_p->archive_reader != nullptr) {
+		return GetArchiveDirEntries(m_p->archive_reader, m_file_name);
+	}
+	if (IsArchivePath(m_file_name)) {
+		return GetArchiveDirEntries(m_file_name);
+	}
+	if (m_p->f == nullptr) {
+		return std::nullopt;
+	}
+
+	std::vector<sys_dir_entry_t> files;
+	if (!SysFileGetDents(*m_p->f, files)) {
+		return std::nullopt;
+	}
+
+	std::vector<DirEntry> ret;
+	ret.reserve(files.size());
+	for (auto& f: files) {
+		ret.emplace_back(std::move(f.name), f.is_file);
+	}
 	return ret;
 }
 
@@ -372,6 +467,22 @@ bool File::RenameFile(const std::filesystem::path& src,
 	}
 
 	return SysFileRenameFile(src, dst);
+}
+
+bool File::RenameFileNoReplace(const std::filesystem::path& src,
+                               const std::filesystem::path& dst) {
+	if (IsArchivePath(src) || IsArchivePath(dst)) {
+		return false;
+	}
+	return SysFileRenameNoReplace(src, dst);
+}
+
+bool File::RenameFileReplace(const std::filesystem::path& src,
+                             const std::filesystem::path& dst) {
+	if (IsArchivePath(src) || IsArchivePath(dst)) {
+		return false;
+	}
+	return SysFileRenameReplace(src, dst);
 }
 
 } // namespace Common
