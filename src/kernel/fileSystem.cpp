@@ -867,16 +867,10 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		}
 		return;
 	}
-	bool source_intact = false;
-	if (record->source_identity_known) {
-		sys_file_identity_t current_source_identity {};
-		if (SysFileGetEntryIdentity(record->source_path, current_source_identity) &&
-		    current_source_identity.device == record->source_identity.device &&
-		    current_source_identity.inode == record->source_identity.inode) {
-			source_intact = true;
-		}
-	}
-	if (source_intact && Common::File::RenameFileNoReplace(backup_path, destination) &&
+	// The destination is absent, so restore the staged backup even if an authorized host-side
+	// operation moved or removed the source before replay. Otherwise the previous destination
+	// would remain hidden indefinitely.
+	if (Common::File::RenameFileNoReplace(backup_path, destination) &&
 	    SyncRenameDirectory(directory)) {
 		std::error_code remove_error;
 		std::filesystem::remove(meta_path, remove_error);
@@ -2274,6 +2268,13 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
+	if (read_only) {
+		const auto info = Common::File::GetInfo(real_name);
+		if (!info) {
+			return KERNEL_ERROR_ENOENT;
+		}
+		return info->is_file ? KERNEL_ERROR_EROFS : KERNEL_ERROR_EISDIR;
+	}
 	ReconcileRenameBackupsForPath(real_name);
 	real_name = g_mount_points->ResolvePath(path, &read_only);
 	if (real_name.empty()) {
@@ -2769,6 +2770,12 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 	    g_mount_points->ResolvePath(path, &read_only, false, &mount_root);
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
+	}
+	if (read_only) {
+		if (!Common::File::GetInfo(real_name)) {
+			return KERNEL_ERROR_ENOENT;
+		}
+		return KERNEL_ERROR_EROFS;
 	}
 	ReconcileRenameBackupsForPath(real_name);
 	real_name = g_mount_points->ResolvePath(path, &read_only, false, &mount_root);

@@ -1365,6 +1365,22 @@ void TestUtimes() {
             !std::filesystem::exists(stat_recovery_dir / ".kyty-rename-0.meta"),
         "stat reconciles an interrupted rename before reporting the destination");
   std::filesystem::remove_all(stat_recovery_dir);
+  const auto missing_source_recovery_dir = mount_root / "utimes-missing-source-recovery";
+  Check(create_interrupted_rename_fixture(missing_source_recovery_dir,
+                                           "restored-without-source.dat"),
+        "create missing-source recovery fixture");
+  std::filesystem::remove(missing_source_recovery_dir / "source");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-missing-source-recovery/restored-without-source.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                missing_source_recovery_dir / "restored-without-source.dat") &&
+            std::filesystem::file_size(
+                missing_source_recovery_dir / "restored-without-source.dat") == 1 &&
+            !std::filesystem::exists(missing_source_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(missing_source_recovery_dir / ".kyty-rename-0.meta"),
+        "recovery restores an interrupted destination after the source is removed");
+  std::filesystem::remove_all(missing_source_recovery_dir);
 
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
   const auto recovery_escape_target =
@@ -2321,6 +2337,56 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
             !std::filesystem::exists(overlap_meta) &&
             std::filesystem::is_regular_file(overlap_recovery / "other-destination"),
         "recovery runs when a writable mount overlaps a read-only mount");
+  const auto overlap_pending = folder / "overlap-pending";
+  std::filesystem::create_directories(overlap_pending);
+  const auto pending_backup = overlap_pending / ".kyty-rename-0";
+  const auto pending_meta = overlap_pending / ".kyty-rename-0.meta";
+  const auto pending_source = overlap_pending / "source";
+  Common::File pending_backup_file;
+  Common::File pending_source_file;
+  Common::File pending_meta_file;
+  Check(pending_backup_file.Create(pending_backup) &&
+            pending_source_file.Create(pending_source) &&
+            pending_meta_file.Create(pending_meta),
+        "create read-only pending recovery fixtures");
+  pending_backup_file.Close();
+  pending_source_file.Close();
+  const std::string pending_destination = "pending.dat";
+  const std::string pending_source_string = Common::PathToString(pending_source);
+  sys_file_identity_t pending_identity {};
+  const bool pending_identity_known =
+      SysFileGetEntryIdentity(pending_source, pending_identity);
+  const std::string pending_meta_contents =
+      "kyty-rename-v2\nstate=staged\nsource_identity=" +
+      std::string(pending_identity_known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(pending_identity.device) + "\nsource_inode=" +
+      std::to_string(pending_identity.inode) + "\ndestination_length=" +
+      std::to_string(pending_destination.size()) + "\nsource_length=" +
+      std::to_string(pending_source_string.size()) + "\n" + pending_destination +
+      pending_source_string;
+  uint32_t pending_written = 0;
+  pending_meta_file.Write(pending_meta_contents.data(),
+                          static_cast<uint32_t>(pending_meta_contents.size()),
+                          &pending_written);
+  pending_meta_file.Close();
+  Check(FileSystem::KernelUtimes("/app0/overlap-pending/pending.dat", nullptr) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelTruncate("/app0/overlap-pending/pending.dat", 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::exists(pending_backup) &&
+            std::filesystem::exists(pending_meta) &&
+            !std::filesystem::exists(overlap_pending / pending_destination),
+        "read-only mounts skip pending rename recovery for absent destinations");
+  Common::File pending_destination_file;
+  Check(pending_destination_file.Create(overlap_pending / pending_destination),
+        "create existing pending destination fixture");
+  pending_destination_file.Close();
+  Check(FileSystem::KernelUtimes("/app0/overlap-pending/pending.dat", nullptr) == ReadOnly &&
+            FileSystem::KernelTruncate("/app0/overlap-pending/pending.dat", 0) == ReadOnly &&
+            std::filesystem::exists(pending_backup) &&
+            std::filesystem::exists(pending_meta),
+        "read-only mounts skip pending rename recovery for existing destinations");
+  std::filesystem::remove_all(overlap_pending);
   FileSystem::Umount("/hostapp");
   FileSystem::Umount("/app0");
 }
