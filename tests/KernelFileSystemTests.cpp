@@ -2388,6 +2388,14 @@ void CheckArchiveMount(const std::filesystem::path &root) {
             descriptor_stat.st_size == payload.size() &&
             FileSystem::KernelLseek(fd, 0, 1) == payload.size(),
         "path truncate rejects a read-only archive and preserves its member");
+  const Libs::LibKernel::KernelTimeval archive_times[2] {{1600000000, 0}, {1700000000, 0}};
+  Check(FileSystem::KernelUtimes(GuestMember, archive_times) ==
+            Libs::LibKernel::KERNEL_ERROR_EROFS &&
+            FileSystem::KernelUtimes("/app0/missing.bin", archive_times) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelTruncate("/app0/missing.bin", 0) ==
+            Libs::LibKernel::KERNEL_ERROR_ENOENT,
+        "timestamp and truncate updates reject archive members");
 
   const auto unicode_guest = std::string("/app0/") + std::string(ArchiveTests::UnicodeFilename);
   const int unicode = FileSystem::KernelOpen(unicode_guest.c_str(), 0, 0);

@@ -16,8 +16,19 @@
 #else
 #include <sys/syscall.h>
 #endif
+#include <string>
 #include <system_error>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#ifndef SYNC_VOLUME_FULLSYNC
+#define SYNC_VOLUME_FULLSYNC 0x01
+#endif
+#ifndef SYNC_VOLUME_WAIT
+#define SYNC_VOLUME_WAIT 0x02
+#endif
+extern "C" int sync_volume_np(const char* path, int flags);
+#endif
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_file_t {
@@ -26,8 +37,9 @@ struct sys_file_t {
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_dir_sync_t {
-	int  fd;
-	bool sync_filesystem;
+	int         fd;
+	bool        sync_filesystem;
+	std::string sync_path;
 };
 
 // Darwin uses BSD timestamp member names.
@@ -388,25 +400,60 @@ static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
 	auto real_path = get_internal_name(path);
 	int  fd = open(real_path.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (fd >= 0) {
-		return new sys_dir_sync_t {fd, false};
+		return new sys_dir_sync_t {fd, false, {}};
 	}
 	if (errno != EACCES && errno != EPERM) {
 		return nullptr;
 	}
-#if defined(O_TMPFILE) && !defined(__APPLE__)
+#if defined(__APPLE__)
+	// A caller can rename in a directory without read permission. sync_volume_np reports
+	// volume writeback errors for the filesystem containing the path without requiring a
+	// readable directory handle or listing the directory.
+	return new sys_dir_sync_t {-1, true, real_path.string()};
+#else
 	// A caller can rename in a directory without read permission. Open an unnamed file in that
 	// directory so syncfs can report filesystem writeback errors without requiring a readable
 	// directory handle or listing the directory.
+#if defined(O_TMPFILE)
 	int dir_fd = open(real_path.string().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
 	if (dir_fd >= 0) {
 		int tmp_fd = openat(dir_fd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
 		close(dir_fd);
 		if (tmp_fd >= 0) {
-			return new sys_dir_sync_t {tmp_fd, true};
+			return new sys_dir_sync_t {tmp_fd, true, {}};
 		}
 	}
 #endif
+	// If the filesystem cannot create an unnamed file, use any readable ancestor directory on
+	// the same filesystem as the syncfs target.
+	struct stat target_stat {};
+	if (stat(real_path.string().c_str(), &target_stat) == 0) {
+		for (auto ancestor = real_path.parent_path(); !ancestor.empty();) {
+			int ancestor_fd =
+			    open(ancestor.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+			if (ancestor_fd >= 0) {
+				struct stat ancestor_stat {};
+				const bool  same_filesystem =
+				    fstat(ancestor_fd, &ancestor_stat) == 0 &&
+				    ancestor_stat.st_dev == target_stat.st_dev;
+				if (same_filesystem) {
+					return new sys_dir_sync_t {ancestor_fd, true, {}};
+				}
+				close(ancestor_fd);
+				break;
+			}
+			if (errno != EACCES && errno != EPERM) {
+				break;
+			}
+			const auto parent = ancestor.parent_path();
+			if (parent == ancestor) {
+				break;
+			}
+			ancestor = parent;
+		}
+	}
 	return nullptr;
+#endif
 }
 
 sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
@@ -423,13 +470,26 @@ bool SysFileDirSyncEnumerable(const sys_dir_sync_t& sync) {
 
 bool SysFileSyncDir(sys_dir_sync_t& sync) {
 	if (sync.sync_filesystem) {
-#if !defined(__APPLE__) && defined(SYS_syncfs)
-		return syscall(SYS_syncfs, sync.fd) == 0;
+#if defined(__APPLE__)
+		int result = sync_volume_np(sync.sync_path.c_str(),
+		                            SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT);
+		if (result == -1) {
+			result = errno;
+		}
+		if (result == EINVAL || result == ENOTSUP || result == ENOTTY) {
+			result = sync_volume_np(sync.sync_path.c_str(), SYNC_VOLUME_WAIT);
+			if (result == -1) {
+				result = errno;
+			}
+		}
+		return result == 0;
+#elif defined(SYS_syncfs)
+		return sync.fd >= 0 && syscall(SYS_syncfs, sync.fd) == 0;
 #else
 		return false;
 #endif
 	}
-	return fsync(sync.fd) == 0;
+	return sync.fd >= 0 && fsync(sync.fd) == 0;
 }
 
 void SysFileCloseDirSync(sys_dir_sync_t* sync) {

@@ -22,6 +22,7 @@ struct sys_file_t {
 struct sys_dir_sync_t {
 	HANDLE handle;
 	bool   optional;
+	bool   enumerable;
 };
 
 // IWYU pragma: no_include <fileapi.h>
@@ -35,6 +36,16 @@ constexpr DWORD FILE_SHARE_POSIX = static_cast<DWORD>(FILE_SHARE_READ) |
                                    static_cast<DWORD>(FILE_SHARE_DELETE);
 constexpr DWORD READ_WRITE_DELETE = static_cast<DWORD>(GENERIC_READ) |
                                     static_cast<DWORD>(GENERIC_WRITE) | static_cast<DWORD>(DELETE);
+
+static bool ProbeDirEnumerable(const std::filesystem::path& path) {
+	HANDLE handle = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_POSIX, nullptr,
+	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	CloseHandle(handle);
+	return true;
+}
 
 void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read) {
 	DWORD r = 0;
@@ -331,7 +342,7 @@ sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
 	if (handle == INVALID_HANDLE_VALUE) {
 		return nullptr;
 	}
-	return new sys_dir_sync_t {handle, false};
+	return new sys_dir_sync_t {handle, false, ProbeDirEnumerable(path)};
 }
 
 sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
@@ -343,15 +354,15 @@ sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
 			// A caller may rename without permission to open the parent directory for write.
 			// FlushFileBuffers requires that access, so treat synchronization as unsupported
 			// instead of rejecting an otherwise permitted rename.
-			return new sys_dir_sync_t {INVALID_HANDLE_VALUE, true};
+			return new sys_dir_sync_t {INVALID_HANDLE_VALUE, true, ProbeDirEnumerable(path)};
 		}
 		return nullptr;
 	}
-	return new sys_dir_sync_t {handle, true};
+	return new sys_dir_sync_t {handle, true, ProbeDirEnumerable(path)};
 }
 
 bool SysFileDirSyncEnumerable(const sys_dir_sync_t& sync) {
-	return sync.handle != INVALID_HANDLE_VALUE;
+	return sync.enumerable;
 }
 
 bool SysFileSyncDir(sys_dir_sync_t& sync) {
