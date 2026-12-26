@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 
 namespace GameContent {
 
@@ -20,7 +21,7 @@ inline constexpr uint64_t MaxImageSize         = uint64_t {32} << 20u;
 [[nodiscard]] bool                  FileExists(const QString& base, const QString& relative);
 [[nodiscard]] QByteArray            ReadPath(const std::filesystem::path& path, uint64_t max_size);
 [[nodiscard]] QByteArray  ReadFile(const QString& base, const QString& relative, uint64_t max_size);
-[[nodiscard]] QStringList ListFiles(const QString& base, const QString& relative);
+[[nodiscard]] std::optional<QStringList> ListFiles(const QString& base, const QString& relative);
 
 } // namespace GameContent
 

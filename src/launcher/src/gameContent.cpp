@@ -62,14 +62,29 @@ QByteArray ReadPath(const std::filesystem::path& path, uint64_t max_size) {
 	return bytes_read == size ? data : QByteArray {};
 }
 
-QStringList ListFiles(const QString& base, const QString& relative) {
+std::optional<QStringList> ListFiles(const QString& base, const QString& relative) {
 	const auto  directory = Resolve(base, relative);
 	const bool  archive   = Common::IsArchivePath(directory);
-	QStringList result;
-	const auto  entries = Common::File::GetDirEntries(directory);
+	const auto  entries   = Common::File::GetDirEntries(directory);
 	if (!entries) {
-		return result;
+		if (archive) {
+			const auto reader = Common::OpenArchive(directory);
+			if (!reader) {
+				return {};
+			}
+			if (!Common::GetArchiveInfo(reader, directory)) {
+				return QStringList {};
+			}
+			return {};
+		}
+		std::error_code error;
+		const auto      status = std::filesystem::symlink_status(directory, error);
+		if (status.type() == std::filesystem::file_type::not_found) {
+			return QStringList {};
+		}
+		return {};
 	}
+	QStringList result;
 	for (const auto& entry: *entries) {
 		if (entry.is_file) {
 			const auto path = FromPath(directory / Common::PathFromUtf8(entry.name));

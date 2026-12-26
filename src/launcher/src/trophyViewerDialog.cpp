@@ -27,19 +27,24 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 
+#include <optional>
 #include <utility>
 
 namespace {
 
 static const QRegularExpression TrophyFilePattern(QStringLiteral("^trophy(\\d+)\\.ucp$"));
 
-static QStringList FindTrophyFiles(const Configuration* info) {
+static std::optional<QStringList> FindTrophyFiles(const Configuration* info) {
 	if (info == nullptr || info->basedir.isEmpty()) {
+		return QStringList {};
+	}
+	const auto listed = GameContent::ListFiles(
+	    info->basedir, QString::fromLatin1(Common::Trophies::PackageDirectory));
+	if (!listed) {
 		return {};
 	}
 	QStringList files;
-	for (const auto& file: GameContent::ListFiles(
-	         info->basedir, QString::fromLatin1(Common::Trophies::PackageDirectory))) {
+	for (const auto& file: *listed) {
 		if (TrophyFilePattern.match(QFileInfo(file).fileName()).hasMatch()) {
 			files.append(file);
 		}
@@ -186,7 +191,9 @@ TrophyViewerDialog::TrophyViewerDialog(QWidget* parent): QDialog(parent) {
 }
 
 bool TrophyViewerDialog::HasTrophyData(const Configuration* info) {
-	return !FindTrophyFiles(info).isEmpty();
+	const auto files = FindTrophyFiles(info);
+	// Keep the action available when listing failed so the viewer can report the error.
+	return !files || !files->isEmpty();
 }
 
 namespace {
@@ -205,8 +212,12 @@ Progress GetGameProgress(const Configuration* info, const QString& runtime_direc
 	if (info == nullptr) {
 		return result;
 	}
+	const auto trophy_files = FindTrophyFiles(info);
+	if (!trophy_files) {
+		return result;
+	}
 	const auto reader = Common::OpenArchive(GameContent::ToPath(info->basedir));
-	for (const auto& file: FindTrophyFiles(info)) {
+	for (const auto& file: *trophy_files) {
 		const auto package =
 		    Common::Trophies::LoadPackage(GameContent::ToPath(file), info->console_language);
 		const auto progress =
@@ -438,13 +449,18 @@ bool TrophyViewerDialog::LoadGame(const Configuration& info, const QString& runt
                                   QString& error) {
 	const auto reader       = Common::OpenArchive(GameContent::ToPath(info.basedir));
 	const auto trophy_files = FindTrophyFiles(&info);
-	if (trophy_files.isEmpty()) {
+	if (!trophy_files) {
+		error = tr("Could not list the trophy directory %1.")
+		            .arg(QString::fromLatin1(Common::Trophies::PackageDirectory));
+		return false;
+	}
+	if (trophy_files->isEmpty()) {
 		error = tr("No trophy package found in %1.")
 		            .arg(QString::fromLatin1(Common::Trophies::PackageDirectory));
 		return false;
 	}
 	QStringList errors;
-	for (const auto& file: trophy_files) {
+	for (const auto& file: *trophy_files) {
 		auto package =
 		    Common::Trophies::LoadPackage(GameContent::ToPath(file), info.console_language);
 		if (package.trophies.empty()) {

@@ -1310,7 +1310,8 @@ void TestUtimes() {
   std::filesystem::remove_all(recovery_dir);
 
   const auto create_interrupted_rename_fixture =
-      [&](const std::filesystem::path& directory, const std::string& destination_name) {
+      [&](const std::filesystem::path& directory, const std::string& destination_name,
+          const std::string& state = "staged") {
         std::filesystem::create_directories(directory);
         const auto backup_path = directory / ".kyty-rename-0";
         const auto source_path = directory / "source";
@@ -1330,7 +1331,7 @@ void TestUtimes() {
         const bool source_known = SysFileGetEntryIdentity(source_path, source_identity);
         const std::string source_string = Common::PathToString(source_path);
         const std::string meta =
-            "kyty-rename-v2\nstate=staged\nsource_identity=" +
+            "kyty-rename-v2\nstate=" + state + "\nsource_identity=" +
             std::string(source_known ? "1" : "0") + "\nsource_device=" +
             std::to_string(source_identity.device) + "\nsource_inode=" +
             std::to_string(source_identity.inode) + "\ndestination_length=" +
@@ -1381,6 +1382,51 @@ void TestUtimes() {
             !std::filesystem::exists(missing_source_recovery_dir / ".kyty-rename-0.meta"),
         "recovery restores an interrupted destination after the source is removed");
   std::filesystem::remove_all(missing_source_recovery_dir);
+
+  const auto installed_recovery_dir = mount_root / "utimes-installed-recovery";
+  Check(create_interrupted_rename_fixture(installed_recovery_dir, "retired-installed.dat",
+                                          "installed"),
+        "create installed-state recovery fixture");
+  Check(FileSystem::KernelStat("/savedata0/utimes-installed-recovery/retired-installed.dat",
+                               &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(installed_recovery_dir / "retired-installed.dat") &&
+            !std::filesystem::exists(installed_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(installed_recovery_dir / ".kyty-rename-0.meta"),
+        "installed recovery cleans up without restoring a retired destination");
+  std::filesystem::remove_all(installed_recovery_dir);
+
+  const auto installing_recovery_dir = mount_root / "utimes-installing-recovery";
+  Check(create_interrupted_rename_fixture(installing_recovery_dir,
+                                          "restored-installing.dat", "installing"),
+        "create installing-state recovery fixture");
+  Check(FileSystem::KernelStat("/savedata0/utimes-installing-recovery/restored-installing.dat",
+                               &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                installing_recovery_dir / "restored-installing.dat") &&
+            std::filesystem::file_size(
+                installing_recovery_dir / "restored-installing.dat") == 1 &&
+            std::filesystem::is_regular_file(installing_recovery_dir / "source") &&
+            !std::filesystem::exists(installing_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(installing_recovery_dir / ".kyty-rename-0.meta"),
+        "installing recovery restores the destination backup when the source remains");
+  std::filesystem::remove_all(installing_recovery_dir);
+
+  const auto installing_missing_recovery_dir =
+      mount_root / "utimes-installing-missing-recovery";
+  Check(create_interrupted_rename_fixture(installing_missing_recovery_dir,
+                                          "retired-installing.dat", "installing"),
+        "create installing-state missing-source recovery fixture");
+  std::filesystem::remove(installing_missing_recovery_dir / "source");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-installing-missing-recovery/retired-installing.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(
+                installing_missing_recovery_dir / "retired-installing.dat") &&
+            std::filesystem::exists(installing_missing_recovery_dir / ".kyty-rename-0") &&
+            std::filesystem::exists(
+                installing_missing_recovery_dir / ".kyty-rename-0.meta"),
+        "installing recovery leaves the backup when source and destination are both absent");
+  std::filesystem::remove_all(installing_missing_recovery_dir);
 
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
   const auto recovery_escape_target =
@@ -2244,6 +2290,38 @@ void CheckUnmappedPaths(const std::filesystem::path &root) {
   FileSystem::Umount("/app0");
 }
 
+static bool CreateRenameRecoveryFixture(const std::filesystem::path &directory,
+                                        const std::string &destination_name,
+                                        const std::string &state = "staged") {
+  std::filesystem::create_directories(directory);
+  const auto backup = directory / ".kyty-rename-0";
+  const auto source = directory / "source";
+  const auto meta = directory / ".kyty-rename-0.meta";
+  Common::File backup_file;
+  Common::File source_file;
+  Common::File meta_file;
+  if (!backup_file.Create(backup) || !source_file.Create(source) || !meta_file.Create(meta)) {
+    return false;
+  }
+  uint32_t written = 0;
+  backup_file.Write("o", 1, &written);
+  backup_file.Close();
+  source_file.Close();
+  sys_file_identity_t identity {};
+  const bool known = SysFileGetEntryIdentity(source, identity);
+  const std::string source_string = Common::PathToString(source);
+  const std::string meta_contents =
+      "kyty-rename-v2\nstate=" + state + "\nsource_identity=" +
+      std::string(known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(identity.device) + "\nsource_inode=" +
+      std::to_string(identity.inode) + "\ndestination_length=" +
+      std::to_string(destination_name.size()) + "\nsource_length=" +
+      std::to_string(source_string.size()) + "\n" + destination_name + source_string;
+  meta_file.Write(meta_contents.data(), static_cast<uint32_t>(meta_contents.size()), &written);
+  meta_file.Close();
+  return true;
+}
+
 // A folder mounted read-only at /app0 rejects mutations; /hostapp of the same folder stays writable.
 void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
   constexpr int ReadOnly = Libs::LibKernel::KERNEL_ERROR_EROFS;
@@ -2338,54 +2416,64 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
             std::filesystem::is_regular_file(overlap_recovery / "other-destination"),
         "recovery runs when a writable mount overlaps a read-only mount");
   const auto overlap_pending = folder / "overlap-pending";
-  std::filesystem::create_directories(overlap_pending);
+  Check(CreateRenameRecoveryFixture(overlap_pending, "pending.dat"),
+        "create read-only pending recovery fixtures");
   const auto pending_backup = overlap_pending / ".kyty-rename-0";
   const auto pending_meta = overlap_pending / ".kyty-rename-0.meta";
-  const auto pending_source = overlap_pending / "source";
-  Common::File pending_backup_file;
-  Common::File pending_source_file;
-  Common::File pending_meta_file;
-  Check(pending_backup_file.Create(pending_backup) &&
-            pending_source_file.Create(pending_source) &&
-            pending_meta_file.Create(pending_meta),
-        "create read-only pending recovery fixtures");
-  pending_backup_file.Close();
-  pending_source_file.Close();
-  const std::string pending_destination = "pending.dat";
-  const std::string pending_source_string = Common::PathToString(pending_source);
-  sys_file_identity_t pending_identity {};
-  const bool pending_identity_known =
-      SysFileGetEntryIdentity(pending_source, pending_identity);
-  const std::string pending_meta_contents =
-      "kyty-rename-v2\nstate=staged\nsource_identity=" +
-      std::string(pending_identity_known ? "1" : "0") + "\nsource_device=" +
-      std::to_string(pending_identity.device) + "\nsource_inode=" +
-      std::to_string(pending_identity.inode) + "\ndestination_length=" +
-      std::to_string(pending_destination.size()) + "\nsource_length=" +
-      std::to_string(pending_source_string.size()) + "\n" + pending_destination +
-      pending_source_string;
-  uint32_t pending_written = 0;
-  pending_meta_file.Write(pending_meta_contents.data(),
-                          static_cast<uint32_t>(pending_meta_contents.size()),
-                          &pending_written);
-  pending_meta_file.Close();
+  const auto pending_destination = overlap_pending / "pending.dat";
+  FileSystem::FileStat pending_stat {};
   Check(FileSystem::KernelUtimes("/app0/overlap-pending/pending.dat", nullptr) ==
             Libs::LibKernel::KERNEL_ERROR_ENOENT &&
             FileSystem::KernelTruncate("/app0/overlap-pending/pending.dat", 0) ==
                 Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelOpen("/app0/overlap-pending/pending.dat", 0, 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelStat("/app0/overlap-pending/pending.dat", &pending_stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelCheckReachability("/app0/overlap-pending/pending.dat") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
             std::filesystem::exists(pending_backup) &&
             std::filesystem::exists(pending_meta) &&
-            !std::filesystem::exists(overlap_pending / pending_destination),
+            !std::filesystem::exists(pending_destination),
         "read-only mounts skip pending rename recovery for absent destinations");
+  const int pending_dir_fd = FileSystem::KernelOpen("/app0/overlap-pending", 0x00020000, 0);
+  Check(pending_dir_fd >= 3 && FileSystem::KernelClose(pending_dir_fd) == OK &&
+            std::filesystem::exists(pending_backup) &&
+            std::filesystem::exists(pending_meta) &&
+            !std::filesystem::exists(pending_destination),
+        "read-only directory open skips pending rename recovery");
+  const int recovered_pending =
+      FileSystem::KernelOpen("/hostapp/overlap-pending/pending.dat", 0, 0);
+  Check(recovered_pending >= 3 && FileSystem::KernelClose(recovered_pending) == OK &&
+            std::filesystem::is_regular_file(pending_destination) &&
+            !std::filesystem::exists(pending_backup) &&
+            !std::filesystem::exists(pending_meta),
+        "writable alias reconciles pending rename recovery");
+  std::filesystem::remove_all(overlap_pending);
+
+  Check(CreateRenameRecoveryFixture(overlap_pending, "pending.dat"),
+        "recreate read-only pending recovery fixtures");
   Common::File pending_destination_file;
-  Check(pending_destination_file.Create(overlap_pending / pending_destination),
+  Check(pending_destination_file.Create(pending_destination),
         "create existing pending destination fixture");
   pending_destination_file.Close();
   Check(FileSystem::KernelUtimes("/app0/overlap-pending/pending.dat", nullptr) == ReadOnly &&
             FileSystem::KernelTruncate("/app0/overlap-pending/pending.dat", 0) == ReadOnly &&
+            FileSystem::KernelStat("/app0/overlap-pending/pending.dat", &pending_stat) == OK &&
+            FileSystem::KernelCheckReachability("/app0/overlap-pending/pending.dat") == OK &&
             std::filesystem::exists(pending_backup) &&
             std::filesystem::exists(pending_meta),
         "read-only mounts skip pending rename recovery for existing destinations");
+  const int pending_read_fd =
+      FileSystem::KernelOpen("/app0/overlap-pending/pending.dat", 0, 0);
+  const int pending_existing_dir_fd =
+      FileSystem::KernelOpen("/app0/overlap-pending", 0x00020000, 0);
+  Check(pending_read_fd >= 3 && pending_existing_dir_fd >= 3 &&
+            FileSystem::KernelClose(pending_read_fd) == OK &&
+            FileSystem::KernelClose(pending_existing_dir_fd) == OK &&
+            std::filesystem::exists(pending_backup) &&
+            std::filesystem::exists(pending_meta),
+        "read-only opens skip pending rename recovery for existing destinations");
   std::filesystem::remove_all(overlap_pending);
   FileSystem::Umount("/hostapp");
   FileSystem::Umount("/app0");
