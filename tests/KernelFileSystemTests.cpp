@@ -2950,6 +2950,72 @@ void CheckArchiveMount(const std::filesystem::path &root) {
       std::filesystem::remove(native_outside_file, native_mutation_error);
       std::filesystem::remove(native_outside_empty_dir, native_mutation_error);
     }
+    const auto native_marker_target = native_archive_root / "native-marker-target";
+    const auto native_marker_file = native_marker_target / "eboot.bin";
+    const auto native_marker_archive = native_archive_root / "marker.zar";
+    const auto native_marker_symlink = native_archive_root / "marker.zar!";
+    const std::vector<uint8_t> native_marker_payload(ArchiveTests::Eboot.size() + 32, 0x5a);
+    std::error_code native_marker_error;
+    Check(std::filesystem::create_directories(native_marker_target, native_marker_error) &&
+              !native_marker_error,
+          "create native archive marker symlink target directory");
+    if (!native_marker_error) {
+      std::ofstream native_marker_stream(native_marker_file,
+                                         std::ios::binary | std::ios::trunc);
+      native_marker_stream.write(
+          reinterpret_cast<const char *>(native_marker_payload.data()),
+          static_cast<std::streamsize>(native_marker_payload.size()));
+      Check(native_marker_stream.good(), "write native archive marker target file");
+      native_marker_stream.close();
+    }
+    std::filesystem::copy_file(archive, native_marker_archive, native_marker_error);
+    Check(!native_marker_error, "copy native archive marker fixture");
+    if (!native_marker_error) {
+      std::filesystem::create_directory_symlink(native_marker_target, native_marker_symlink,
+                                                native_marker_error);
+      Check(!native_marker_error, "create native archive marker symlink");
+    }
+    if (!native_marker_error) {
+      const auto read_native_marker_target = [&]() {
+        std::ifstream stream(native_marker_file, std::ios::binary);
+        stream.seekg(0, std::ios::end);
+        const auto size = stream.tellg();
+        stream.seekg(0, std::ios::beg);
+        std::vector<uint8_t> contents(
+            static_cast<size_t>(size < 0 ? 0 : static_cast<std::streamoff>(size)));
+        if (!contents.empty()) {
+          stream.read(reinterpret_cast<char *>(contents.data()),
+                      static_cast<std::streamsize>(contents.size()));
+        }
+        return contents;
+      };
+      const int marker_fd = FileSystem::KernelOpen("/native/marker.zar!/eboot.bin", 0, 0);
+      std::vector<uint8_t> marker_bytes(ArchiveTests::Eboot.size());
+      Check(marker_fd >= 3 &&
+                FileSystem::KernelRead(marker_fd, marker_bytes.data(), marker_bytes.size()) ==
+                    static_cast<int64_t>(marker_bytes.size()) &&
+                std::memcmp(marker_bytes.data(), ArchiveTests::Eboot.data(),
+                            ArchiveTests::Eboot.size()) == 0 &&
+                marker_bytes != native_marker_payload,
+            "native archive marker component resolves to the archive member");
+      if (marker_fd >= 3) {
+        FileSystem::KernelClose(marker_fd);
+      }
+      const int marker_write_fd =
+          FileSystem::KernelOpen("/native/marker.zar!/eboot.bin", 0x401, 0);
+      Check(marker_write_fd < 0 && read_native_marker_target() == native_marker_payload,
+            "native archive marker open rejects write and truncate");
+      if (marker_write_fd >= 3) {
+        FileSystem::KernelClose(marker_write_fd);
+      }
+      Check(FileSystem::KernelTruncate("/native/marker.zar!/eboot.bin", 0) ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+                read_native_marker_target() == native_marker_payload,
+            "native archive marker truncate rejects mutation and preserves native target");
+    }
+    std::filesystem::remove(native_marker_symlink, native_marker_error);
+    std::filesystem::remove(native_marker_archive, native_marker_error);
+    std::filesystem::remove_all(native_marker_target, native_marker_error);
     FileSystem::Umount("/native");
     std::filesystem::remove_all(native_inside_dir, native_assets_error);
     std::filesystem::remove_all(native_outside_assets, native_assets_error);

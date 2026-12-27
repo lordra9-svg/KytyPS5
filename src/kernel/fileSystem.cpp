@@ -755,16 +755,22 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		return;
 	}
 	const auto remove_backup_and_meta = [&]() {
-		// Confirm both parent directories are durable before retiring the recovery record so a
-		// later replay never sees an unconfirmed cross-directory forward move.
+		// Confirm both parent directories are durable before retiring the backup so a later
+		// replay never sees an unconfirmed cross-directory forward move without a restore point.
 		if (!forward_cleanup_allowed()) {
 			return;
 		}
-		std::error_code remove_error;
-		if (std::filesystem::remove(backup_path, remove_error) &&
-		    sync_recovery_directories()) {
-			std::filesystem::remove(meta_path, remove_error);
+		if (!sync_recovery_directories()) {
+			return;
 		}
+		std::error_code remove_error;
+		if (!std::filesystem::remove(backup_path, remove_error)) {
+			return;
+		}
+		if (!SyncRenameDirectory(directory)) {
+			return;
+		}
+		std::filesystem::remove(meta_path, remove_error);
 	};
 	if (record->state == RenameRecoveryState::Committed ||
 	    record->state == RenameRecoveryState::Installed) {
@@ -1268,7 +1274,13 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			    !IsHostPathWithinMount(canonical_archive, current_mount->dir)) {
 				return {};
 			}
+			// Keep the archive-marker component virtual and literal. Following a native symlink
+			// named "game.zar!" would redirect later members to unrelated native I/O.
+			current_host = candidate;
 			in_virtual_archive = true;
+			guest_components.emplace_back(component);
+			++i;
+			continue;
 		}
 		const auto resolved = ResolveHostComponentPath(candidate);
 		if (!in_virtual_archive && !Common::IsArchivePath(current_mount->dir) &&

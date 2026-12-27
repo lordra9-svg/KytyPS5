@@ -137,21 +137,28 @@ std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
 		if (reader_has_identity) {
 			identity = sys_file_identity_t {device, inode};
 		}
+		bool host_identity_confirmed = false;
 		if (host_handle != nullptr && reader_has_identity) {
 			sys_file_identity_t host_identity {};
 			if (SysFileGetIdentity(*host_handle, host_identity)) {
 				if (host_identity.device != identity->device ||
 				    host_identity.inode != identity->inode) {
 					SysFileClose(host_handle);
-					reader.reset();
+					host_handle = nullptr;
 					if (attempt == 0) {
+						reader.reset();
 						continue;
 					}
-					return nullptr;
+				} else {
+					host_identity_confirmed = true;
 				}
-			} else {
-				// The handle identity cannot confirm the host times, so tolerate it.
 			}
+		}
+		if (!host_identity_confirmed && host_handle != nullptr) {
+			// Retain the host handle only when its identity matches the reader; otherwise keep
+			// the archive readable but do not publish unconfirmed member times.
+			SysFileClose(host_handle);
+			host_handle = nullptr;
 		}
 		return std::make_shared<ZArchiveReaderBackend>(std::move(reader), identity, host_handle);
 	}

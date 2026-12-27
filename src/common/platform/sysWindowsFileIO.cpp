@@ -101,9 +101,11 @@ sys_file_t* SysFileOpenRw(const std::filesystem::path& file_name) {
 
 sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name) {
 	// A backup-semantics handle opens a directory and queries its times through the handle,
-	// not the pathname.
-	HANDLE handle = CreateFileW(file_name.c_str(), GENERIC_READ, FILE_SHARE_POSIX, nullptr,
-	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	// not the pathname. Request only listing and attribute rights so an ACL that denies
+	// GENERIC_READ's extra rights does not hide a readable directory.
+	HANDLE handle = CreateFileW(file_name.c_str(),
+	                            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_POSIX,
+	                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 	if (handle == INVALID_HANDLE_VALUE) {
 		return nullptr;
 	}
