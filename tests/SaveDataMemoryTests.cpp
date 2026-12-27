@@ -751,6 +751,46 @@ void TestSearchSortKeys() {
 	CHECK(search(SaveDataSortKey::Blocks, SaveDataSortOrder::Ascent) == "alpha bravo charlie");
 }
 
+void TestSaveMtimeIgnoresRecoveryMetadata() {
+	Reset("RECMETA");
+	const auto name = DirName("slot");
+	struct SaveDataMount3 mount {};
+	mount.user_id    = 1;
+	mount.dir_name   = &name;
+	mount.mount_mode = 4;
+	mount.blocks     = 48;
+	SaveDataMountResult mounted {};
+	CHECK(SaveDataMount3(&mount, &mounted) == OK);
+	const fs::path saved = "_SaveData/RECMETA/slot";
+	fs::create_directories(saved / "nested");
+	std::ofstream(saved / "nested/payload.bin") << "payload";
+	SaveDataParam loaded {};
+	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
+	const int64_t baseline_mtime = loaded.mtime;
+	CHECK(baseline_mtime > 0);
+
+	const auto future = fs::file_time_type::clock::now() + std::chrono::hours(48);
+	const auto write_future_file = [&future](const fs::path& path, const char* contents) {
+		std::ofstream(path, std::ios::binary) << contents;
+		fs::last_write_time(path, future);
+	};
+	write_future_file(saved / ".kyty-rename-0.meta", "kyty-rename-v2\n");
+	write_future_file(saved / ".kyty-rename-0", "backup");
+	write_future_file(saved / ".kyty-rename-src-0.meta", "kyty-rename-pointer-v1\n");
+	write_future_file(saved / "nested/.kyty-rename-0.meta.tmp-0", "temp");
+	write_future_file(saved / "nested/.kyty-rename-0.meta", "kyty-rename-v2\nstate=staged\n");
+	write_future_file(saved / "nested/.kyty-rename-0", "nested backup");
+
+	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
+	CHECK(loaded.mtime == baseline_mtime);
+
+	const auto visible = saved / ".kyty-rename-visible.meta";
+	write_future_file(visible, "not kernel recovery metadata");
+	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
+	CHECK(loaded.mtime > baseline_mtime);
+	CHECK(SaveDataUmount2(0, &mounted.mount_point) == OK);
+}
+
 void RunChild(const fs::path& executable, const char* mode) {
 #ifdef _WIN32
 	CHECK(_spawnl(_P_WAIT, executable.string().c_str(), executable.string().c_str(), mode,
@@ -799,6 +839,7 @@ int main(int argc, char** argv) {
 	TestSaveAllocations();
 	TestClassicSaveParams();
 	TestSearchSortKeys();
+	TestSaveMtimeIgnoresRecoveryMetadata();
 	CHECK(SaveDataTerminate() == OK);
 	fs::current_path(previous);
 	fs::remove_all(temp);

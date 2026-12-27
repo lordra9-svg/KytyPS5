@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/renameRecovery.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "kernel/fileSystem.h"
@@ -409,6 +410,45 @@ static std::filesystem::path save_param_path(const std::filesystem::path& direct
 	return directory / "sce_sys" / "param.bin";
 }
 
+static bool rename_recovery_metadata_has_magic(const std::filesystem::path& path) {
+	std::error_code status_error;
+	if (!std::filesystem::is_regular_file(path, status_error) || status_error) {
+		return false;
+	}
+	Common::File file;
+	if (!file.Open(path, Common::File::Mode::Read)) {
+		return false;
+	}
+	constexpr size_t kMagicReadSize =
+	    std::max(Common::kRenameBackupMagic.size(), Common::kRenamePointerMagic.size());
+	const auto size = std::min<uint64_t>(file.Size(), kMagicReadSize);
+	if (size < std::min(Common::kRenameBackupMagic.size(), Common::kRenamePointerMagic.size())) {
+		return false;
+	}
+	char     buffer[kMagicReadSize] {};
+	uint32_t read = 0;
+	file.Read(buffer, static_cast<uint32_t>(size), &read);
+	file.Close();
+	const std::string_view contents(buffer, read);
+	return contents.starts_with(Common::kRenameBackupMagic) ||
+	       contents.starts_with(Common::kRenamePointerMagic);
+}
+
+static bool is_hidden_rename_recovery_file(const std::filesystem::path& path) {
+	const auto name = Common::PathToString(path.filename());
+	if (!Common::IsRenameRecoveryName(name)) {
+		return false;
+	}
+	if (Common::IsRenameTempName(name)) {
+		return true;
+	}
+	const auto meta_path =
+	    Common::IsRenameMetaName(name)
+	        ? path
+	        : path.parent_path() / Common::PathFromUtf8(name + std::string(".meta"));
+	return rename_recovery_metadata_has_magic(meta_path);
+}
+
 static int64_t newest_save_time(const std::filesystem::path& directory) {
 	int64_t mtime = 0;
 	std::error_code error;
@@ -420,7 +460,8 @@ static int64_t newest_save_time(const std::filesystem::path& directory) {
 			error.clear();
 			continue;
 		}
-		if (it->is_regular_file(error) && !error) {
+		if (it->is_regular_file(error) && !error &&
+		    !is_hidden_rename_recovery_file(it->path())) {
 			if (const auto times = Common::File::GetTimes(it->path())) {
 				mtime = std::max(mtime, times->write_ns / 1000000000);
 			}
