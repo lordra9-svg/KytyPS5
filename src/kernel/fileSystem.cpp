@@ -2848,15 +2848,12 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		if (!SysFileGetEntryIdentity(real_to, moved_identity) ||
 		    moved_identity.device != source_identity.device ||
 		    moved_identity.inode != source_identity.inode) {
+			// The destination identity is unconfirmed or occupied by another entry (for
+			// example a successor written by another authorized writer). Never move the
+			// current destination back to the source here; retain the destination, backup
+			// and Installing recovery record so later reconciliation restores or cleans up
+			// only what the record authorizes.
 			LOGF("\tKernelRename: moved source identity does not match destination\n");
-			if (Common::File::RenameFileNoReplace(real_to, real_from) &&
-			    Common::File::RenameFileNoReplace(backup, real_to) &&
-			    SysFileSyncDir(*dir_sync.from) && SysFileSyncDir(*dir_sync.to)) {
-				Common::File::DeleteFile(backup_meta);
-				if (pointer_created) {
-					Common::File::DeleteFile(backup_pointer);
-				}
-			}
 			return KERNEL_ERROR_EIO;
 		}
 	}

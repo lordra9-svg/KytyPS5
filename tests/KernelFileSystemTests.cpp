@@ -1466,6 +1466,35 @@ void TestUtimes() {
         "installing recovery cleans up the backup when the destination matches source");
   std::filesystem::remove_all(installing_destination_recovery_dir);
 
+  const auto installing_successor_recovery_dir =
+      mount_root / "utimes-installing-successor-recovery";
+  Check(create_interrupted_rename_fixture(installing_successor_recovery_dir,
+                                          "successor-installing.dat", "installing"),
+        "create installing-state mismatched-successor recovery fixture");
+  const auto installing_successor_destination =
+      installing_successor_recovery_dir / "successor-installing.dat";
+  Common::File installing_successor_file;
+  Check(installing_successor_file.Create(installing_successor_destination),
+        "create mismatched-successor destination fixture");
+  uint32_t installing_successor_written = 0;
+  installing_successor_file.Write("successor", 9, &installing_successor_written);
+  installing_successor_file.Close();
+  std::filesystem::remove(installing_successor_recovery_dir / "source");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-installing-successor-recovery/"
+            "successor-installing.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(installing_successor_destination) &&
+            std::filesystem::file_size(installing_successor_destination) == 9 &&
+            !std::filesystem::exists(installing_successor_recovery_dir / "source") &&
+            std::filesystem::is_regular_file(
+                installing_successor_recovery_dir / ".kyty-rename-0") &&
+            std::filesystem::exists(
+                installing_successor_recovery_dir / ".kyty-rename-0.meta"),
+        "installing recovery leaves a mismatched successor destination untouched and retains "
+        "backup and metadata");
+  std::filesystem::remove_all(installing_successor_recovery_dir);
+
   const auto rolling_back_recovery_dir = mount_root / "utimes-rolling-back-recovery";
   Check(create_interrupted_rename_fixture(rolling_back_recovery_dir,
                                           "resumed-rolling-back.dat", "rolling_back"),
