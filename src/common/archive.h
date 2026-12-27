@@ -33,6 +33,8 @@ private:
 	std::unique_ptr<Private> m_p;
 
 	friend std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
+	friend std::unique_ptr<ArchiveFile> OpenArchiveFile(
+	    const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path);
 };
 
 // Virtual paths use "archive.ext!/member" and retain native host-path encoding.
@@ -51,6 +53,8 @@ private:
                                                 const sys_file_identity_t&         identity);
 [[nodiscard]] std::filesystem::path       GetArchiveHostPath(const std::filesystem::path& path);
 [[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
+[[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(
+    const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path);
 
 // Retain this handle while a mount or metadata scan is active to reuse the index and block cache.
 // Accepts either a host archive filename or a virtual path inside the archive.

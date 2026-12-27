@@ -65,13 +65,19 @@ QByteArray ReadPath(const std::filesystem::path& path, uint64_t max_size) {
 std::optional<QStringList> ListFiles(const QString& base, const QString& relative) {
 	const auto  directory = Resolve(base, relative);
 	const bool  archive   = Common::IsArchivePath(directory);
-	const auto  entries   = Common::File::GetDirEntries(directory);
+	std::shared_ptr<Common::ArchiveReader> reader;
+	std::optional<std::vector<Common::File::DirEntry>> entries;
+	if (archive) {
+		reader = Common::OpenArchive(directory);
+		if (!reader) {
+			return {};
+		}
+		entries = Common::GetArchiveDirEntries(reader, directory);
+	} else {
+		entries = Common::File::GetDirEntries(directory);
+	}
 	if (!entries) {
 		if (archive) {
-			const auto reader = Common::OpenArchive(directory);
-			if (!reader) {
-				return {};
-			}
 			if (!Common::GetArchiveInfo(reader, directory)) {
 				return QStringList {};
 			}

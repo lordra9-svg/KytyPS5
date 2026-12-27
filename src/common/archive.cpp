@@ -437,18 +437,26 @@ std::optional<std::vector<File::DirEntry>> GetArchiveDirEntries(
 }
 
 std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path) {
-	auto parsed = ParsePath(path);
+	const auto parsed = ParsePath(path);
 	if (!parsed) {
 		return {};
 	}
-	auto       reader = OpenArchive(parsed->archive);
-	const auto entry  = reader ? reader->Find(parsed->member) : std::nullopt;
+	return OpenArchiveFile(OpenArchive(parsed->archive), path);
+}
+
+std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::shared_ptr<ArchiveReader>& reader,
+                                             const std::filesystem::path&         path) {
+	const auto parsed = ParsePath(path);
+	if (!parsed || !reader) {
+		return {};
+	}
+	const auto entry = reader->Find(parsed->member);
 	if (!entry || !entry->is_file) {
 		return {};
 	}
-	auto p     = std::make_unique<ArchiveFile::Private>();
-	p->reader  = std::move(reader);
-	p->entry   = *entry;
+	auto p    = std::make_unique<ArchiveFile::Private>();
+	p->reader = reader;
+	p->entry  = *entry;
 	return std::unique_ptr<ArchiveFile>(new ArchiveFile(std::move(p)));
 }
 

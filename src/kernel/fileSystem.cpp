@@ -100,6 +100,8 @@ public:
 	                                                uint64_t* mount_id = nullptr);
 	[[nodiscard]] bool IsRecoveryPathWritable(const std::filesystem::path& path);
 	[[nodiscard]] bool                  IsMountPoint(const std::string& point);
+	[[nodiscard]] std::shared_ptr<Common::ArchiveReader> GetArchiveReader(
+	    const std::filesystem::path& host_path);
 
 private:
 	std::vector<MountPair> m_mount_pairs;
@@ -651,6 +653,8 @@ static bool IsRenameRecoveryArtifactPath(const std::filesystem::path& path) {
 	       IsRenameRecoveryArtifact(path.parent_path(), name);
 }
 
+static std::filesystem::path StripTrailingSeparators(std::filesystem::path path);
+
 static bool SyncRenameDirectory(const std::filesystem::path& directory) {
 	auto* dir_sync = SysFileOpenDirSync(directory);
 	if (dir_sync == nullptr) {
@@ -748,9 +752,16 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	}
 	const bool dest_exists = PathEntryExists(destination);
 	if (record->state == RenameRecoveryState::RollingBack) {
+		const auto source_directory = record->source_path.parent_path();
+		const bool cross_directory =
+		    StripTrailingSeparators(source_directory) != StripTrailingSeparators(directory);
+		const auto sync_recovery_directories = [&]() {
+			return SyncRenameDirectory(directory) &&
+			       (!cross_directory || SyncRenameDirectory(source_directory));
+		};
 		if (!dest_exists) {
 			if (Common::File::RenameFileNoReplace(backup_path, destination) &&
-			    SyncRenameDirectory(directory)) {
+			    sync_recovery_directories()) {
 				std::error_code remove_error;
 				std::filesystem::remove(meta_path, remove_error);
 			}
@@ -761,7 +772,7 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 			// metadata in place instead of overwriting it.
 			return;
 		}
-		if (!g_mount_points->IsRecoveryPathWritable(record->source_path.parent_path())) {
+		if (!g_mount_points->IsRecoveryPathWritable(source_directory)) {
 			// Rollback replay must not create an entry in a source directory that is no longer
 			// writable through an authorized mount; retain the backup and metadata for a later
 			// authorized replay.
@@ -771,7 +782,7 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 			return;
 		}
 		if (Common::File::RenameFileNoReplace(backup_path, destination) &&
-		    SyncRenameDirectory(directory)) {
+		    sync_recovery_directories()) {
 			std::error_code remove_error;
 			std::filesystem::remove(meta_path, remove_error);
 		}
@@ -860,6 +871,34 @@ static std::filesystem::path StripTrailingSeparators(std::filesystem::path path)
 	return path;
 }
 
+// Compare path components lexically so archive member suffixes are not canonicalized.
+static bool IsHostPathLexicallyWithin(const std::filesystem::path& path,
+                                      const std::filesystem::path& root) {
+	const auto normalized_root = StripTrailingSeparators(root);
+	const auto normalized_path = StripTrailingSeparators(path);
+	if (normalized_root.empty() || normalized_path.empty()) {
+		return false;
+	}
+	auto root_it = normalized_root.begin();
+	auto path_it = normalized_path.begin();
+	for (; root_it != normalized_root.end(); ++root_it, ++path_it) {
+		if (path_it == normalized_path.end()) {
+			return false;
+		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (!Common::EqualNoCase(Common::PathToString(*root_it),
+		                         Common::PathToString(*path_it))) {
+			return false;
+		}
+#else
+		if (*root_it != *path_it) {
+			return false;
+		}
+#endif
+	}
+	return true;
+}
+
 // Reject host symlinks whose targets escape the mounted directory.
 static bool IsHostPathWithinMount(const std::filesystem::path& path,
                                   const std::filesystem::path& mount) {
@@ -918,6 +957,26 @@ static std::filesystem::path ResolveHostComponentPath(const std::filesystem::pat
 #else
 	return ResolvePathIgnoringCase(path);
 #endif
+}
+
+std::shared_ptr<Common::ArchiveReader> MountPoints::GetArchiveReader(
+    const std::filesystem::path& host_path) {
+	Common::LockGuard lock(m_mutex);
+	const MountPair* best = nullptr;
+	for (const auto& mount: m_mount_pairs) {
+		if (mount.archive == nullptr || !Common::IsArchivePath(mount.dir)) {
+			continue;
+		}
+		if (!IsHostPathLexicallyWithin(host_path, mount.dir)) {
+			continue;
+		}
+		if (best == nullptr ||
+		    StripTrailingSeparators(mount.dir).native().size() >
+		        StripTrailingSeparators(best->dir).native().size()) {
+			best = &mount;
+		}
+	}
+	return best != nullptr ? best->archive : nullptr;
 }
 
 std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bool* read_only,
@@ -1045,7 +1104,10 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				++i;
 				continue;
 			}
-			const auto info = Common::File::GetInfo(current_host);
+			const auto info =
+			    Common::IsArchivePath(current_mount->dir) && current_mount->archive != nullptr
+			        ? Common::GetArchiveInfo(current_mount->archive, current_host)
+			        : Common::File::GetInfo(current_host);
 			if (!info || info->is_file) {
 				return {};
 			}
@@ -1258,7 +1320,9 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	const bool allow_missing_target =
 	    allow_missing_directory && GuestPathEndsWithSeparatorAndNamedTarget(mounted_name);
 	if (requires_directory) {
-		const auto info = Common::File::GetInfo(current_host);
+		const auto info = Common::IsArchivePath(p.dir) && p.archive != nullptr
+		                      ? Common::GetArchiveInfo(p.archive, current_host)
+		                      : Common::File::GetInfo(current_host);
 		if (!info) {
 			if (!allow_missing_target) {
 				return {};
@@ -1268,12 +1332,15 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		}
 	}
 	if (!Common::IsArchivePath(p.dir)) {
+		const auto containment_path = Common::IsArchivePath(current_host)
+		                                  ? Common::GetArchiveHostPath(current_host)
+		                                  : current_host;
 		if (follow_final_symlink) {
-			if (!IsHostPathWithinMount(current_host, p.dir)) {
+			if (!IsHostPathWithinMount(containment_path, p.dir)) {
 				return {};
 			}
-		} else if (!IsHostPathWithinMount(current_host, p.dir) &&
-		           !IsHostPathWithinMount(current_host.parent_path(), p.dir)) {
+		} else if (!IsHostPathWithinMount(containment_path, p.dir) &&
+		           !IsHostPathWithinMount(containment_path.parent_path(), p.dir)) {
 			return {};
 		}
 	}
@@ -1328,6 +1395,16 @@ std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
 bool IsOpenDescriptor(int d) {
 	const auto* file = g_files->GetFile(d);
 	return file != nullptr && file->opened;
+}
+
+static std::optional<Common::File::Info> GetResolvedInfo(
+    const std::filesystem::path& real_name) {
+	if (g_mount_points != nullptr) {
+		if (const auto reader = g_mount_points->GetArchiveReader(real_name)) {
+			return Common::GetArchiveInfo(reader, real_name);
+		}
+	}
+	return Common::File::GetInfo(real_name);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -1421,7 +1498,10 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		read_only       = resolved_read_only;
 	}
 
-	const auto info = Common::File::GetInfo(file->real_name);
+	const auto archive_reader = g_mount_points->GetArchiveReader(file->real_name);
+	const auto info = archive_reader != nullptr
+	                      ? Common::GetArchiveInfo(archive_reader, file->real_name)
+	                      : Common::File::GetInfo(file->real_name);
 	const bool dir_exist = info && !info->is_file;
 	const bool file_exist = info && info->is_file;
 
@@ -1461,13 +1541,19 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 
 		// Keep the opened directory so the cached entries and fstat describe this directory even
 		// if the path is removed and recreated.
-		if (!file->f.OpenDirectory(file->real_name)) {
+		const bool opened_directory =
+		    archive_reader != nullptr
+		        ? file->f.OpenDirectory(archive_reader, file->real_name)
+		        : file->f.OpenDirectory(file->real_name);
+		if (!opened_directory) {
 			g_files->DeleteDescriptor(descriptor);
 			return KERNEL_ERROR_EACCES;
 		}
 		std::optional<std::vector<Common::File::DirEntry>> entries;
 		if (file->f.IsInvalid()) {
-			entries = Common::File::GetDirEntries(file->real_name);
+			entries = archive_reader != nullptr
+			              ? Common::GetArchiveDirEntries(archive_reader, file->real_name)
+			              : Common::File::GetDirEntries(file->real_name);
 		} else {
 			entries = file->f.GetDirEntries();
 		}
@@ -1500,7 +1586,9 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 			LOGF_COLOR(result ? Log::Color::Green : Log::Color::Red, "\tCreate: %s, %s\n",
 			           Common::PathToString(file->real_name).c_str(), result ? "[ok]" : "[fail]");
 		} else {
-			result = file->f.Open(file->real_name, rw_mode);
+			result = archive_reader != nullptr
+			             ? file->f.Open(archive_reader, file->real_name, rw_mode)
+			             : file->f.Open(file->real_name, rw_mode);
 
 			LOGF_COLOR(result ? Log::Color::Green : Log::Color::Red, "\tOpen: %s, %s\n",
 			           Common::PathToString(file->real_name).c_str(), result ? "[ok]" : "[fail]");
@@ -2116,7 +2204,12 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 }
 
 int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
-	const auto info = Common::File::GetInfo(real_file_name);
+	const auto archive_reader = g_mount_points != nullptr
+	                                ? g_mount_points->GetArchiveReader(real_file_name)
+	                                : nullptr;
+	const auto info = archive_reader != nullptr
+	                      ? Common::GetArchiveInfo(archive_reader, real_file_name)
+	                      : Common::File::GetInfo(real_file_name);
 	if (!info) {
 		LOGF("\t file not found\n");
 		return KERNEL_ERROR_ENOENT;
@@ -2130,7 +2223,9 @@ int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
 	const auto     times = Common::File::GetTimes(real_file_name);
 	uint64_t       size  = info->size;
 	if (is_dir) {
-		auto entries = Common::File::GetDirEntries(real_file_name);
+		auto entries = archive_reader != nullptr
+		                   ? Common::GetArchiveDirEntries(archive_reader, real_file_name)
+		                   : Common::File::GetDirEntries(real_file_name);
 		if (!entries) {
 			return KERNEL_ERROR_EIO;
 		}
@@ -2237,7 +2332,7 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 		return KERNEL_ERROR_ENOENT;
 	}
 	if (read_only) {
-		const auto info = Common::File::GetInfo(real_name);
+		const auto info = GetResolvedInfo(real_name);
 		if (!info) {
 			return KERNEL_ERROR_ENOENT;
 		}
@@ -2253,14 +2348,14 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 	}
 	read_only = resolved_read_only;
 	if (read_only) {
-		const auto info = Common::File::GetInfo(real_name);
+		const auto info = GetResolvedInfo(real_name);
 		if (!info) {
 			return KERNEL_ERROR_ENOENT;
 		}
 		return info->is_file ? KERNEL_ERROR_EROFS : KERNEL_ERROR_EISDIR;
 	}
 	if (Common::IsArchivePath(real_name)) {
-		const auto info = Common::File::GetInfo(real_name);
+		const auto info = GetResolvedInfo(real_name);
 		if (!info) {
 			return KERNEL_ERROR_ENOENT;
 		}
@@ -2400,7 +2495,7 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 	}
 #endif
 
-	const auto info = Common::File::GetInfo(real_file_name);
+	const auto info = GetResolvedInfo(real_file_name);
 	if (!info && !is_link) {
 		return KERNEL_ERROR_ENOENT;
 	}
@@ -2925,7 +3020,7 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 		return KERNEL_ERROR_ENOENT;
 	}
 	if (read_only) {
-		if (!Common::File::GetInfo(real_name)) {
+		if (!GetResolvedInfo(real_name)) {
 			return KERNEL_ERROR_ENOENT;
 		}
 		return KERNEL_ERROR_EROFS;
@@ -2942,13 +3037,13 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 	read_only  = resolved_read_only;
 	mount_root = std::move(resolved_mount_root);
 	if (read_only) {
-		if (!Common::File::GetInfo(real_name)) {
+		if (!GetResolvedInfo(real_name)) {
 			return KERNEL_ERROR_ENOENT;
 		}
 		return KERNEL_ERROR_EROFS;
 	}
 	if (Common::IsArchivePath(real_name)) {
-		if (!Common::File::GetInfo(real_name)) {
+		if (!GetResolvedInfo(real_name)) {
 			return KERNEL_ERROR_ENOENT;
 		}
 		return KERNEL_ERROR_EROFS;
@@ -3163,7 +3258,7 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 		return KERNEL_ERROR_EEXIST;
 	}
 
-	if (Common::File::GetInfo(real_name)) {
+	if (GetResolvedInfo(real_name)) {
 		return KERNEL_ERROR_EEXIST;
 	}
 	if (read_only) {
@@ -3219,7 +3314,7 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 		return KERNEL_ERROR_ENOTDIR;
 	}
 
-	const auto info = Common::File::GetInfo(real_name);
+	const auto info = GetResolvedInfo(real_name);
 	if (!info) {
 		return KERNEL_ERROR_ENOENT;
 	}
@@ -3276,7 +3371,7 @@ int KYTY_SYSV_ABI KernelCheckReachability(const char* path) {
 		}
 	}
 
-	return Common::File::GetInfo(real_name) ? OK : KERNEL_ERROR_ENOENT;
+	return GetResolvedInfo(real_name) ? OK : KERNEL_ERROR_ENOENT;
 }
 
 } // namespace Libs::LibKernel::FileSystem

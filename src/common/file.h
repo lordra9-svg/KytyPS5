@@ -23,6 +23,8 @@ namespace Common {
 
 // SUBSYSTEM_DEFINE(File);
 
+class ArchiveReader;
+
 class File {
 public:
 	enum class Mode { Read, Write, ReadWrite };
@@ -48,8 +50,12 @@ public:
 
 	bool Create(const std::filesystem::path& name);
 	bool Open(const std::filesystem::path& name, Mode mode);
+	bool Open(const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& name,
+	          Mode mode);
 	// Opens a directory handle so its times can be queried after the pathname changes.
 	bool OpenDirectory(const std::filesystem::path& name);
+	bool OpenDirectory(const std::shared_ptr<ArchiveReader>& reader,
+	                   const std::filesystem::path&         name);
 
 	void Close();
 

@@ -1526,6 +1526,63 @@ void TestUtimes() {
   std::filesystem::remove_all(unauthorized_rolling_back_dir);
   std::filesystem::remove_all(unauthorized_rolling_back_source_dir);
 
+  const auto cross_dir_recovery_dir = mount_root / "utimes-cross-dir-recovery";
+  const auto cross_dir_source_dir = mount_root / "utimes-cross-dir-recovery-source";
+  Check(std::filesystem::create_directories(cross_dir_recovery_dir) &&
+            std::filesystem::create_directories(cross_dir_source_dir),
+        "create cross-directory rolling-back recovery directories");
+  const auto cross_dir_backup = cross_dir_recovery_dir / ".kyty-rename-0";
+  const auto cross_dir_meta = cross_dir_recovery_dir / ".kyty-rename-0.meta";
+  const auto cross_dir_destination = cross_dir_recovery_dir / "restored-cross-dir.dat";
+  const auto cross_dir_source = cross_dir_source_dir / "source";
+  Common::File cross_dir_backup_file;
+  Common::File cross_dir_source_file;
+  Common::File cross_dir_meta_file;
+  Check(cross_dir_backup_file.Create(cross_dir_backup) &&
+            cross_dir_source_file.Create(cross_dir_source) &&
+            cross_dir_meta_file.Create(cross_dir_meta),
+        "create cross-directory rolling-back recovery fixtures");
+  uint32_t cross_dir_written = 0;
+  cross_dir_backup_file.Write("o", 1, &cross_dir_written);
+  cross_dir_backup_file.Close();
+  cross_dir_source_file.Close();
+  sys_file_identity_t cross_dir_identity {};
+  const bool cross_dir_identity_known =
+      SysFileGetEntryIdentity(cross_dir_source, cross_dir_identity);
+  const std::string cross_dir_destination_name = "restored-cross-dir.dat";
+  const std::string cross_dir_source_string = Common::PathToString(cross_dir_source);
+  const std::string cross_dir_meta_contents =
+      "kyty-rename-v2\nstate=rolling_back\nsource_identity=" +
+      std::string(cross_dir_identity_known ? "1" : "0") + "\nsource_device=" +
+      std::to_string(cross_dir_identity.device) + "\nsource_inode=" +
+      std::to_string(cross_dir_identity.inode) + "\ndestination_length=" +
+      std::to_string(cross_dir_destination_name.size()) + "\nsource_length=" +
+      std::to_string(cross_dir_source_string.size()) + "\n" +
+      cross_dir_destination_name + cross_dir_source_string;
+  cross_dir_meta_file.Write(cross_dir_meta_contents.data(),
+                            static_cast<uint32_t>(cross_dir_meta_contents.size()),
+                            &cross_dir_written);
+  cross_dir_meta_file.Close();
+  std::error_code cross_dir_link_error;
+  std::filesystem::create_hard_link(cross_dir_source, cross_dir_destination,
+                                    cross_dir_link_error);
+  if (!cross_dir_link_error) {
+    std::filesystem::remove(cross_dir_source, cross_dir_link_error);
+  }
+  Check(!cross_dir_link_error &&
+            FileSystem::KernelStat(
+                "/savedata0/utimes-cross-dir-recovery/restored-cross-dir.dat",
+                &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(cross_dir_destination) &&
+            std::filesystem::file_size(cross_dir_destination) == 1 &&
+            std::filesystem::is_regular_file(cross_dir_source) &&
+            std::filesystem::file_size(cross_dir_source) == 0 &&
+            !std::filesystem::exists(cross_dir_backup) &&
+            !std::filesystem::exists(cross_dir_meta),
+        "cross-directory rolling-back recovery restores both parents and cleans metadata");
+  std::filesystem::remove_all(cross_dir_recovery_dir);
+  std::filesystem::remove_all(cross_dir_source_dir);
+
   const auto alias_open_recovery_dir = mount_root / "utimes-alias-open-recovery";
   const auto alias_open_target = alias_open_recovery_dir / "target-dir";
   std::filesystem::create_directories(alias_open_target);
@@ -2722,7 +2779,37 @@ void CheckArchiveMount(const std::filesystem::path &root) {
                   Libs::LibKernel::KERNEL_ERROR_ENOENT &&
               contained_archive >= 3 && FileSystem::KernelClose(contained_archive) == OK,
           "native mount archive spellings cannot follow symlinks outside the mount");
+    const auto native_inside_dir = native_archive_root / "inside.zar!";
+    const auto native_outside_assets = root / "outside-native-assets";
+    std::error_code native_assets_error;
+    std::filesystem::create_directories(native_outside_assets / "subdir",
+                                        native_assets_error);
+    std::filesystem::create_directory(native_inside_dir, native_assets_error);
+    if (!native_assets_error) {
+      std::filesystem::create_directory_symlink(native_outside_assets,
+                                                native_inside_dir / "assets",
+                                                native_assets_error);
+    }
+    if (!native_assets_error) {
+      const int contained_member =
+          FileSystem::KernelOpen("/native/inside.zar!/assets/subdir/data.bin", 0, 0);
+      std::vector<uint8_t> native_member_payload(payload.size());
+      Check(contained_member >= 3 &&
+                FileSystem::KernelRead(contained_member, native_member_payload.data(),
+                                       native_member_payload.size()) ==
+                    static_cast<int64_t>(native_member_payload.size()) &&
+                native_member_payload == payload,
+            "native archive members ignore unrelated native member-name symlinks");
+      if (contained_member >= 3) {
+        FileSystem::KernelClose(contained_member);
+      }
+      Check(FileSystem::KernelOpen("/native/escape.zar!/eboot.bin", 0, 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT,
+            "native archive host symlink escapes remain rejected");
+    }
     FileSystem::Umount("/native");
+    std::filesystem::remove_all(native_inside_dir, native_assets_error);
+    std::filesystem::remove_all(native_outside_assets, native_assets_error);
   }
   const auto handle_archive = root / "archive-handle.zar";
   std::error_code handle_error;
@@ -2772,6 +2859,147 @@ void CheckArchiveMount(const std::filesystem::path &root) {
       }
     }
     std::filesystem::remove(handle_archive, handle_error);
+  }
+  const auto live_archive = root / "live-archive.zar";
+  std::vector<uint8_t> live_payload(320);
+  for (size_t i = 0; i < live_payload.size(); ++i) {
+    live_payload[i] = static_cast<uint8_t>(i * 13 + 5);
+  }
+  const std::array<uint8_t, 19> live_replacement_payload {
+      0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a,
+      0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53};
+  const auto live_replacement_source = root / "live-replacement-source";
+  const auto live_replacement = root / "live-replacement.zar";
+  std::error_code live_error;
+  if (ArchiveTests::CreateArchive(live_archive, live_payload) &&
+      std::filesystem::create_directories(live_replacement_source / "assets/subdir",
+                                          live_error) &&
+      !live_error) {
+    Common::File live_data;
+    Common::File live_extra;
+    uint32_t live_written = 0;
+    Check(live_data.Create(live_replacement_source / "assets/subdir/data.bin") &&
+              live_extra.Create(live_replacement_source / "replacement.bin"),
+          "create live replacement archive fixtures");
+    live_data.Write(live_replacement_payload.data(),
+                    static_cast<uint32_t>(live_replacement_payload.size()), &live_written);
+    live_data.Close();
+    live_extra.Write(live_replacement_payload.data(), 7, &live_written);
+    live_extra.Close();
+    const bool packed = Common::PackArchive(live_replacement_source, live_replacement,
+                                            [](uint64_t, uint64_t) { return true; });
+    Check(packed, "pack replacement archive");
+    if (packed) {
+      const auto live_archive_root = Common::MakeArchivePath(live_archive);
+      const auto live_expected_entries = Common::File::GetDirEntries(live_archive_root);
+      FileSystem::Mount(live_archive_root, "/live");
+      constexpr std::string_view LiveGuest = "/live/assets/subdir/data.bin";
+      const int live_fd = FileSystem::KernelOpen(LiveGuest.data(), 0, 0);
+      FileSystem::FileStat live_stat {};
+      std::array<uint8_t, 16> live_bytes {};
+      Check(live_fd >= 3 &&
+                FileSystem::KernelStat(LiveGuest.data(), &live_stat) == OK &&
+                live_stat.st_size == static_cast<int64_t>(live_payload.size()) &&
+                FileSystem::KernelRead(live_fd, live_bytes.data(), live_bytes.size()) ==
+                    static_cast<int64_t>(live_bytes.size()) &&
+                std::equal(live_bytes.begin(), live_bytes.end(), live_payload.begin()),
+            "open and read a member from a live archive mount");
+      std::error_code live_replace_error;
+      std::filesystem::rename(live_replacement, live_archive, live_replace_error);
+      Check(!live_replace_error, "replace the live archive host file");
+      if (!live_replace_error) {
+        Check(FileSystem::KernelPread(live_fd, live_bytes.data(), live_bytes.size(), 0) ==
+                      static_cast<int64_t>(live_bytes.size()) &&
+                  std::equal(live_bytes.begin(), live_bytes.end(), live_payload.begin()),
+              "existing live archive descriptor retains generation A");
+        FileSystem::FileStat replaced_stat {};
+        Check(FileSystem::KernelStat(LiveGuest.data(), &replaced_stat) == OK &&
+                  replaced_stat.st_size == static_cast<int64_t>(live_payload.size()),
+              "live archive stat retains generation A after host replacement");
+        const int fresh_fd = FileSystem::KernelOpen(LiveGuest.data(), 0, 0);
+        std::array<uint8_t, 16> fresh_bytes {};
+        Check(fresh_fd >= 3 &&
+                  FileSystem::KernelRead(fresh_fd, fresh_bytes.data(), fresh_bytes.size()) ==
+                      static_cast<int64_t>(fresh_bytes.size()) &&
+                  std::equal(fresh_bytes.begin(), fresh_bytes.end(), live_payload.begin()),
+              "fresh open through live archive mount retains generation A");
+        if (fresh_fd >= 3) {
+          FileSystem::KernelClose(fresh_fd);
+        }
+        const int live_dir_fd = FileSystem::KernelOpen("/live/", 0x00020000, 0);
+        std::array<char, 512> live_block {};
+        std::set<std::string> live_names;
+        bool live_listing_ok = live_dir_fd >= 3;
+        while (live_listing_ok) {
+          const int length =
+              FileSystem::KernelGetdents(live_dir_fd, live_block.data(), live_block.size());
+          if (length < 0) {
+            live_listing_ok = false;
+            break;
+          }
+          if (length == 0) {
+            break;
+          }
+          for (size_t offset = 0; offset < static_cast<size_t>(length);) {
+            if (static_cast<size_t>(length) - offset < 8) {
+              live_listing_ok = false;
+              break;
+            }
+            uint16_t record_length = 0;
+            std::memcpy(&record_length, live_block.data() + offset + 4,
+                        sizeof(record_length));
+            const auto name_length = static_cast<uint8_t>(live_block[offset + 7]);
+            if (record_length < 9 + name_length ||
+                record_length > static_cast<size_t>(length) - offset) {
+              live_listing_ok = false;
+              break;
+            }
+            live_names.emplace(live_block.data() + offset + 8, name_length);
+            offset += record_length;
+          }
+        }
+        Check(live_listing_ok && live_expected_entries &&
+                  live_names.size() == live_expected_entries->size() &&
+                  std::all_of(live_expected_entries->begin(), live_expected_entries->end(),
+                              [&](const auto &entry) {
+                                return live_names.contains(entry.name);
+                              }),
+              "fresh directory open through live archive mount lists generation A entries");
+        if (live_dir_fd >= 3) {
+          FileSystem::KernelClose(live_dir_fd);
+        }
+        if (live_fd >= 3) {
+          FileSystem::KernelClose(live_fd);
+        }
+        FileSystem::Umount("/live");
+        FileSystem::Mount(live_archive_root, "/live");
+        FileSystem::FileStat remount_stat {};
+        const int remount_fd = FileSystem::KernelOpen(LiveGuest.data(), 0, 0);
+        std::array<uint8_t, 19> remount_bytes {};
+        Check(FileSystem::KernelStat(LiveGuest.data(), &remount_stat) == OK &&
+                  remount_stat.st_size ==
+                      static_cast<int64_t>(live_replacement_payload.size()) &&
+                  remount_fd >= 3 &&
+                  FileSystem::KernelRead(remount_fd, remount_bytes.data(),
+                                         remount_bytes.size()) ==
+                      static_cast<int64_t>(remount_bytes.size()) &&
+                  std::equal(remount_bytes.begin(), remount_bytes.end(),
+                             live_replacement_payload.begin()),
+              "remounting the archive path serves replacement generation B");
+        if (remount_fd >= 3) {
+          FileSystem::KernelClose(remount_fd);
+        }
+        FileSystem::Umount("/live");
+      } else {
+        if (live_fd >= 3) {
+          FileSystem::KernelClose(live_fd);
+        }
+        FileSystem::Umount("/live");
+      }
+    }
+    std::filesystem::remove_all(live_replacement_source, live_error);
+    std::filesystem::remove(live_archive, live_error);
+    std::filesystem::remove(live_replacement, live_error);
   }
 #endif
   const int directory = FileSystem::KernelOpen("/app0/", 0x00020000, 0);

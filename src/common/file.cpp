@@ -90,6 +90,45 @@ bool File::Open(const std::filesystem::path& name, Mode mode) {
 	return m_p->f != nullptr;
 }
 
+bool File::Open(const std::shared_ptr<ArchiveReader>& reader,
+                const std::filesystem::path& name, Mode mode) {
+	EXIT_IF(!IsInvalid());
+
+	m_file_name = name;
+	if (mode != Mode::Read || reader == nullptr) {
+		return false;
+	}
+	m_p->archive = OpenArchiveFile(reader, name);
+	return m_p->archive != nullptr;
+}
+
+bool File::OpenDirectory(const std::shared_ptr<ArchiveReader>& reader,
+                         const std::filesystem::path& name) {
+	EXIT_IF(!IsInvalid());
+
+	m_file_name = name;
+	if (reader == nullptr) {
+		return false;
+	}
+	if (m_p->archive_host != nullptr) {
+		SysFileClose(m_p->archive_host);
+		m_p->archive_host = nullptr;
+	}
+	m_p->archive_reader.reset();
+	auto host_handle = SysFileOpenR(GetArchiveHostPath(name));
+	if (host_handle == nullptr) {
+		return false;
+	}
+	const auto reader_info = GetArchiveInfo(reader, name);
+	if (!reader_info || reader_info->is_file) {
+		SysFileClose(host_handle);
+		return false;
+	}
+	m_p->archive_host   = host_handle;
+	m_p->archive_reader = reader;
+	return true;
+}
+
 bool File::OpenDirectory(const std::filesystem::path& name) {
 	EXIT_IF(!IsInvalid());
 
