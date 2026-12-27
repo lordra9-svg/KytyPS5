@@ -1312,7 +1312,8 @@ void TestUtimes() {
   const auto create_interrupted_rename_fixture =
       [&](const std::filesystem::path& directory, const std::string& destination_name,
           const std::string& state = "staged",
-          const std::filesystem::path& backup_link_target = {}) {
+          const std::filesystem::path& backup_link_target = {},
+          const std::filesystem::path& recorded_source_path = {}) {
         std::filesystem::create_directories(directory);
         const auto backup_path = directory / ".kyty-rename-0";
         const auto source_path = directory / "source";
@@ -1339,7 +1340,8 @@ void TestUtimes() {
         source_file.Close();
         sys_file_identity_t source_identity {};
         const bool source_known = SysFileGetEntryIdentity(source_path, source_identity);
-        const std::string source_string = Common::PathToString(source_path);
+        const std::string source_string = Common::PathToString(
+            recorded_source_path.empty() ? source_path : recorded_source_path);
         const std::string meta =
             "kyty-rename-v2\nstate=" + state + "\nsource_identity=" +
             std::string(source_known ? "1" : "0") + "\nsource_device=" +
@@ -1487,6 +1489,42 @@ void TestUtimes() {
             !std::filesystem::exists(rolling_back_recovery_dir / ".kyty-rename-0.meta"),
         "rolling-back recovery resumes rollback and restores the old destination");
   std::filesystem::remove_all(rolling_back_recovery_dir);
+
+  const auto unauthorized_rolling_back_dir =
+      mount_root / "utimes-unauthorized-rolling-back";
+  const auto unauthorized_rolling_back_source_dir =
+      mount_root.parent_path() /
+      (mount_root.filename().string() + "-utimes-rolling-back-outside");
+  const auto unauthorized_rolling_back_source =
+      unauthorized_rolling_back_source_dir / "source";
+  Check(std::filesystem::create_directories(unauthorized_rolling_back_source_dir),
+        "create unauthorized rolling-back source directory outside the mount");
+  Check(create_interrupted_rename_fixture(
+            unauthorized_rolling_back_dir, "refused-rolling-back.dat", "rolling_back", {},
+            unauthorized_rolling_back_source),
+        "create unauthorized rolling-back recovery fixture");
+  std::error_code unauthorized_rolling_back_link_error;
+  std::filesystem::create_hard_link(
+      unauthorized_rolling_back_dir / "source",
+      unauthorized_rolling_back_dir / "refused-rolling-back.dat",
+      unauthorized_rolling_back_link_error);
+  std::filesystem::remove(unauthorized_rolling_back_dir / "source");
+  Check(!unauthorized_rolling_back_link_error &&
+            FileSystem::KernelStat(
+                "/savedata0/utimes-unauthorized-rolling-back/refused-rolling-back.dat",
+                &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                unauthorized_rolling_back_dir / "refused-rolling-back.dat") &&
+            std::filesystem::file_size(
+                unauthorized_rolling_back_dir / "refused-rolling-back.dat") == 0 &&
+            !std::filesystem::exists(unauthorized_rolling_back_source) &&
+            std::filesystem::is_regular_file(
+                unauthorized_rolling_back_dir / ".kyty-rename-0") &&
+            std::filesystem::exists(
+                unauthorized_rolling_back_dir / ".kyty-rename-0.meta"),
+        "rolling-back recovery refuses an unauthorized source directory and retains backups");
+  std::filesystem::remove_all(unauthorized_rolling_back_dir);
+  std::filesystem::remove_all(unauthorized_rolling_back_source_dir);
 
   const auto alias_open_recovery_dir = mount_root / "utimes-alias-open-recovery";
   const auto alias_open_target = alias_open_recovery_dir / "target-dir";

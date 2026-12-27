@@ -761,6 +761,12 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 			// metadata in place instead of overwriting it.
 			return;
 		}
+		if (!g_mount_points->IsRecoveryPathWritable(record->source_path.parent_path())) {
+			// Rollback replay must not create an entry in a source directory that is no longer
+			// writable through an authorized mount; retain the backup and metadata for a later
+			// authorized replay.
+			return;
+		}
 		if (!Common::File::RenameFileNoReplace(destination, record->source_path)) {
 			return;
 		}
