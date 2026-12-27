@@ -1419,13 +1419,17 @@ void TestUtimes() {
   std::filesystem::remove(installing_missing_recovery_dir / "source");
   Check(FileSystem::KernelStat(
             "/savedata0/utimes-installing-missing-recovery/retired-installing.dat",
-            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
-            !std::filesystem::exists(
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
                 installing_missing_recovery_dir / "retired-installing.dat") &&
-            std::filesystem::exists(installing_missing_recovery_dir / ".kyty-rename-0") &&
-            std::filesystem::exists(
+            std::filesystem::file_size(
+                installing_missing_recovery_dir / "retired-installing.dat") == 1 &&
+            !std::filesystem::exists(installing_missing_recovery_dir / "source") &&
+            !std::filesystem::exists(installing_missing_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(
                 installing_missing_recovery_dir / ".kyty-rename-0.meta"),
-        "installing recovery leaves the backup when source and destination are both absent");
+        "installing recovery restores the destination backup when source and destination are "
+        "both absent");
   std::filesystem::remove_all(installing_missing_recovery_dir);
 
   const auto installing_destination_recovery_dir =

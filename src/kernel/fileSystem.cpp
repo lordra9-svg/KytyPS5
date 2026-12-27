@@ -61,6 +61,11 @@ using Common::IsRenameRecoveryName;
 using Common::IsRenameTempName;
 using Common::kRenameBackupMagic;
 using Common::kRenamePointerMagic;
+using Common::ParseRenamePointer;
+using Common::ParseRenameRecoveryMetadata;
+using Common::RenamePointer;
+using Common::RenameRecoveryRecord;
+using Common::RenameRecoveryState;
 constexpr uint64_t DIR_BLOCK_SIZE = 512;
 static std::mutex  g_file_mutation_mutex;
 
@@ -499,7 +504,6 @@ static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::pat
 	return canonical;
 }
 
-constexpr uint64_t                kRenameRecoveryMaxSize = 128u * 1024u;
 static std::atomic<uint64_t>      g_rename_transaction_counter {0};
 
 static uint64_t NextRenameTransactionId() {
@@ -521,7 +525,7 @@ static bool ReadRenameRecoveryFile(const std::filesystem::path& path, std::strin
 		return false;
 	}
 	const auto size = file.Size();
-	if (size > kRenameRecoveryMaxSize) {
+	if (size > Common::kRenameRecoveryMaxSize) {
 		file.Close();
 		return false;
 	}
@@ -541,18 +545,6 @@ static bool PathEntryExists(const std::filesystem::path& path) {
 	const auto      status = std::filesystem::symlink_status(path, error);
 	return !error && status.type() != std::filesystem::file_type::not_found;
 }
-
-enum class RenameRecoveryState { Staged, Installing, Installed, Committed };
-
-struct RenameRecoveryRecord {
-	std::filesystem::path destination_name;
-	std::filesystem::path source_path;
-	RenameRecoveryState   state                 = RenameRecoveryState::Staged;
-	bool                  source_identity_known = false;
-	bool                  has_transaction       = false;
-	uint64_t              transaction_id        = 0;
-	sys_file_identity_t   source_identity {};
-};
 
 static std::string SerializeRenameRecoveryMetadata(std::string_view destination_name,
                                                    std::string_view source_path,
@@ -576,86 +568,6 @@ static std::string SerializeRenameRecoveryMetadata(std::string_view destination_
 	out.append(destination_name);
 	out.append(source_path);
 	return out;
-}
-
-static std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(std::string_view contents) {
-	if (!contents.starts_with(kRenameBackupMagic)) {
-		return {};
-	}
-	const auto parse_u64 = [](std::string_view text, auto& value) {
-		const auto* first  = text.data();
-		const auto* last   = first + text.size();
-		const auto  result = std::from_chars(first, last, value);
-		return result.ec == std::errc() && result.ptr == last;
-	};
-	RenameRecoveryRecord record;
-	size_t               destination_length    = 0;
-	size_t               source_length         = 0;
-	bool                 have_destination_length = false;
-	bool                 have_source_length      = false;
-	size_t               pos = kRenameBackupMagic.size();
-	while (pos < contents.size()) {
-		const auto line_end = contents.find('\n', pos);
-		if (line_end == std::string_view::npos) {
-			return {};
-		}
-		const auto line = contents.substr(pos, line_end - pos);
-		pos             = line_end + 1;
-		if (line == "state=staged") {
-			record.state = RenameRecoveryState::Staged;
-		} else if (line == "state=installing") {
-			record.state = RenameRecoveryState::Installing;
-		} else if (line == "state=installed") {
-			record.state = RenameRecoveryState::Installed;
-		} else if (line == "state=committed") {
-			record.state = RenameRecoveryState::Committed;
-		} else if (line.starts_with("transaction=")) {
-			if (!parse_u64(line.substr(12), record.transaction_id)) {
-				return {};
-			}
-			record.has_transaction = true;
-		} else if (line.starts_with("source_identity=")) {
-			record.source_identity_known = line.substr(16) == "1";
-		} else if (line.starts_with("source_device=")) {
-			if (!parse_u64(line.substr(14), record.source_identity.device)) {
-				return {};
-			}
-		} else if (line.starts_with("source_inode=")) {
-			if (!parse_u64(line.substr(13), record.source_identity.inode)) {
-				return {};
-			}
-		} else if (line.starts_with("destination_length=")) {
-			if (!parse_u64(line.substr(19), destination_length)) {
-				return {};
-			}
-			have_destination_length = true;
-		} else if (line.starts_with("source_length=")) {
-			if (!parse_u64(line.substr(14), source_length)) {
-				return {};
-			}
-			have_source_length = true;
-		} else {
-			return {};
-		}
-		if (have_destination_length && have_source_length) {
-			break;
-		}
-	}
-	const auto remaining = contents.size() - pos;
-	if (!have_destination_length || !have_source_length || destination_length == 0 ||
-	    source_length == 0 || destination_length > remaining ||
-	    source_length != remaining - destination_length) {
-		return {};
-	}
-	const auto destination_name = contents.substr(pos, destination_length);
-	if (destination_name.find_first_of("/\\") != std::string_view::npos ||
-	    destination_name == "." || destination_name == "..") {
-		return {};
-	}
-	const auto source_name = contents.substr(pos + destination_length, source_length);
-	record.destination_name = Common::PathFromUtf8(destination_name);
-	record.source_path      = Common::PathFromUtf8(source_name);
-	return record;
 }
 
 struct RenameDirSync {
@@ -708,34 +620,6 @@ static bool WriteRenameRecoveryMetadata(const std::filesystem::path& meta_path,
 static std::string SerializeRenamePointer(uint64_t transaction_id, std::string_view target_meta) {
 	return std::string(kRenamePointerMagic) + std::to_string(transaction_id) + "\n" +
 	       std::string(target_meta);
-}
-
-struct RenamePointer {
-	uint64_t              transaction_id = 0;
-	std::filesystem::path target_meta;
-};
-
-static std::optional<RenamePointer> ParseRenamePointer(std::string_view contents) {
-	if (!contents.starts_with(kRenamePointerMagic)) {
-		return {};
-	}
-	const auto rest     = contents.substr(kRenamePointerMagic.size());
-	const auto line_end = rest.find('\n');
-	if (line_end == std::string_view::npos) {
-		return {};
-	}
-	uint64_t   transaction_id = 0;
-	const auto id_text        = rest.substr(0, line_end);
-	const auto result =
-	    std::from_chars(id_text.data(), id_text.data() + id_text.size(), transaction_id);
-	if (result.ec != std::errc() || result.ptr != id_text.data() + id_text.size()) {
-		return {};
-	}
-	const auto target = rest.substr(line_end + 1);
-	if (target.empty()) {
-		return {};
-	}
-	return RenamePointer {transaction_id, Common::PathFromUtf8(target)};
 }
 
 static bool IsRenameRecoveryArtifact(const std::filesystem::path& directory,
@@ -854,18 +738,6 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		       destination_identity.device == record->source_identity.device &&
 		       destination_identity.inode == record->source_identity.inode;
 	};
-	const auto source_exists_matching_identity = [&]() {
-		if (!PathEntryExists(record->source_path)) {
-			return false;
-		}
-		if (!record->source_identity_known) {
-			return true;
-		}
-		sys_file_identity_t source_identity {};
-		return SysFileGetEntryIdentity(record->source_path, source_identity) &&
-		       source_identity.device == record->source_identity.device &&
-		       source_identity.inode == record->source_identity.inode;
-	};
 	if (record->state == RenameRecoveryState::Committed ||
 	    record->state == RenameRecoveryState::Installed) {
 		// Once the source move was attempted and installed, the old destination must never be
@@ -881,11 +753,9 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 			}
 			return;
 		}
-		if (!source_exists_matching_identity()) {
-			// The destination and source are both gone, so the installed successor may have
-			// been retired. Leave the backup hidden instead of resurrecting the old destination.
-			return;
-		}
+		// Installing means the source move was never confirmed. Restore the old destination
+		// backup even when the source is also absent, instead of leaving the old destination
+		// hidden with no owner to restore it.
 		if (Common::File::RenameFileNoReplace(backup_path, destination) &&
 		    SyncRenameDirectory(directory)) {
 			std::error_code remove_error;
@@ -2631,6 +2501,9 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	if (can_stage && !source_identity_known) {
 		return KERNEL_ERROR_EIO;
 	}
+	if (can_stage && !destination_identity_known) {
+		return KERNEL_ERROR_EIO;
+	}
 	const std::string source_path_string = Common::PathToString(real_from);
 	const bool        cross_directory =
 	    StripTrailingSeparators(real_from.parent_path()) !=
@@ -2679,11 +2552,38 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			}
 			pointer_created = true;
 		}
+		sys_file_identity_t current_destination_identity {};
+		if (!SysFileGetEntryIdentity(real_to, current_destination_identity) ||
+		    current_destination_identity.device != destination_identity.device ||
+		    current_destination_identity.inode != destination_identity.inode) {
+			// The destination changed after classification, so do not move an entry that was
+			// not the captured destination into the backup.
+			LOGF("\tKernelRename: refusing staged backup of changed destination\n");
+			Common::File::DeleteFile(backup_meta);
+			if (pointer_created) {
+				Common::File::DeleteFile(backup_pointer);
+			}
+			return KERNEL_ERROR_EIO;
+		}
 		if (!Common::File::RenameFileNoReplace(real_to, backup)) {
 			Common::File::DeleteFile(backup_meta);
 			if (pointer_created) {
 				Common::File::DeleteFile(backup_pointer);
 			}
+			return KERNEL_ERROR_EIO;
+		}
+		sys_file_identity_t backup_identity {};
+		if (!SysFileGetEntryIdentity(backup, backup_identity) ||
+		    backup_identity.device != destination_identity.device ||
+		    backup_identity.inode != destination_identity.inode) {
+			if (Common::File::RenameFileNoReplace(backup, real_to) &&
+			    SysFileSyncDir(*dir_sync.to)) {
+				Common::File::DeleteFile(backup_meta);
+				if (pointer_created) {
+					Common::File::DeleteFile(backup_pointer);
+				}
+			}
+			LOGF("\tKernelRename: moved backup identity does not match destination\n");
 			return KERNEL_ERROR_EIO;
 		}
 		if (!SysFileSyncDir(*dir_sync.to)) {

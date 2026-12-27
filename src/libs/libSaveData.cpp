@@ -410,7 +410,7 @@ static std::filesystem::path save_param_path(const std::filesystem::path& direct
 	return directory / "sce_sys" / "param.bin";
 }
 
-static bool rename_recovery_metadata_has_magic(const std::filesystem::path& path) {
+static bool rename_recovery_metadata_is_complete(const std::filesystem::path& path) {
 	std::error_code status_error;
 	if (!std::filesystem::is_regular_file(path, status_error) || status_error) {
 		return false;
@@ -419,19 +419,22 @@ static bool rename_recovery_metadata_has_magic(const std::filesystem::path& path
 	if (!file.Open(path, Common::File::Mode::Read)) {
 		return false;
 	}
-	constexpr size_t kMagicReadSize =
-	    std::max(Common::kRenameBackupMagic.size(), Common::kRenamePointerMagic.size());
-	const auto size = std::min<uint64_t>(file.Size(), kMagicReadSize);
-	if (size < std::min(Common::kRenameBackupMagic.size(), Common::kRenamePointerMagic.size())) {
+	const auto size = file.Size();
+	if (size > Common::kRenameRecoveryMaxSize) {
+		file.Close();
 		return false;
 	}
-	char     buffer[kMagicReadSize] {};
-	uint32_t read = 0;
-	file.Read(buffer, static_cast<uint32_t>(size), &read);
+	std::string contents(static_cast<size_t>(size), '\0');
+	uint32_t    bytes_read = 0;
+	if (size > 0) {
+		file.Read(contents.data(), static_cast<uint32_t>(size), &bytes_read);
+	}
 	file.Close();
-	const std::string_view contents(buffer, read);
-	return contents.starts_with(Common::kRenameBackupMagic) ||
-	       contents.starts_with(Common::kRenamePointerMagic);
+	if (bytes_read != size) {
+		return false;
+	}
+	return Common::ParseRenamePointer(contents).has_value() ||
+	       Common::ParseRenameRecoveryMetadata(contents).has_value();
 }
 
 static bool is_hidden_rename_recovery_file(const std::filesystem::path& path) {
@@ -446,7 +449,7 @@ static bool is_hidden_rename_recovery_file(const std::filesystem::path& path) {
 	    Common::IsRenameMetaName(name)
 	        ? path
 	        : path.parent_path() / Common::PathFromUtf8(name + std::string(".meta"));
-	return rename_recovery_metadata_has_magic(meta_path);
+	return rename_recovery_metadata_is_complete(meta_path);
 }
 
 static int64_t newest_save_time(const std::filesystem::path& directory) {

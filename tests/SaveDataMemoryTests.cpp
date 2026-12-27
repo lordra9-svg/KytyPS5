@@ -770,24 +770,40 @@ void TestSaveMtimeIgnoresRecoveryMetadata() {
 	CHECK(baseline_mtime > 0);
 
 	const auto future = fs::file_time_type::clock::now() + std::chrono::hours(48);
-	const auto write_future_file = [&future](const fs::path& path, const char* contents) {
+	const auto write_future_file = [](const fs::path& path, const std::string& contents,
+	                                  fs::file_time_type mtime) {
 		std::ofstream(path, std::ios::binary) << contents;
-		fs::last_write_time(path, future);
+		fs::last_write_time(path, mtime);
 	};
-	write_future_file(saved / ".kyty-rename-0.meta", "kyty-rename-v2\n");
-	write_future_file(saved / ".kyty-rename-0", "backup");
-	write_future_file(saved / ".kyty-rename-src-0.meta", "kyty-rename-pointer-v1\n");
-	write_future_file(saved / "nested/.kyty-rename-0.meta.tmp-0", "temp");
-	write_future_file(saved / "nested/.kyty-rename-0.meta", "kyty-rename-v2\nstate=staged\n");
-	write_future_file(saved / "nested/.kyty-rename-0", "nested backup");
+	const auto recovery_metadata = [](const std::string& destination,
+	                                  const std::string& source) {
+		return "kyty-rename-v2\nstate=staged\ntransaction=1\nsource_identity=1\n"
+		       "source_device=1\nsource_inode=2\ndestination_length=" +
+		       std::to_string(destination.size()) + "\nsource_length=" +
+		       std::to_string(source.size()) + "\n" + destination + source;
+	};
+	write_future_file(saved / ".kyty-rename-0.meta",
+	                  recovery_metadata("destination.bin", "source.bin"), future);
+	write_future_file(saved / ".kyty-rename-0", "backup", future);
+	write_future_file(saved / ".kyty-rename-src-0.meta",
+	                  "kyty-rename-pointer-v1\n1\n.kyty-rename-0.meta", future);
+	write_future_file(saved / "nested/.kyty-rename-0.meta.tmp-0", "temp", future);
+	write_future_file(saved / "nested/.kyty-rename-0.meta",
+	                  recovery_metadata("nested.bin", "nested-source.bin"), future);
+	write_future_file(saved / "nested/.kyty-rename-0", "nested backup", future);
 
 	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
 	CHECK(loaded.mtime == baseline_mtime);
 
-	const auto visible = saved / ".kyty-rename-visible.meta";
-	write_future_file(visible, "not kernel recovery metadata");
+	write_future_file(saved / ".kyty-rename-bad.meta", "kyty-rename-v2\n", future);
 	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
 	CHECK(loaded.mtime > baseline_mtime);
+	const int64_t malformed_mtime = loaded.mtime;
+
+	const auto visible = saved / ".kyty-rename-visible.meta";
+	write_future_file(visible, "not kernel recovery metadata", future + std::chrono::hours(1));
+	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
+	CHECK(loaded.mtime > malformed_mtime);
 	CHECK(SaveDataUmount2(0, &mounted.mount_point) == OK);
 }
 

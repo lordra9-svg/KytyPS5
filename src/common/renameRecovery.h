@@ -1,9 +1,15 @@
 #ifndef KYTY_COMMON_RENAME_RECOVERY_H_
 #define KYTY_COMMON_RENAME_RECOVERY_H_
 
+#include "common/platform/sysFileIO.h"
 #include "common/stringUtils.h"
 
+#include <charconv>
 #include <cctype>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace Common {
@@ -11,6 +17,7 @@ namespace Common {
 inline constexpr std::string_view kRenameBackupMagic    = "kyty-rename-v2\n";
 inline constexpr std::string_view kRenamePointerMagic   = "kyty-rename-pointer-v1\n";
 inline constexpr std::string_view kRenameRecoveryPrefix = ".kyty-rename-";
+inline constexpr uint64_t         kRenameRecoveryMaxSize = 128u * 1024u;
 
 inline bool IsRenameRecoveryName(std::string_view name) {
 	if (name.size() < kRenameRecoveryPrefix.size()) {
@@ -34,6 +41,127 @@ inline bool IsRenameTempName(std::string_view name) {
 
 inline bool IsRenameMetaName(std::string_view name) {
 	return ToLower(name).ends_with(".meta");
+}
+
+enum class RenameRecoveryState { Staged, Installing, Installed, Committed };
+
+struct RenameRecoveryRecord {
+	std::filesystem::path destination_name;
+	std::filesystem::path source_path;
+	RenameRecoveryState   state                 = RenameRecoveryState::Staged;
+	bool                  source_identity_known = false;
+	bool                  has_transaction       = false;
+	uint64_t              transaction_id        = 0;
+	sys_file_identity_t   source_identity {};
+};
+
+inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
+    std::string_view contents) {
+	if (!contents.starts_with(kRenameBackupMagic)) {
+		return {};
+	}
+	const auto parse_u64 = [](std::string_view text, auto& value) {
+		const auto* first  = text.data();
+		const auto* last   = first + text.size();
+		const auto  result = std::from_chars(first, last, value);
+		return result.ec == std::errc() && result.ptr == last;
+	};
+	RenameRecoveryRecord record;
+	size_t               destination_length      = 0;
+	size_t               source_length           = 0;
+	bool                 have_destination_length = false;
+	bool                 have_source_length      = false;
+	size_t               pos = kRenameBackupMagic.size();
+	while (pos < contents.size()) {
+		const auto line_end = contents.find('\n', pos);
+		if (line_end == std::string_view::npos) {
+			return {};
+		}
+		const auto line = contents.substr(pos, line_end - pos);
+		pos             = line_end + 1;
+		if (line == "state=staged") {
+			record.state = RenameRecoveryState::Staged;
+		} else if (line == "state=installing") {
+			record.state = RenameRecoveryState::Installing;
+		} else if (line == "state=installed") {
+			record.state = RenameRecoveryState::Installed;
+		} else if (line == "state=committed") {
+			record.state = RenameRecoveryState::Committed;
+		} else if (line.starts_with("transaction=")) {
+			if (!parse_u64(line.substr(12), record.transaction_id)) {
+				return {};
+			}
+			record.has_transaction = true;
+		} else if (line.starts_with("source_identity=")) {
+			record.source_identity_known = line.substr(16) == "1";
+		} else if (line.starts_with("source_device=")) {
+			if (!parse_u64(line.substr(14), record.source_identity.device)) {
+				return {};
+			}
+		} else if (line.starts_with("source_inode=")) {
+			if (!parse_u64(line.substr(13), record.source_identity.inode)) {
+				return {};
+			}
+		} else if (line.starts_with("destination_length=")) {
+			if (!parse_u64(line.substr(19), destination_length)) {
+				return {};
+			}
+			have_destination_length = true;
+		} else if (line.starts_with("source_length=")) {
+			if (!parse_u64(line.substr(14), source_length)) {
+				return {};
+			}
+			have_source_length = true;
+		} else {
+			return {};
+		}
+		if (have_destination_length && have_source_length) {
+			break;
+		}
+	}
+	const auto remaining = contents.size() - pos;
+	if (!have_destination_length || !have_source_length || destination_length == 0 ||
+	    source_length == 0 || destination_length > remaining ||
+	    source_length != remaining - destination_length) {
+		return {};
+	}
+	const auto destination_name = contents.substr(pos, destination_length);
+	if (destination_name.find_first_of("/\\") != std::string_view::npos ||
+	    destination_name == "." || destination_name == "..") {
+		return {};
+	}
+	const auto source_name = contents.substr(pos + destination_length, source_length);
+	record.destination_name = PathFromUtf8(destination_name);
+	record.source_path      = PathFromUtf8(source_name);
+	return record;
+}
+
+struct RenamePointer {
+	uint64_t              transaction_id = 0;
+	std::filesystem::path target_meta;
+};
+
+inline std::optional<RenamePointer> ParseRenamePointer(std::string_view contents) {
+	if (!contents.starts_with(kRenamePointerMagic)) {
+		return {};
+	}
+	const auto rest     = contents.substr(kRenamePointerMagic.size());
+	const auto line_end = rest.find('\n');
+	if (line_end == std::string_view::npos) {
+		return {};
+	}
+	uint64_t   transaction_id = 0;
+	const auto id_text        = rest.substr(0, line_end);
+	const auto result =
+	    std::from_chars(id_text.data(), id_text.data() + id_text.size(), transaction_id);
+	if (result.ec != std::errc() || result.ptr != id_text.data() + id_text.size()) {
+		return {};
+	}
+	const auto target = rest.substr(line_end + 1);
+	if (target.empty()) {
+		return {};
+	}
+	return RenamePointer {transaction_id, PathFromUtf8(target)};
 }
 
 } // namespace Common
