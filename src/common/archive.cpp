@@ -39,6 +39,7 @@ public:
 	virtual std::optional<Entry>                        Find(std::string_view member) = 0;
 	virtual std::optional<std::vector<File::DirEntry>>  List(std::string_view member) = 0;
 	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data)     = 0;
+	virtual std::optional<File::Times>                  GetTimes() const { return {}; }
 
 	[[nodiscard]] bool MatchesIdentity(const sys_file_identity_t& identity) const {
 		return m_identity && m_identity->device == identity.device &&
@@ -54,8 +55,16 @@ namespace {
 class ZArchiveReaderBackend final: public ArchiveReader {
 public:
 	ZArchiveReaderBackend(std::unique_ptr<ZArchiveReader>       reader,
-	                      std::optional<sys_file_identity_t> identity)
-	    : ArchiveReader(identity), m_reader(std::move(reader)) {}
+	                      std::optional<sys_file_identity_t> identity,
+	                      sys_file_t*                        host_handle)
+	    : ArchiveReader(identity), m_reader(std::move(reader)), m_host_handle(host_handle) {}
+	~ZArchiveReaderBackend() override {
+		m_reader.reset();
+		if (m_host_handle != nullptr) {
+			SysFileClose(m_host_handle);
+			m_host_handle = nullptr;
+		}
+	}
 
 	std::optional<Entry> Find(std::string_view member) override {
 		const auto node = m_reader->LookUp(member);
@@ -91,22 +100,62 @@ public:
 		return m_reader->ReadFromFile(static_cast<ZArchiveNodeHandle>(id), offset, size, data);
 	}
 
+	std::optional<File::Times> GetTimes() const override {
+		if (m_host_handle == nullptr) {
+			return {};
+		}
+		SysFileTimeStruct access {};
+		SysFileTimeStruct write {};
+		SysFileGetLastAccessAndWriteTimeUtc(*m_host_handle, access, write);
+		if (access.is_invalid || write.is_invalid) {
+			return {};
+		}
+		return File::Times {SysFileTimeToNs(access), SysFileTimeToNs(write)};
+	}
+
 private:
 	std::unique_ptr<ZArchiveReader> m_reader;
+	sys_file_t*                     m_host_handle = nullptr;
 };
 
 std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
-	auto reader = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
-	if (!reader) {
-		return nullptr;
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		// Keep a host handle open beside the archive reader so member times follow the retained
+		// generation even after the host pathname is replaced or removed.
+		sys_file_t* host_handle = SysFileOpenR(path);
+		auto        reader      = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
+		if (!reader) {
+			if (host_handle != nullptr) {
+				SysFileClose(host_handle);
+			}
+			return nullptr;
+		}
+		std::optional<sys_file_identity_t> identity;
+		uint64_t                           device = 0;
+		uint64_t                           inode  = 0;
+		const bool reader_has_identity = reader->GetFileIdentity(&device, &inode);
+		if (reader_has_identity) {
+			identity = sys_file_identity_t {device, inode};
+		}
+		if (host_handle != nullptr && reader_has_identity) {
+			sys_file_identity_t host_identity {};
+			if (SysFileGetIdentity(*host_handle, host_identity)) {
+				if (host_identity.device != identity->device ||
+				    host_identity.inode != identity->inode) {
+					SysFileClose(host_handle);
+					reader.reset();
+					if (attempt == 0) {
+						continue;
+					}
+					return nullptr;
+				}
+			} else {
+				// The handle identity cannot confirm the host times, so tolerate it.
+			}
+		}
+		return std::make_shared<ZArchiveReaderBackend>(std::move(reader), identity, host_handle);
 	}
-	std::optional<sys_file_identity_t> identity;
-	uint64_t                           device = 0;
-	uint64_t                           inode  = 0;
-	if (reader->GetFileIdentity(&device, &inode)) {
-		identity = sys_file_identity_t {device, inode};
-	}
-	return std::make_shared<ZArchiveReaderBackend>(std::move(reader), identity);
+	return nullptr;
 }
 
 struct ArchiveFormat {
@@ -388,6 +437,10 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 bool ArchiveReaderMatchesIdentity(const std::shared_ptr<ArchiveReader>& reader,
                                   const sys_file_identity_t&         identity) {
 	return reader != nullptr && reader->MatchesIdentity(identity);
+}
+
+std::optional<File::Times> GetArchiveReaderTimes(const std::shared_ptr<ArchiveReader>& reader) {
+	return reader != nullptr ? reader->GetTimes() : std::nullopt;
 }
 
 std::optional<File::Info> GetArchiveInfo(const std::filesystem::path& path) {

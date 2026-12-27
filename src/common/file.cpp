@@ -54,7 +54,8 @@ File::File(const std::filesystem::path& name, Mode mode): m_p(std::make_unique<F
 }
 
 bool File::IsInvalid() const {
-	return m_p->f == nullptr && m_p->archive == nullptr && m_p->archive_host == nullptr;
+	return m_p->f == nullptr && m_p->archive == nullptr && m_p->archive_host == nullptr &&
+	       m_p->archive_reader == nullptr;
 }
 
 bool File::Create(const std::filesystem::path& name) {
@@ -98,8 +99,13 @@ bool File::Open(const std::shared_ptr<ArchiveReader>& reader,
 	if (mode != Mode::Read || reader == nullptr) {
 		return false;
 	}
-	m_p->archive = OpenArchiveFile(reader, name);
-	return m_p->archive != nullptr;
+	m_p->archive_reader = reader;
+	m_p->archive        = OpenArchiveFile(reader, name);
+	if (m_p->archive == nullptr) {
+		m_p->archive_reader.reset();
+		return false;
+	}
+	return true;
 }
 
 bool File::OpenDirectory(const std::shared_ptr<ArchiveReader>& reader,
@@ -115,16 +121,10 @@ bool File::OpenDirectory(const std::shared_ptr<ArchiveReader>& reader,
 		m_p->archive_host = nullptr;
 	}
 	m_p->archive_reader.reset();
-	auto host_handle = SysFileOpenR(GetArchiveHostPath(name));
-	if (host_handle == nullptr) {
-		return false;
-	}
 	const auto reader_info = GetArchiveInfo(reader, name);
 	if (!reader_info || reader_info->is_file) {
-		SysFileClose(host_handle);
 		return false;
 	}
-	m_p->archive_host   = host_handle;
 	m_p->archive_reader = reader;
 	return true;
 }
@@ -234,6 +234,9 @@ std::optional<File::Times> File::GetTimes(const std::filesystem::path& name) {
 std::optional<File::Times> File::GetTimes() const {
 	if (m_p->archive_host != nullptr) {
 		return QueryTimes(*m_p->archive_host);
+	}
+	if (m_p->archive_reader != nullptr) {
+		return GetArchiveReaderTimes(m_p->archive_reader);
 	}
 	if (IsArchivePath(m_file_name)) {
 		return GetTimes(m_file_name);

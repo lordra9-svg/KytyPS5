@@ -1583,6 +1583,101 @@ void TestUtimes() {
   std::filesystem::remove_all(cross_dir_recovery_dir);
   std::filesystem::remove_all(cross_dir_source_dir);
 
+  const auto cross_dir_installed_dir =
+      mount_root / "utimes-cross-dir-installed-recovery";
+  const auto cross_dir_installed_source_dir =
+      mount_root / "utimes-cross-dir-installed-source";
+  Check(std::filesystem::create_directories(cross_dir_installed_source_dir),
+        "create cross-directory installed source directory");
+  const auto cross_dir_installed_source = cross_dir_installed_source_dir / "source";
+  Common::File cross_dir_installed_source_file;
+  Check(cross_dir_installed_source_file.Create(cross_dir_installed_source),
+        "create cross-directory installed source fixture");
+  cross_dir_installed_source_file.Close();
+  Check(create_interrupted_rename_fixture(
+            cross_dir_installed_dir, "retired-cross-dir-installed.dat", "installed", {},
+            cross_dir_installed_source),
+        "create cross-directory installed recovery fixture");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-cross-dir-installed-recovery/"
+            "retired-cross-dir-installed.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(
+                cross_dir_installed_dir / "retired-cross-dir-installed.dat") &&
+            !std::filesystem::exists(cross_dir_installed_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(cross_dir_installed_dir / ".kyty-rename-0.meta"),
+        "cross-directory installed recovery cleans up both parent directories");
+  std::filesystem::remove_all(cross_dir_installed_dir);
+  std::filesystem::remove_all(cross_dir_installed_source_dir);
+
+  const auto cross_dir_committed_dir =
+      mount_root / "utimes-cross-dir-committed-recovery";
+  const auto cross_dir_committed_source_dir =
+      mount_root.parent_path() /
+      (mount_root.filename().string() + "-utimes-cross-dir-committed-outside");
+  Check(std::filesystem::create_directories(cross_dir_committed_source_dir),
+        "create unauthorized cross-directory committed source directory");
+  const auto cross_dir_committed_source = cross_dir_committed_source_dir / "source";
+  Common::File cross_dir_committed_source_file;
+  Check(cross_dir_committed_source_file.Create(cross_dir_committed_source),
+        "create unauthorized cross-directory committed source fixture");
+  cross_dir_committed_source_file.Close();
+  Check(create_interrupted_rename_fixture(
+            cross_dir_committed_dir, "retired-cross-dir-committed.dat", "committed", {},
+            cross_dir_committed_source),
+        "create unauthorized cross-directory committed recovery fixture");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-cross-dir-committed-recovery/"
+            "retired-cross-dir-committed.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::is_regular_file(cross_dir_committed_dir /
+                                             ".kyty-rename-0") &&
+            std::filesystem::exists(cross_dir_committed_dir /
+                                    ".kyty-rename-0.meta") &&
+            !std::filesystem::exists(
+                cross_dir_committed_dir / "retired-cross-dir-committed.dat"),
+        "cross-directory committed recovery retains backups when source parent is "
+        "unauthorized");
+  std::filesystem::remove_all(cross_dir_committed_dir);
+  std::filesystem::remove_all(cross_dir_committed_source_dir);
+
+  const auto cross_dir_installing_dir =
+      mount_root / "utimes-cross-dir-installing-recovery";
+  const auto cross_dir_installing_source_dir =
+      mount_root.parent_path() /
+      (mount_root.filename().string() + "-utimes-cross-dir-installing-outside");
+  Check(std::filesystem::create_directories(cross_dir_installing_source_dir),
+        "create unauthorized cross-directory installing source directory");
+  const auto cross_dir_installing_source = cross_dir_installing_source_dir / "source";
+  Common::File cross_dir_installing_source_file;
+  Check(cross_dir_installing_source_file.Create(cross_dir_installing_source),
+        "create unauthorized cross-directory installing source fixture");
+  cross_dir_installing_source_file.Close();
+  Check(create_interrupted_rename_fixture(
+            cross_dir_installing_dir, "matched-cross-dir-installing.dat", "installing", {},
+            cross_dir_installing_source),
+        "create unauthorized cross-directory installing recovery fixture");
+  std::error_code cross_dir_installing_link_error;
+  std::filesystem::create_hard_link(
+      cross_dir_installing_dir / "source",
+      cross_dir_installing_dir / "matched-cross-dir-installing.dat",
+      cross_dir_installing_link_error);
+  Check(!cross_dir_installing_link_error &&
+            FileSystem::KernelStat(
+                "/savedata0/utimes-cross-dir-installing-recovery/"
+                "matched-cross-dir-installing.dat",
+                &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                cross_dir_installing_dir / "matched-cross-dir-installing.dat") &&
+            std::filesystem::is_regular_file(
+                cross_dir_installing_dir / ".kyty-rename-0") &&
+            std::filesystem::exists(
+                cross_dir_installing_dir / ".kyty-rename-0.meta"),
+        "cross-directory installing matched-destination recovery retains backups when "
+        "source parent is unauthorized");
+  std::filesystem::remove_all(cross_dir_installing_dir);
+  std::filesystem::remove_all(cross_dir_installing_source_dir);
+
   const auto alias_open_recovery_dir = mount_root / "utimes-alias-open-recovery";
   const auto alias_open_target = alias_open_recovery_dir / "target-dir";
   std::filesystem::create_directories(alias_open_target);
@@ -2760,7 +2855,8 @@ void CheckArchiveMount(const std::filesystem::path &root) {
   FileSystem::Umount("/arc");
 #ifndef _WIN32
   const auto native_archive_root = root / "native-archive-mount";
-  std::filesystem::create_directories(native_archive_root);
+  Check(std::filesystem::create_directories(native_archive_root),
+        "create native archive mount fixture directory");
   const auto outside_archive = root / "outside-archive.zar";
   const auto inside_archive = native_archive_root / "inside.zar";
   const auto escape_archive = native_archive_root / "escape.zar";
@@ -2770,6 +2866,8 @@ void CheckArchiveMount(const std::filesystem::path &root) {
   std::filesystem::create_symlink(outside_archive, escape_archive, native_archive_error);
   const auto native_escape = native_archive_root / "escape";
   std::filesystem::create_symlink(outside_archive, native_escape, native_archive_error);
+  Check(!native_archive_error,
+        "create native archive fixture copies and symlinks");
   if (!native_archive_error) {
     FileSystem::Mount(native_archive_root, "/native");
     const int escaped_archive = FileSystem::KernelOpen("/native/escape.zar!/eboot.bin", 0, 0);
@@ -2785,10 +2883,12 @@ void CheckArchiveMount(const std::filesystem::path &root) {
     std::filesystem::create_directories(native_outside_assets / "subdir",
                                         native_assets_error);
     std::filesystem::create_directory(native_inside_dir, native_assets_error);
+    Check(!native_assets_error, "create native archive member fixture directories");
     if (!native_assets_error) {
       std::filesystem::create_directory_symlink(native_outside_assets,
                                                 native_inside_dir / "assets",
                                                 native_assets_error);
+      Check(!native_assets_error, "create native archive member symlink");
     }
     if (!native_assets_error) {
       const int contained_member =
@@ -2806,6 +2906,49 @@ void CheckArchiveMount(const std::filesystem::path &root) {
       Check(FileSystem::KernelOpen("/native/escape.zar!/eboot.bin", 0, 0) ==
                 Libs::LibKernel::KERNEL_ERROR_ENOENT,
             "native archive host symlink escapes remain rejected");
+      const auto native_outside_file = native_outside_assets / "subdir" / "outside.bin";
+      Common::File native_outside_fixture;
+      Check(native_outside_fixture.Create(native_outside_file),
+            "create outside native archive symlink target file");
+      native_outside_fixture.Close();
+      const auto native_outside_empty_dir = native_outside_assets / "empty-dir";
+      std::error_code native_mutation_error;
+      Check(std::filesystem::create_directory(native_outside_empty_dir,
+                                              native_mutation_error) &&
+                !native_mutation_error,
+            "create outside native archive symlink target directory");
+      const auto native_native_source = native_archive_root / "native-rename-source.bin";
+      Common::File native_rename_fixture;
+      Check(native_rename_fixture.Create(native_native_source),
+            "create native rename fixture");
+      native_rename_fixture.Close();
+      Check(FileSystem::KernelUnlink("/native/inside.zar!/assets/subdir/outside.bin") ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+                std::filesystem::is_regular_file(native_outside_file),
+            "native archive-spelled unlink rejects outside symlink target");
+      Check(FileSystem::KernelMkdir("/native/inside.zar!/assets/created-outside", 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+                !std::filesystem::exists(native_outside_assets / "created-outside"),
+            "native archive-spelled mkdir rejects outside symlink target");
+      Check(FileSystem::KernelRmdir("/native/inside.zar!/assets/empty-dir") ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+                std::filesystem::is_directory(native_outside_empty_dir),
+            "native archive-spelled rmdir rejects outside symlink target");
+      Check(FileSystem::KernelRename("/native/inside.zar!/assets/subdir/outside.bin",
+                                     "/native/renamed-from-archive.bin") ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+                std::filesystem::is_regular_file(native_outside_file) &&
+                !std::filesystem::exists(native_archive_root / "renamed-from-archive.bin"),
+            "native archive-spelled rename source rejects outside symlink target");
+      Check(FileSystem::KernelRename(native_native_source.c_str(),
+                                     "/native/inside.zar!/assets/renamed-from-native.bin") ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+                std::filesystem::is_regular_file(native_native_source) &&
+                !std::filesystem::exists(native_outside_assets / "renamed-from-native.bin"),
+            "native rename to archive-spelled path rejects outside symlink target");
+      std::filesystem::remove(native_native_source, native_mutation_error);
+      std::filesystem::remove(native_outside_file, native_mutation_error);
+      std::filesystem::remove(native_outside_empty_dir, native_mutation_error);
     }
     FileSystem::Umount("/native");
     std::filesystem::remove_all(native_inside_dir, native_assets_error);
@@ -2814,6 +2957,7 @@ void CheckArchiveMount(const std::filesystem::path &root) {
   const auto handle_archive = root / "archive-handle.zar";
   std::error_code handle_error;
   std::filesystem::copy_file(archive, handle_archive, handle_error);
+  Check(!handle_error, "create archive handle fixture");
   if (!handle_error) {
     const auto handle_archive_root = Common::MakeArchivePath(handle_archive);
     Common::File archive_handle_dir;
@@ -2824,6 +2968,7 @@ void CheckArchiveMount(const std::filesystem::path &root) {
     const auto handle_entries_before = archive_handle_dir.GetDirEntries();
     const auto moved_archive = root / "archive-handle.zar.moved";
     std::filesystem::rename(handle_archive, moved_archive, handle_error);
+    Check(!handle_error, "move archive handle host file");
     if (!handle_error) {
       const auto handle_times_after = archive_handle_dir.GetTimes();
       const auto handle_entries_after = archive_handle_dir.GetDirEntries();
@@ -2834,13 +2979,16 @@ void CheckArchiveMount(const std::filesystem::path &root) {
                 handle_entries_before->size() == handle_entries_after->size(),
             "archive directory times and listing use the retained archive handle");
       std::filesystem::rename(moved_archive, handle_archive, handle_error);
+      Check(!handle_error, "restore archive handle host file");
     }
     const auto replacement_archive = root / "archive-replacement.zar";
     std::error_code replacement_error;
     std::filesystem::copy_file(archive, replacement_archive, replacement_error);
+    Check(!replacement_error, "create archive replacement fixture");
     if (!replacement_error) {
       SetUnixWriteTime(replacement_archive, 1600000000000000000);
       std::filesystem::rename(replacement_archive, handle_archive, replacement_error);
+      Check(!replacement_error, "replace archive handle host file");
       if (!replacement_error) {
         Common::File second_archive_dir;
         const auto opened = second_archive_dir.OpenDirectory(handle_archive_root);
@@ -2870,11 +3018,18 @@ void CheckArchiveMount(const std::filesystem::path &root) {
       0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53};
   const auto live_replacement_source = root / "live-replacement-source";
   const auto live_replacement = root / "live-replacement.zar";
+  constexpr int64_t live_generation_a_write_ns = 1550000000000000000;
+  constexpr int64_t live_generation_b_write_ns = 1650000000000000000;
+  const bool live_archive_created = ArchiveTests::CreateArchive(live_archive, live_payload);
+  Check(live_archive_created, "create live archive fixture");
   std::error_code live_error;
-  if (ArchiveTests::CreateArchive(live_archive, live_payload) &&
+  const bool live_replacement_dirs =
       std::filesystem::create_directories(live_replacement_source / "assets/subdir",
                                           live_error) &&
-      !live_error) {
+      !live_error;
+  Check(live_replacement_dirs, "create live replacement archive directories");
+  if (live_archive_created && live_replacement_dirs) {
+    SetUnixWriteTime(live_archive, live_generation_a_write_ns);
     Common::File live_data;
     Common::File live_extra;
     uint32_t live_written = 0;
@@ -2890,6 +3045,7 @@ void CheckArchiveMount(const std::filesystem::path &root) {
                                             [](uint64_t, uint64_t) { return true; });
     Check(packed, "pack replacement archive");
     if (packed) {
+      SetUnixWriteTime(live_replacement, live_generation_b_write_ns);
       const auto live_archive_root = Common::MakeArchivePath(live_archive);
       const auto live_expected_entries = Common::File::GetDirEntries(live_archive_root);
       FileSystem::Mount(live_archive_root, "/live");
@@ -2926,7 +3082,18 @@ void CheckArchiveMount(const std::filesystem::path &root) {
         if (fresh_fd >= 3) {
           FileSystem::KernelClose(fresh_fd);
         }
+        FileSystem::FileStat live_dir_stat {};
+        Check(FileSystem::KernelStat("/live/", &live_dir_stat) == OK &&
+                  live_dir_stat.st_mtim.tv_sec == 1550000000 &&
+                  live_dir_stat.st_mtim.tv_nsec == 0,
+              "live archive stat retains generation A write time after host replacement");
         const int live_dir_fd = FileSystem::KernelOpen("/live/", 0x00020000, 0);
+        FileSystem::FileStat live_dir_fd_stat {};
+        Check(live_dir_fd >= 3 &&
+                  FileSystem::KernelFstat(live_dir_fd, &live_dir_fd_stat) == OK &&
+                  live_dir_fd_stat.st_mtim.tv_sec == 1550000000 &&
+                  live_dir_fd_stat.st_mtim.tv_nsec == 0,
+              "fresh live archive directory fstat retains generation A write time");
         std::array<char, 512> live_block {};
         std::set<std::string> live_names;
         bool live_listing_ok = live_dir_fd >= 3;
@@ -3001,6 +3168,156 @@ void CheckArchiveMount(const std::filesystem::path &root) {
     std::filesystem::remove(live_archive, live_error);
     std::filesystem::remove(live_replacement, live_error);
   }
+
+  const auto overlap_archive = root / "overlap-archive.zar";
+  const auto overlap_replacement_source = root / "overlap-replacement-source";
+  const auto overlap_replacement = root / "overlap-replacement.zar";
+  std::vector<uint8_t> overlap_payload_a(128);
+  for (size_t i = 0; i < overlap_payload_a.size(); ++i) {
+    overlap_payload_a[i] = static_cast<uint8_t>(i * 17 + 3);
+  }
+  const std::vector<uint8_t> overlap_payload_b(19, 0x5a);
+  constexpr std::string_view OverlapOnlyB = "only-b.bin";
+  Check(ArchiveTests::CreateArchive(overlap_archive, overlap_payload_a),
+        "create overlapping archive generation A");
+  std::error_code overlap_error;
+  Check(std::filesystem::create_directories(overlap_replacement_source / "assets/subdir",
+                                            overlap_error) &&
+            !overlap_error,
+        "create overlapping replacement archive directories");
+  Common::File overlap_data;
+  Common::File overlap_only_b;
+  uint32_t overlap_written = 0;
+  Check(overlap_data.Create(overlap_replacement_source / "assets/subdir/data.bin") &&
+            overlap_only_b.Create(overlap_replacement_source / OverlapOnlyB.data()),
+        "create overlapping replacement archive fixtures");
+  overlap_data.Write(overlap_payload_b.data(),
+                     static_cast<uint32_t>(overlap_payload_b.size()), &overlap_written);
+  overlap_data.Close();
+  overlap_only_b.Write(OverlapOnlyB.data(), static_cast<uint32_t>(OverlapOnlyB.size()),
+                       &overlap_written);
+  overlap_only_b.Close();
+  Check(Common::PackArchive(overlap_replacement_source, overlap_replacement,
+                            [](uint64_t, uint64_t) { return true; }),
+        "pack overlapping replacement archive generation B");
+  const auto overlap_archive_root = Common::MakeArchivePath(overlap_archive);
+  FileSystem::Mount(overlap_archive_root, "/first");
+  const auto overlap_expected_a = Common::File::GetDirEntries(overlap_archive_root);
+  Check(overlap_expected_a.has_value(), "enumerate overlapping archive generation A");
+  std::set<std::string> overlap_first_expected;
+  if (overlap_expected_a) {
+    for (const auto &entry : *overlap_expected_a) {
+      overlap_first_expected.insert(entry.name);
+    }
+  }
+  std::filesystem::rename(overlap_replacement, overlap_archive, overlap_error);
+  Check(!overlap_error, "replace overlapping archive host file");
+  FileSystem::Mount(overlap_archive_root, "/second");
+  const auto read_guest_directory = [](const char *guest_path, bool *ok) {
+    std::set<std::string> names;
+    *ok = true;
+    const int fd = FileSystem::KernelOpen(guest_path, 0x00020000, 0);
+    if (fd < 3) {
+      *ok = false;
+      return names;
+    }
+    std::array<char, 512> block {};
+    for (;;) {
+      const int length = FileSystem::KernelGetdents(fd, block.data(), block.size());
+      if (length < 0) {
+        *ok = false;
+        break;
+      }
+      if (length == 0) {
+        break;
+      }
+      for (size_t offset = 0; offset < static_cast<size_t>(length);) {
+        if (static_cast<size_t>(length) - offset < 8) {
+          *ok = false;
+          break;
+        }
+        uint16_t record_length = 0;
+        std::memcpy(&record_length, block.data() + offset + 4, sizeof(record_length));
+        const auto name_length = static_cast<uint8_t>(block[offset + 7]);
+        if (record_length < 9 + name_length ||
+            record_length > static_cast<size_t>(length) - offset) {
+          *ok = false;
+          break;
+        }
+        names.emplace(block.data() + offset + 8, name_length);
+        offset += record_length;
+      }
+      if (!*ok) {
+        break;
+      }
+    }
+    FileSystem::KernelClose(fd);
+    return names;
+  };
+  FileSystem::FileStat overlap_stat {};
+  const int overlap_first_fd =
+      FileSystem::KernelOpen("/first/assets/subdir/data.bin", 0, 0);
+  std::array<uint8_t, 16> overlap_first_bytes {};
+  Check(overlap_first_fd >= 3 &&
+            FileSystem::KernelStat("/first/assets/subdir/data.bin", &overlap_stat) == OK &&
+            overlap_stat.st_size ==
+                static_cast<int64_t>(overlap_payload_a.size()) &&
+            FileSystem::KernelRead(overlap_first_fd, overlap_first_bytes.data(),
+                                   overlap_first_bytes.size()) ==
+                static_cast<int64_t>(overlap_first_bytes.size()) &&
+            std::equal(overlap_first_bytes.begin(), overlap_first_bytes.end(),
+                       overlap_payload_a.begin()),
+        "first overlapping archive mount serves generation A stat and read");
+  const int overlap_second_fd =
+      FileSystem::KernelOpen("/second/assets/subdir/data.bin", 0, 0);
+  std::array<uint8_t, 19> overlap_second_bytes {};
+  Check(overlap_second_fd >= 3 &&
+            FileSystem::KernelStat("/second/assets/subdir/data.bin", &overlap_stat) == OK &&
+            overlap_stat.st_size ==
+                static_cast<int64_t>(overlap_payload_b.size()) &&
+            FileSystem::KernelRead(overlap_second_fd, overlap_second_bytes.data(),
+                                   overlap_second_bytes.size()) ==
+                static_cast<int64_t>(overlap_second_bytes.size()) &&
+            std::equal(overlap_second_bytes.begin(), overlap_second_bytes.end(),
+                       overlap_payload_b.begin()),
+        "second overlapping archive mount serves generation B stat and read");
+  const int overlap_only_b_fd = FileSystem::KernelOpen("/second/only-b.bin", 0, 0);
+  std::array<char, 10> overlap_only_b_bytes {};
+  Check(overlap_only_b_fd >= 3 &&
+            FileSystem::KernelRead(overlap_only_b_fd, overlap_only_b_bytes.data(),
+                                   overlap_only_b_bytes.size()) ==
+                static_cast<int64_t>(OverlapOnlyB.size()) &&
+            std::string_view(overlap_only_b_bytes.data(), OverlapOnlyB.size()) == OverlapOnlyB &&
+            FileSystem::KernelOpen("/first/only-b.bin", 0, 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelStat("/first/only-b.bin", &overlap_stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT,
+        "generation B-only member opens only through the second overlapping mount");
+  bool overlap_first_list_ok = false;
+  const auto overlap_first_names = read_guest_directory("/first/", &overlap_first_list_ok);
+  bool overlap_second_list_ok = false;
+  const auto overlap_second_names = read_guest_directory("/second/", &overlap_second_list_ok);
+  Check(overlap_first_list_ok && overlap_first_names == overlap_first_expected &&
+            overlap_first_names.contains("eboot.bin") &&
+            !overlap_first_names.contains("only-b.bin"),
+        "first overlapping archive mount lists generation A");
+  Check(overlap_second_list_ok && overlap_second_names.contains("only-b.bin") &&
+            !overlap_second_names.contains("eboot.bin"),
+        "second overlapping archive mount lists generation B");
+  if (overlap_first_fd >= 3) {
+    FileSystem::KernelClose(overlap_first_fd);
+  }
+  if (overlap_second_fd >= 3) {
+    FileSystem::KernelClose(overlap_second_fd);
+  }
+  if (overlap_only_b_fd >= 3) {
+    FileSystem::KernelClose(overlap_only_b_fd);
+  }
+  FileSystem::Umount("/first");
+  FileSystem::Umount("/second");
+  std::filesystem::remove_all(overlap_replacement_source, overlap_error);
+  std::filesystem::remove(overlap_archive, overlap_error);
+  std::filesystem::remove(overlap_replacement, overlap_error);
 #endif
   const int directory = FileSystem::KernelOpen("/app0/", 0x00020000, 0);
   Check(directory >= 3, "open mounted archive directory");

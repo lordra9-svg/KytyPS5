@@ -51,6 +51,8 @@ private:
     const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path);
 [[nodiscard]] bool ArchiveReaderMatchesIdentity(const std::shared_ptr<ArchiveReader>& reader,
                                                 const sys_file_identity_t&         identity);
+[[nodiscard]] std::optional<File::Times>   GetArchiveReaderTimes(
+    const std::shared_ptr<ArchiveReader>& reader);
 [[nodiscard]] std::filesystem::path       GetArchiveHostPath(const std::filesystem::path& path);
 [[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
 [[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(
