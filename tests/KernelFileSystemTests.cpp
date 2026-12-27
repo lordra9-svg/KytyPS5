@@ -1311,7 +1311,8 @@ void TestUtimes() {
 
   const auto create_interrupted_rename_fixture =
       [&](const std::filesystem::path& directory, const std::string& destination_name,
-          const std::string& state = "staged") {
+          const std::string& state = "staged",
+          const std::filesystem::path& backup_link_target = {}) {
         std::filesystem::create_directories(directory);
         const auto backup_path = directory / ".kyty-rename-0";
         const auto source_path = directory / "source";
@@ -1319,13 +1320,22 @@ void TestUtimes() {
         Common::File backup_file;
         Common::File source_file;
         Common::File meta_file;
-        if (!backup_file.Create(backup_path) || !source_file.Create(source_path) ||
-            !meta_file.Create(meta_path)) {
+        if (!backup_link_target.empty()) {
+          std::error_code link_error;
+          std::filesystem::create_directory_symlink(backup_link_target, backup_path,
+                                                    link_error);
+          if (link_error || !source_file.Create(source_path) || !meta_file.Create(meta_path)) {
+            return false;
+          }
+        } else if (!backup_file.Create(backup_path) || !source_file.Create(source_path) ||
+                   !meta_file.Create(meta_path)) {
           return false;
         }
         uint32_t written = 0;
-        backup_file.Write("o", 1, &written);
-        backup_file.Close();
+        if (backup_link_target.empty()) {
+          backup_file.Write("o", 1, &written);
+          backup_file.Close();
+        }
         source_file.Close();
         sys_file_identity_t source_identity {};
         const bool source_known = SysFileGetEntryIdentity(source_path, source_identity);
@@ -1453,6 +1463,54 @@ void TestUtimes() {
                 installing_destination_recovery_dir / ".kyty-rename-0.meta"),
         "installing recovery cleans up the backup when the destination matches source");
   std::filesystem::remove_all(installing_destination_recovery_dir);
+
+  const auto rolling_back_recovery_dir = mount_root / "utimes-rolling-back-recovery";
+  Check(create_interrupted_rename_fixture(rolling_back_recovery_dir,
+                                          "resumed-rolling-back.dat", "rolling_back"),
+        "create rolling-back recovery fixture");
+  std::error_code rolling_back_link_error;
+  std::filesystem::create_hard_link(rolling_back_recovery_dir / "source",
+                                    rolling_back_recovery_dir / "resumed-rolling-back.dat",
+                                    rolling_back_link_error);
+  std::filesystem::remove(rolling_back_recovery_dir / "source");
+  Check(!rolling_back_link_error &&
+            FileSystem::KernelStat(
+                "/savedata0/utimes-rolling-back-recovery/resumed-rolling-back.dat",
+                &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                rolling_back_recovery_dir / "resumed-rolling-back.dat") &&
+            std::filesystem::file_size(
+                rolling_back_recovery_dir / "resumed-rolling-back.dat") == 1 &&
+            std::filesystem::is_regular_file(rolling_back_recovery_dir / "source") &&
+            std::filesystem::file_size(rolling_back_recovery_dir / "source") == 0 &&
+            !std::filesystem::exists(rolling_back_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(rolling_back_recovery_dir / ".kyty-rename-0.meta"),
+        "rolling-back recovery resumes rollback and restores the old destination");
+  std::filesystem::remove_all(rolling_back_recovery_dir);
+
+  const auto alias_open_recovery_dir = mount_root / "utimes-alias-open-recovery";
+  const auto alias_open_target = alias_open_recovery_dir / "target-dir";
+  std::filesystem::create_directories(alias_open_target);
+  Check(create_interrupted_rename_fixture(alias_open_recovery_dir, "alias", "staged",
+                                          alias_open_target),
+        "create directory symlink open recovery fixture");
+  const int alias_open_fd = FileSystem::KernelOpen(
+      "/savedata0/utimes-alias-open-recovery/alias/", 0x00020000, 0);
+  Check(alias_open_fd >= 3 &&
+            std::filesystem::is_symlink(alias_open_recovery_dir / "alias") &&
+            std::filesystem::is_directory(alias_open_target) &&
+            !std::filesystem::exists(alias_open_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(alias_open_recovery_dir / ".kyty-rename-0.meta"),
+        "directory-qualified open recovers a staged directory symlink");
+  if (alias_open_fd >= 3) {
+    FileSystem::KernelClose(alias_open_fd);
+  }
+  Check(FileSystem::KernelOpen("/savedata0/utimes-alias-open-recovery/source/", 0, 0) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelOpen("/savedata0/utimes-alias-open-recovery/missing-dir/",
+                                   0x00020000, 0) == Libs::LibKernel::KERNEL_ERROR_ENOENT,
+        "trailing separator still rejects regular files and missing directories");
+  std::filesystem::remove_all(alias_open_recovery_dir);
 
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
   const auto recovery_escape_target =
@@ -1597,8 +1655,10 @@ void TestUtimes() {
             stat.st_mtim.tv_sec == 1700000000,
         "sceKernelUtimes updates directory times");
   const std::string contained = std::string(DirPath) + "/../utimes-save.dat";
-  Check(utimes(contained.c_str(), times) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
-            stat.st_mtim.tv_sec == 1700000000,
+  const Kernel::KernelTimeval contained_times[2] {{1500000000, 0}, {1750000000, 0}};
+  Check(utimes(contained.c_str(), contained_times) == OK &&
+            FileSystem::KernelStat(Path, &stat) == OK && stat.st_atim.tv_sec == 1500000000 &&
+            stat.st_mtim.tv_sec == 1750000000,
         "sceKernelUtimes resolves parent components inside the guest namespace");
   Check(utimes(DirPath, times) == OK && FileSystem::KernelStat(DirPath, &stat) == OK &&
             stat.st_atim.tv_sec == 1600000000 &&

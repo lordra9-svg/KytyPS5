@@ -558,6 +558,7 @@ static std::string SerializeRenameRecoveryMetadata(std::string_view destination_
 		case RenameRecoveryState::Installing: out += "state=installing\n"; break;
 		case RenameRecoveryState::Installed: out += "state=installed\n"; break;
 		case RenameRecoveryState::Committed: out += "state=committed\n"; break;
+		case RenameRecoveryState::RollingBack: out += "state=rolling_back\n"; break;
 	}
 	out += "transaction=" + std::to_string(transaction_id) + "\n";
 	out += source_identity_known ? "source_identity=1\n" : "source_identity=0\n";
@@ -746,6 +747,30 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		return;
 	}
 	const bool dest_exists = PathEntryExists(destination);
+	if (record->state == RenameRecoveryState::RollingBack) {
+		if (!dest_exists) {
+			if (Common::File::RenameFileNoReplace(backup_path, destination) &&
+			    SyncRenameDirectory(directory)) {
+				std::error_code remove_error;
+				std::filesystem::remove(meta_path, remove_error);
+			}
+			return;
+		}
+		if (!destination_matches_source()) {
+			// A different entry now occupies the destination; leave the backup and recovery
+			// metadata in place instead of overwriting it.
+			return;
+		}
+		if (!Common::File::RenameFileNoReplace(destination, record->source_path)) {
+			return;
+		}
+		if (Common::File::RenameFileNoReplace(backup_path, destination) &&
+		    SyncRenameDirectory(directory)) {
+			std::error_code remove_error;
+			std::filesystem::remove(meta_path, remove_error);
+		}
+		return;
+	}
 	if (record->state == RenameRecoveryState::Installing) {
 		if (dest_exists) {
 			if (destination_matches_source()) {
@@ -1368,13 +1393,15 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	bool     read_only = false;
 	uint64_t mount_id  = 0;
 	file->real_name =
-	    g_mount_points->ResolvePath(file->name, &read_only, false, nullptr, true, &mount_id);
+	    g_mount_points->ResolvePath(file->name, &read_only, true, nullptr, true, &mount_id);
 	if (file->real_name.empty()) {
 		g_files->DeleteDescriptor(descriptor);
 		return KERNEL_ERROR_ENOENT;
 	}
 	if (!read_only) {
 		ReconcileRenameBackupsForPath(file->real_name);
+	}
+	{
 		bool     resolved_read_only = false;
 		uint64_t resolved_mount_id  = 0;
 		auto     resolved_real_name =
@@ -2638,6 +2665,22 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			return KERNEL_ERROR_EIO;
 		}
 	} else {
+		if (can_stage) {
+			sys_file_identity_t current_source_identity {};
+			if (!SysFileGetEntryIdentity(real_from, current_source_identity) ||
+			    current_source_identity.device != source_identity.device ||
+			    current_source_identity.inode != source_identity.inode) {
+				LOGF("\tKernelRename: refusing staged rename of changed source\n");
+				if (backup_created && Common::File::RenameFileNoReplace(backup, real_to) &&
+				    SysFileSyncDir(*dir_sync.to)) {
+					Common::File::DeleteFile(backup_meta);
+					if (pointer_created) {
+						Common::File::DeleteFile(backup_pointer);
+					}
+				}
+				return KERNEL_ERROR_EIO;
+			}
+		}
 		renamed = Common::File::RenameFileNoReplace(real_from, real_to);
 	}
 	if (!renamed) {
@@ -2649,6 +2692,23 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			}
 		}
 		return KERNEL_ERROR_EIO;
+	}
+	if (backup_created) {
+		sys_file_identity_t moved_identity {};
+		if (!SysFileGetEntryIdentity(real_to, moved_identity) ||
+		    moved_identity.device != source_identity.device ||
+		    moved_identity.inode != source_identity.inode) {
+			LOGF("\tKernelRename: moved source identity does not match destination\n");
+			if (Common::File::RenameFileNoReplace(real_to, real_from) &&
+			    Common::File::RenameFileNoReplace(backup, real_to) &&
+			    SysFileSyncDir(*dir_sync.from) && SysFileSyncDir(*dir_sync.to)) {
+				Common::File::DeleteFile(backup_meta);
+				if (pointer_created) {
+					Common::File::DeleteFile(backup_pointer);
+				}
+			}
+			return KERNEL_ERROR_EIO;
+		}
 	}
 	if (backup_created) {
 		const std::string installed_meta = SerializeRenameRecoveryMetadata(
@@ -2698,7 +2758,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				// move as a retired successor and discarding the backup.
 				const std::string rollback_meta = SerializeRenameRecoveryMetadata(
 				    Common::PathToString(real_to.filename()), source_path_string,
-				    RenameRecoveryState::Installing, source_identity_known, source_identity,
+				    RenameRecoveryState::RollingBack, source_identity_known, source_identity,
 				    transaction_id);
 				rollback_ready =
 				    ParseRenameRecoveryMetadata(rollback_meta).has_value() &&

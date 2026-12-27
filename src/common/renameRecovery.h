@@ -43,7 +43,7 @@ inline bool IsRenameMetaName(std::string_view name) {
 	return ToLower(name).ends_with(".meta");
 }
 
-enum class RenameRecoveryState { Staged, Installing, Installed, Committed };
+enum class RenameRecoveryState { Staged, Installing, Installed, Committed, RollingBack };
 
 struct RenameRecoveryRecord {
 	std::filesystem::path destination_name;
@@ -87,6 +87,8 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 			record.state = RenameRecoveryState::Installed;
 		} else if (line == "state=committed") {
 			record.state = RenameRecoveryState::Committed;
+		} else if (line == "state=rolling_back") {
+			record.state = RenameRecoveryState::RollingBack;
 		} else if (line.starts_with("transaction=")) {
 			if (!parse_u64(line.substr(12), record.transaction_id)) {
 				return {};
