@@ -48,6 +48,7 @@ enum class RenameRecoveryState { Staged, Installing, Installed, Committed, Rolli
 struct RenameRecoveryRecord {
 	std::filesystem::path destination_name;
 	std::filesystem::path source_path;
+	std::filesystem::path backup_claim_path;
 	RenameRecoveryState   state                 = RenameRecoveryState::Staged;
 	bool                  source_identity_known = false;
 	bool                  backup_identity_known = false;
@@ -124,6 +125,14 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 			if (!parse_u64(line.substr(13), record.backup_identity.inode)) {
 				return {};
 			}
+		} else if (line.starts_with("backup_claim=")) {
+			const auto value = line.substr(13);
+			if (value.empty() || value == "." || value == ".." ||
+			    value.find_first_of("/\\") != std::string_view::npos ||
+			    !IsRenameRecoveryName(value) || !IsRenameTempName(value)) {
+				return {};
+			}
+			record.backup_claim_path = PathFromUtf8(value);
 		} else if (line.starts_with("destination_length=")) {
 			if (!parse_u64(line.substr(19), destination_length)) {
 				return {};

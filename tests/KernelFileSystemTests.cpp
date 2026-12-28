@@ -8,6 +8,7 @@
 #include "FileTimeTestUtil.h"
 #include "common/logging/log.h"
 #include "common/platform/sysFileIO.h"
+#include "common/renameRecovery.h"
 #include "common/singleton.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
@@ -1320,9 +1321,12 @@ void TestUtimes() {
           const std::string& state = "staged",
           const std::filesystem::path& backup_link_target = {},
           const std::filesystem::path& recorded_source_path = {},
-          bool record_backup_identity = true) {
+          bool record_backup_identity = true,
+          const std::string& backup_claim_name = {}) {
         std::filesystem::create_directories(directory);
         const auto backup_path = directory / ".kyty-rename-0";
+        const auto backup_entry =
+            backup_claim_name.empty() ? backup_path : directory / backup_claim_name;
         const auto source_path = directory / "source";
         const auto meta_path   = directory / ".kyty-rename-0.meta";
         Common::File backup_file;
@@ -1335,7 +1339,7 @@ void TestUtimes() {
           if (link_error || !source_file.Create(source_path) || !meta_file.Create(meta_path)) {
             return false;
           }
-        } else if (!backup_file.Create(backup_path) || !source_file.Create(source_path) ||
+        } else if (!backup_file.Create(backup_entry) || !source_file.Create(source_path) ||
                    !meta_file.Create(meta_path)) {
           return false;
         }
@@ -1349,7 +1353,7 @@ void TestUtimes() {
         const bool source_known = SysFileGetEntryIdentity(source_path, source_identity);
         sys_file_identity_t backup_identity {};
         const bool backup_known =
-            record_backup_identity && SysFileGetEntryIdentity(backup_path, backup_identity);
+            record_backup_identity && SysFileGetEntryIdentity(backup_entry, backup_identity);
         const std::string source_string = Common::PathToString(
             recorded_source_path.empty() ? source_path : recorded_source_path);
         std::string meta = "kyty-rename-v2\nstate=" + state + "\nsource_identity=" +
@@ -1361,6 +1365,9 @@ void TestUtimes() {
                   "\nbackup_device=" + std::to_string(backup_identity.device) +
                   "\nbackup_inode=" + std::to_string(backup_identity.inode) + "\n";
         }
+        if (!backup_claim_name.empty()) {
+          meta += "backup_claim=" + backup_claim_name + "\n";
+        }
         meta += "destination_length=" + std::to_string(destination_name.size()) +
                 "\nsource_length=" + std::to_string(source_string.size()) + "\n" +
                 destination_name + source_string;
@@ -1368,6 +1375,28 @@ void TestUtimes() {
         meta_file.Close();
         return true;
       };
+  const auto parse_recovery_with_claim = [](const std::string& claim_line) {
+    const std::string metadata = "kyty-rename-v2\nstate=staged\n" + claim_line +
+                                 "destination_length=1\nsource_length=1\nds";
+    return Common::ParseRenameRecoveryMetadata(metadata);
+  };
+  const auto legacy_recovery_record = parse_recovery_with_claim("");
+  const auto valid_claim_record =
+      parse_recovery_with_claim("backup_claim=.kyty-rename-0.meta.tmp-retire-0\n");
+  Check(legacy_recovery_record && legacy_recovery_record->backup_claim_path.empty() &&
+            valid_claim_record &&
+            Common::PathToString(valid_claim_record->backup_claim_path) ==
+                ".kyty-rename-0.meta.tmp-retire-0" &&
+            !parse_recovery_with_claim("backup_claim=\n") &&
+            !parse_recovery_with_claim("backup_claim=.\n") &&
+            !parse_recovery_with_claim("backup_claim=..\n") &&
+            !parse_recovery_with_claim("backup_claim=../escape\n") &&
+            !parse_recovery_with_claim("backup_claim=dir/file\n") &&
+            !parse_recovery_with_claim("backup_claim=dir\\file\n") &&
+            !parse_recovery_with_claim("backup_claim=.kyty-rename-0\n") &&
+            !parse_recovery_with_claim("backup_claim=other.meta.tmp-0\n"),
+        "rename recovery metadata parses legacy and valid backup claims and rejects unsafe "
+        "claim names");
   const auto open_recovery_dir = mount_root / "utimes-open-recovery";
   Check(create_interrupted_rename_fixture(open_recovery_dir, "restored-by-open.dat"),
         "create open recovery fixture");
@@ -1587,6 +1616,128 @@ void TestUtimes() {
                 unknown_identity_recovery_dir / "retained-unknown-backup.dat"),
         "recovery leaves a backup with unknown identity and its metadata untouched");
   std::filesystem::remove_all(unknown_identity_recovery_dir);
+
+  const auto claimed_recovery_dir = mount_root / "utimes-claimed-recovery";
+  const std::string claimed_backup_name = ".kyty-rename-0.meta.tmp-retire-7";
+  Check(create_interrupted_rename_fixture(claimed_recovery_dir, "restored-from-claim.dat",
+                                          "staged", {}, {}, true, claimed_backup_name),
+        "create interrupted claimed-backup recovery fixture");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-claimed-recovery/restored-from-claim.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(claimed_recovery_dir /
+                                             "restored-from-claim.dat") &&
+            std::filesystem::file_size(claimed_recovery_dir /
+                                       "restored-from-claim.dat") == 1 &&
+            !std::filesystem::exists(claimed_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(claimed_recovery_dir / claimed_backup_name) &&
+            !std::filesystem::exists(claimed_recovery_dir / ".kyty-rename-0.meta"),
+        "recovery restores a backup recorded at an interrupted claim name");
+  std::filesystem::remove_all(claimed_recovery_dir);
+
+  const auto claimed_installed_dir = mount_root / "utimes-claimed-installed-recovery";
+  Check(create_interrupted_rename_fixture(claimed_installed_dir,
+                                          "retired-claimed-installed.dat", "installed", {},
+                                          {}, true, claimed_backup_name),
+        "create installed-state claimed-backup recovery fixture");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-claimed-installed-recovery/retired-claimed-installed.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(claimed_installed_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(claimed_installed_dir / claimed_backup_name) &&
+            !std::filesystem::exists(claimed_installed_dir / ".kyty-rename-0.meta"),
+        "installed recovery retires a backup recorded at an interrupted claim name");
+  std::filesystem::remove_all(claimed_installed_dir);
+
+  const auto claimed_mismatch_dir = mount_root / "utimes-claimed-mismatch-recovery";
+  const std::string claimed_mismatch_name = ".kyty-rename-0.meta.tmp-retire-3";
+  Check(create_interrupted_rename_fixture(claimed_mismatch_dir,
+                                          "restored-claimed-mismatch.dat", "installing", {},
+                                          {}, true, claimed_mismatch_name),
+        "create claimed-backup identity mismatch fixture");
+  const auto claimed_mismatch_path = claimed_mismatch_dir / claimed_mismatch_name;
+  const auto claimed_mismatch_original = claimed_mismatch_dir / "original-claim-backup";
+  std::error_code claimed_mismatch_move_error;
+  std::filesystem::rename(claimed_mismatch_path, claimed_mismatch_original,
+                          claimed_mismatch_move_error);
+  Common::File claimed_mismatch_file;
+  Check(!claimed_mismatch_move_error && claimed_mismatch_file.Create(claimed_mismatch_path),
+        "create substitute claimed-backup fixture");
+  uint32_t claimed_mismatch_written = 0;
+  claimed_mismatch_file.Write("substitute", 10, &claimed_mismatch_written);
+  claimed_mismatch_file.Close();
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-claimed-mismatch-recovery/restored-claimed-mismatch.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::is_regular_file(claimed_mismatch_dir / ".kyty-rename-0") &&
+            std::filesystem::file_size(claimed_mismatch_dir / ".kyty-rename-0") == 10 &&
+            !std::filesystem::exists(claimed_mismatch_path) &&
+            !std::filesystem::exists(claimed_mismatch_dir /
+                                     "restored-claimed-mismatch.dat") &&
+            std::filesystem::exists(claimed_mismatch_dir / ".kyty-rename-0.meta"),
+        "recovery moves a mismatched claimed backup back to the canonical name and retains "
+        "metadata");
+  std::filesystem::remove_all(claimed_mismatch_dir);
+
+  const auto claimed_blocked_dir = mount_root / "utimes-claimed-blocked-recovery";
+  const std::string claimed_blocked_name = ".kyty-rename-0.meta.tmp-retire-4";
+  Check(create_interrupted_rename_fixture(claimed_blocked_dir,
+                                          "restored-claimed-blocked.dat", "installing", {},
+                                          {}, true, claimed_blocked_name),
+        "create blocked claimed-backup identity mismatch fixture");
+  const auto claimed_blocked_path = claimed_blocked_dir / claimed_blocked_name;
+  const auto claimed_blocked_original = claimed_blocked_dir / "original-blocked-backup";
+  std::error_code claimed_blocked_move_error;
+  std::filesystem::rename(claimed_blocked_path, claimed_blocked_original,
+                          claimed_blocked_move_error);
+  Common::File claimed_blocked_file;
+  Common::File claimed_blocked_canonical;
+  Check(!claimed_blocked_move_error && claimed_blocked_file.Create(claimed_blocked_path) &&
+            claimed_blocked_canonical.Create(claimed_blocked_dir / ".kyty-rename-0"),
+        "create blocked claimed-backup substitute fixture");
+  uint32_t claimed_blocked_written = 0;
+  claimed_blocked_file.Write("substitute", 10, &claimed_blocked_written);
+  claimed_blocked_file.Close();
+  claimed_blocked_canonical.Write("canonical", 9, &claimed_blocked_written);
+  claimed_blocked_canonical.Close();
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-claimed-blocked-recovery/restored-claimed-blocked.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::is_regular_file(claimed_blocked_dir / ".kyty-rename-0") &&
+            std::filesystem::file_size(claimed_blocked_dir / ".kyty-rename-0") == 9 &&
+            std::filesystem::is_regular_file(claimed_blocked_path) &&
+            std::filesystem::file_size(claimed_blocked_path) == 10 &&
+            std::filesystem::exists(claimed_blocked_dir / ".kyty-rename-0.meta") &&
+            !std::filesystem::exists(claimed_blocked_dir / "restored-claimed-blocked.dat"),
+        "recovery preserves a mismatched claimed backup when the canonical name is occupied");
+  std::filesystem::remove_all(claimed_blocked_dir);
+
+  const auto claim_write_failure_dir = mount_root / "utimes-claim-write-failure-recovery";
+  Check(create_interrupted_rename_fixture(claim_write_failure_dir,
+                                          "blocked-claim-write.dat", "staged"),
+        "create claimed-backup metadata write failure fixture");
+  bool claim_write_blockers_created = true;
+  for (uint32_t attempt = 0; attempt < 1024; ++attempt) {
+    Common::File blocker;
+    if (!blocker.Create(claim_write_failure_dir /
+                        (".kyty-rename-0.meta.tmp-" + std::to_string(attempt)))) {
+      claim_write_blockers_created = false;
+      break;
+    }
+  }
+  Check(claim_write_blockers_created &&
+            FileSystem::KernelStat("/savedata0/utimes-claim-write-failure-recovery/"
+                                   "blocked-claim-write.dat",
+                                   &recovered_stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::is_regular_file(claim_write_failure_dir / ".kyty-rename-0") &&
+            std::filesystem::file_size(claim_write_failure_dir / ".kyty-rename-0") == 1 &&
+            !std::filesystem::exists(claim_write_failure_dir / "blocked-claim-write.dat") &&
+            std::filesystem::exists(claim_write_failure_dir / ".kyty-rename-0.meta") &&
+            !std::filesystem::exists(claim_write_failure_dir /
+                                     ".kyty-rename-0.meta.tmp-retire-0"),
+        "recovery does not move the backup when the claim location cannot be recorded");
+  std::filesystem::remove_all(claim_write_failure_dir);
 
   const auto rolling_back_recovery_dir = mount_root / "utimes-rolling-back-recovery";
   Check(create_interrupted_rename_fixture(rolling_back_recovery_dir,
@@ -1871,6 +2022,26 @@ void TestUtimes() {
                                    0x00020000, 0) == Libs::LibKernel::KERNEL_ERROR_ENOENT,
         "trailing separator still rejects regular files and missing directories");
   std::filesystem::remove_all(alias_open_recovery_dir);
+
+  const auto alias_stat_recovery_dir = mount_root / "utimes-alias-stat-recovery";
+  const auto alias_stat_target = alias_stat_recovery_dir / "target-dir";
+  std::filesystem::create_directories(alias_stat_target);
+  Check(create_interrupted_rename_fixture(alias_stat_recovery_dir, "alias", "staged",
+                                          alias_stat_target),
+        "create directory symlink stat recovery fixture");
+  Check(FileSystem::KernelStat("/savedata0/utimes-alias-stat-recovery/alias/",
+                               &recovered_stat) == OK &&
+            std::filesystem::is_symlink(alias_stat_recovery_dir / "alias") &&
+            std::filesystem::is_directory(alias_stat_target) &&
+            !std::filesystem::exists(alias_stat_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(alias_stat_recovery_dir / ".kyty-rename-0.meta"),
+        "directory-qualified stat recovers a staged directory symlink");
+  Check(FileSystem::KernelStat("/savedata0/utimes-alias-stat-recovery/source/",
+                               &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelStat("/savedata0/utimes-alias-stat-recovery/missing-dir/",
+                                   &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT,
+        "trailing separator stat still rejects regular files and missing directories");
+  std::filesystem::remove_all(alias_stat_recovery_dir);
 
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
   const auto recovery_escape_target =
