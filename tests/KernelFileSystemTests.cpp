@@ -1712,6 +1712,122 @@ void TestUtimes() {
         "recovery preserves a mismatched claimed backup when the canonical name is occupied");
   std::filesystem::remove_all(claimed_blocked_dir);
 
+  const auto claimed_canonical_occupied_dir =
+      mount_root / "utimes-claimed-canonical-occupied-recovery";
+  const std::string claimed_canonical_occupied_name = ".kyty-rename-0.meta.tmp-retire-5";
+  Check(create_interrupted_rename_fixture(claimed_canonical_occupied_dir,
+                                          "restored-from-occupied-claim.dat", "staged", {},
+                                          {}, true, claimed_canonical_occupied_name),
+        "create claimed-backup with occupied canonical name fixture");
+  Common::File claimed_canonical_foreign;
+  Check(claimed_canonical_foreign.Create(claimed_canonical_occupied_dir / ".kyty-rename-0"),
+        "create foreign canonical backup entry fixture");
+  uint32_t claimed_canonical_written = 0;
+  claimed_canonical_foreign.Write("foreign", 7, &claimed_canonical_written);
+  claimed_canonical_foreign.Close();
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-claimed-canonical-occupied-recovery/"
+            "restored-from-occupied-claim.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(claimed_canonical_occupied_dir /
+                                             "restored-from-occupied-claim.dat") &&
+            std::filesystem::file_size(claimed_canonical_occupied_dir /
+                                       "restored-from-occupied-claim.dat") == 1 &&
+            !std::filesystem::exists(claimed_canonical_occupied_dir /
+                                     claimed_canonical_occupied_name) &&
+            std::filesystem::is_regular_file(claimed_canonical_occupied_dir /
+                                             ".kyty-rename-0") &&
+            std::filesystem::file_size(claimed_canonical_occupied_dir / ".kyty-rename-0") == 7 &&
+            !std::filesystem::exists(claimed_canonical_occupied_dir /
+                                     ".kyty-rename-0.meta"),
+        "recovery selects a recorded matching claim even when a foreign entry occupies the "
+        "canonical backup name");
+  std::filesystem::remove_all(claimed_canonical_occupied_dir);
+
+  const auto claimed_canonical_installed_dir =
+      mount_root / "utimes-claimed-canonical-installed";
+  const std::string claimed_canonical_installed_name = ".kyty-rename-0.meta.tmp-retire-8";
+  Check(create_interrupted_rename_fixture(claimed_canonical_installed_dir,
+                                          "retired-from-occupied-claim.dat", "installed", {},
+                                          {}, true, claimed_canonical_installed_name),
+        "create installed claimed-backup with occupied canonical name fixture");
+  {
+    Common::File foreign_canonical;
+    Check(foreign_canonical.Create(claimed_canonical_installed_dir / ".kyty-rename-0"),
+          "create installed foreign canonical backup entry fixture");
+    uint32_t written = 0;
+    foreign_canonical.Write("foreign", 7, &written);
+    foreign_canonical.Close();
+  }
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-claimed-canonical-installed/"
+            "retired-from-occupied-claim.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(claimed_canonical_installed_dir /
+                                     claimed_canonical_installed_name) &&
+            std::filesystem::is_regular_file(claimed_canonical_installed_dir /
+                                             ".kyty-rename-0") &&
+            std::filesystem::file_size(claimed_canonical_installed_dir /
+                                       ".kyty-rename-0") == 7 &&
+            !std::filesystem::exists(claimed_canonical_installed_dir /
+                                     ".kyty-rename-0.meta") &&
+            !std::filesystem::exists(claimed_canonical_installed_dir /
+                                     "retired-from-occupied-claim.dat"),
+        "installed recovery retires a recorded matching claim without touching a foreign "
+        "canonical backup entry");
+  std::filesystem::remove_all(claimed_canonical_installed_dir);
+
+  const auto claimed_canonical_preferred_dir =
+      mount_root / "utimes-claimed-canonical-preferred";
+  const std::string claimed_canonical_preferred_claim = ".kyty-rename-0.meta.tmp-retire-6";
+  Check(create_interrupted_rename_fixture(claimed_canonical_preferred_dir,
+                                          "restored-canonical-preference.dat", "staged"),
+        "create canonical-preferred recovery fixture");
+  {
+    Common::File foreign_claim;
+    Check(foreign_claim.Create(claimed_canonical_preferred_dir /
+                               claimed_canonical_preferred_claim),
+          "create foreign claimed backup entry fixture");
+    uint32_t foreign_claim_written = 0;
+    foreign_claim.Write("foreign", 7, &foreign_claim_written);
+    foreign_claim.Close();
+    const auto meta_path = claimed_canonical_preferred_dir / ".kyty-rename-0.meta";
+    std::ifstream meta_in(meta_path, std::ios::binary);
+    std::string   meta_contents((std::istreambuf_iterator<char>(meta_in)),
+                                std::istreambuf_iterator<char>());
+    meta_in.close();
+    const auto insert_at = meta_contents.find("destination_length=");
+    Check(!meta_contents.empty() && insert_at != std::string::npos,
+          "read canonical-preferred recovery metadata");
+    meta_contents.insert(insert_at, "backup_claim=" + claimed_canonical_preferred_claim + "\n");
+    Common::File meta_out;
+    Common::File::DeleteFile(meta_path);
+    Check(meta_out.Create(meta_path), "rewrite canonical-preferred recovery metadata");
+    uint32_t meta_written = 0;
+    meta_out.Write(meta_contents.data(), static_cast<uint32_t>(meta_contents.size()),
+                   &meta_written);
+    meta_out.Close();
+  }
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-claimed-canonical-preferred/"
+            "restored-canonical-preference.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(claimed_canonical_preferred_dir /
+                                             "restored-canonical-preference.dat") &&
+            std::filesystem::file_size(claimed_canonical_preferred_dir /
+                                       "restored-canonical-preference.dat") == 1 &&
+            !std::filesystem::exists(claimed_canonical_preferred_dir /
+                                     ".kyty-rename-0") &&
+            !std::filesystem::exists(claimed_canonical_preferred_dir /
+                                     ".kyty-rename-0.meta") &&
+            std::filesystem::is_regular_file(claimed_canonical_preferred_dir /
+                                             claimed_canonical_preferred_claim) &&
+            std::filesystem::file_size(claimed_canonical_preferred_dir /
+                                       claimed_canonical_preferred_claim) == 7,
+        "recovery prefers the canonical backup when it matches and leaves a foreign claim "
+        "entry untouched");
+  std::filesystem::remove_all(claimed_canonical_preferred_dir);
+
   const auto claim_write_failure_dir = mount_root / "utimes-claim-write-failure-recovery";
   Check(create_interrupted_rename_fixture(claim_write_failure_dir,
                                           "blocked-claim-write.dat", "staged"),
@@ -1780,6 +1896,93 @@ void TestUtimes() {
                 rolling_back_missing_backup_dir / ".kyty-rename-0.meta"),
         "rolling-back recovery retires metadata when the backup is already absent");
   std::filesystem::remove_all(rolling_back_missing_backup_dir);
+
+  const auto rolling_back_substituted_dir =
+      mount_root / "utimes-rolling-back-substituted";
+  Check(create_interrupted_rename_fixture(rolling_back_substituted_dir,
+                                          "resumed-substituted.dat", "rolling_back"),
+        "create rolling-back substituted-backup fixture");
+  std::error_code rolling_back_substituted_link_error;
+  std::filesystem::create_hard_link(rolling_back_substituted_dir / "source",
+                                    rolling_back_substituted_dir / "resumed-substituted.dat",
+                                    rolling_back_substituted_link_error);
+  std::filesystem::remove(rolling_back_substituted_dir / "source");
+  const auto rolling_back_substituted_backup = rolling_back_substituted_dir / ".kyty-rename-0";
+  const auto rolling_back_substituted_original =
+      rolling_back_substituted_dir / "original-substituted-backup";
+  std::filesystem::rename(rolling_back_substituted_backup,
+                          rolling_back_substituted_original);
+  Common::File rolling_back_substitute;
+  Check(!rolling_back_substituted_link_error &&
+            rolling_back_substitute.Create(rolling_back_substituted_backup),
+        "create rolling-back substitute backup fixture");
+  uint32_t rolling_back_substitute_written = 0;
+  rolling_back_substitute.Write("substitute", 10, &rolling_back_substitute_written);
+  rolling_back_substitute.Close();
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-rolling-back-substituted/resumed-substituted.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                rolling_back_substituted_dir / "resumed-substituted.dat") &&
+            std::filesystem::file_size(
+                rolling_back_substituted_dir / "resumed-substituted.dat") == 0 &&
+            !std::filesystem::exists(rolling_back_substituted_dir / "source") &&
+            std::filesystem::is_regular_file(rolling_back_substituted_backup) &&
+            std::filesystem::file_size(rolling_back_substituted_backup) == 10 &&
+            std::filesystem::exists(rolling_back_substituted_dir / ".kyty-rename-0.meta"),
+        "rolling-back recovery refuses a substituted backup and retains destination, backup "
+        "and metadata");
+  std::filesystem::remove_all(rolling_back_substituted_dir);
+
+  const auto rolling_back_missing_dest_substituted_dir =
+      mount_root / "utimes-rolling-back-missing-dest-substituted";
+  Check(create_interrupted_rename_fixture(rolling_back_missing_dest_substituted_dir,
+                                          "vacant-substituted.dat", "rolling_back"),
+        "create vacant rolling-back substituted-backup fixture");
+  {
+    const auto backup = rolling_back_missing_dest_substituted_dir / ".kyty-rename-0";
+    const auto original = rolling_back_missing_dest_substituted_dir / "original-vacant-backup";
+    std::filesystem::rename(backup, original);
+    Common::File substitute;
+    Check(substitute.Create(backup), "create vacant rolling-back substitute fixture");
+    uint32_t written = 0;
+    substitute.Write("substitute", 10, &written);
+    substitute.Close();
+  }
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-rolling-back-missing-dest-substituted/"
+            "vacant-substituted.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(
+                rolling_back_missing_dest_substituted_dir / "vacant-substituted.dat") &&
+            std::filesystem::is_regular_file(
+                rolling_back_missing_dest_substituted_dir / ".kyty-rename-0") &&
+            std::filesystem::file_size(
+                rolling_back_missing_dest_substituted_dir / ".kyty-rename-0") == 10 &&
+            std::filesystem::exists(
+                rolling_back_missing_dest_substituted_dir / ".kyty-rename-0.meta"),
+        "rolling-back recovery with a vacant destination does not restore a substituted "
+        "backup and retains metadata");
+  std::filesystem::remove_all(rolling_back_missing_dest_substituted_dir);
+
+  const auto rolling_back_claimed_dir = mount_root / "utimes-rolling-back-claimed";
+  const std::string rolling_back_claimed_name = ".kyty-rename-0.meta.tmp-retire-2";
+  Check(create_interrupted_rename_fixture(rolling_back_claimed_dir,
+                                          "restored-rolling-back-claim.dat", "rolling_back",
+                                          {}, {}, true, rolling_back_claimed_name),
+        "create rolling-back claimed-backup fixture");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-rolling-back-claimed/restored-rolling-back-claim.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                rolling_back_claimed_dir / "restored-rolling-back-claim.dat") &&
+            std::filesystem::file_size(
+                rolling_back_claimed_dir / "restored-rolling-back-claim.dat") == 1 &&
+            !std::filesystem::exists(rolling_back_claimed_dir / rolling_back_claimed_name) &&
+            !std::filesystem::exists(rolling_back_claimed_dir / ".kyty-rename-0.meta"),
+        "rolling-back recovery restores a recorded claimed backup when the destination is "
+        "vacant");
+  std::filesystem::remove_all(rolling_back_claimed_dir);
 
   const auto rolling_back_missing_backup_unsynced_dir =
       mount_root / "utimes-rolling-back-missing-backup-unsynced";
@@ -2961,6 +3164,21 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
   FileSystem::Mount(folder, "/app0", true);
   FileSystem::Mount(folder, "/hostapp");
 
+  {
+    FileSystem::FileStat ro_stat {};
+    Check(FileSystem::KernelStat("/app0/data.bin", &ro_stat) == OK &&
+              FileSystem::KernelStat("/app0/dir", &ro_stat) == OK &&
+              FileSystem::KernelStat("/app0/dir/", &ro_stat) == OK &&
+              FileSystem::KernelStat("/app0/dir/.", &ro_stat) == OK &&
+              FileSystem::KernelStat("/app0/data.bin/", &ro_stat) ==
+                  Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::KernelStat("/app0/data.bin/.", &ro_stat) ==
+                  Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::KernelStat("/app0/missing.bin/", &ro_stat) ==
+                  Libs::LibKernel::KERNEL_ERROR_ENOENT,
+          "read-only mount stat enforces directory qualification for trailing separators");
+  }
+
   for (const int flags : {1, 2, 0x0400}) {
     Check(FileSystem::KernelOpen("/app0/data.bin", flags, 0777) == ReadOnly &&
               FileSystem::KernelOpen("/app0/new.bin", flags, 0777) ==
@@ -3139,6 +3357,18 @@ void CheckArchiveMount(const std::filesystem::path &root) {
             path_stat.st_size == Common::File::Size(host_member) &&
             FileSystem::KernelCheckReachability(GuestMember) == OK,
         "archive path stat and reachability agree with Common::File");
+  FileSystem::FileStat archive_qualification_stat {};
+  Check(FileSystem::KernelStat("/app0/assets/subdir/data.bin/",
+                               &archive_qualification_stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelStat("/app0/assets/subdir/data.bin/.",
+                                   &archive_qualification_stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelStat("/app0/assets/subdir/",
+                                   &archive_qualification_stat) == OK &&
+            FileSystem::KernelStat("/app0/assets/subdir/.",
+                                   &archive_qualification_stat) == OK,
+        "archive member stat enforces directory qualification for trailing separators");
   const int fd = FileSystem::KernelOpen("/app0/ASSETS/subdir/DATA.BIN", 0, 0);
   Check(fd >= 3 && FileSystem::KernelFstat(fd, &descriptor_stat) == OK &&
             descriptor_stat.st_size == path_stat.st_size &&
