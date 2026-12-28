@@ -1431,6 +1431,30 @@ void TestUtimes() {
             !parse_recovery_with_claim("backup_claim=other.meta.tmp-0\n"),
         "rename recovery metadata parses legacy and valid backup claims and rejects unsafe "
         "claim names");
+#if defined(__linux__)
+  if (geteuid() != 0) {
+    const auto unreadable_scan_dir = mount_root / "utimes-unreadable-scan";
+    std::filesystem::create_directories(unreadable_scan_dir);
+    Common::File unreadable_scan_artifact;
+    const bool unreadable_scan_created =
+        unreadable_scan_artifact.Create(unreadable_scan_dir / ".kyty-rename-0");
+    unreadable_scan_artifact.Close();
+    std::error_code unreadable_scan_error;
+    std::filesystem::permissions(unreadable_scan_dir, std::filesystem::perms::none,
+                                 std::filesystem::perm_options::replace,
+                                 unreadable_scan_error);
+    const bool unreadable_scan_denied =
+        !unreadable_scan_error &&
+        has_rename_recovery_artifact(unreadable_scan_dir) == std::nullopt &&
+        has_quarantine_artifact(unreadable_scan_dir) == std::nullopt;
+    std::filesystem::permissions(unreadable_scan_dir, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace,
+                                 unreadable_scan_error);
+    std::filesystem::remove_all(unreadable_scan_dir);
+    Check(unreadable_scan_created && unreadable_scan_denied,
+          "artifact scans report failure instead of false when the directory is unreadable");
+  }
+#endif
   const auto open_recovery_dir = mount_root / "utimes-open-recovery";
   Check(create_interrupted_rename_fixture(open_recovery_dir, "restored-by-open.dat"),
         "create open recovery fixture");
