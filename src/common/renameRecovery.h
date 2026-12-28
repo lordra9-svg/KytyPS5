@@ -50,9 +50,11 @@ struct RenameRecoveryRecord {
 	std::filesystem::path source_path;
 	RenameRecoveryState   state                 = RenameRecoveryState::Staged;
 	bool                  source_identity_known = false;
+	bool                  backup_identity_known = false;
 	bool                  has_transaction       = false;
 	uint64_t              transaction_id        = 0;
 	sys_file_identity_t   source_identity {};
+	sys_file_identity_t   backup_identity {};
 };
 
 inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
@@ -102,6 +104,16 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 			}
 		} else if (line.starts_with("source_inode=")) {
 			if (!parse_u64(line.substr(13), record.source_identity.inode)) {
+				return {};
+			}
+		} else if (line.starts_with("backup_identity=")) {
+			record.backup_identity_known = line.substr(16) == "1";
+		} else if (line.starts_with("backup_device=")) {
+			if (!parse_u64(line.substr(14), record.backup_identity.device)) {
+				return {};
+			}
+		} else if (line.starts_with("backup_inode=")) {
+			if (!parse_u64(line.substr(13), record.backup_identity.inode)) {
 				return {};
 			}
 		} else if (line.starts_with("destination_length=")) {

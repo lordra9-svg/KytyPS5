@@ -1313,7 +1313,8 @@ void TestUtimes() {
       [&](const std::filesystem::path& directory, const std::string& destination_name,
           const std::string& state = "staged",
           const std::filesystem::path& backup_link_target = {},
-          const std::filesystem::path& recorded_source_path = {}) {
+          const std::filesystem::path& recorded_source_path = {},
+          bool record_backup_identity = false) {
         std::filesystem::create_directories(directory);
         const auto backup_path = directory / ".kyty-rename-0";
         const auto source_path = directory / "source";
@@ -1340,15 +1341,23 @@ void TestUtimes() {
         source_file.Close();
         sys_file_identity_t source_identity {};
         const bool source_known = SysFileGetEntryIdentity(source_path, source_identity);
+        sys_file_identity_t backup_identity {};
+        const bool backup_known =
+            record_backup_identity && SysFileGetEntryIdentity(backup_path, backup_identity);
         const std::string source_string = Common::PathToString(
             recorded_source_path.empty() ? source_path : recorded_source_path);
-        const std::string meta =
-            "kyty-rename-v2\nstate=" + state + "\nsource_identity=" +
-            std::string(source_known ? "1" : "0") + "\nsource_device=" +
-            std::to_string(source_identity.device) + "\nsource_inode=" +
-            std::to_string(source_identity.inode) + "\ndestination_length=" +
-            std::to_string(destination_name.size()) + "\nsource_length=" +
-            std::to_string(source_string.size()) + "\n" + destination_name + source_string;
+        std::string meta = "kyty-rename-v2\nstate=" + state + "\nsource_identity=" +
+                           std::string(source_known ? "1" : "0") + "\nsource_device=" +
+                           std::to_string(source_identity.device) + "\nsource_inode=" +
+                           std::to_string(source_identity.inode) + "\n";
+        if (record_backup_identity) {
+          meta += "backup_identity=" + std::string(backup_known ? "1" : "0") +
+                  "\nbackup_device=" + std::to_string(backup_identity.device) +
+                  "\nbackup_inode=" + std::to_string(backup_identity.inode) + "\n";
+        }
+        meta += "destination_length=" + std::to_string(destination_name.size()) +
+                "\nsource_length=" + std::to_string(source_string.size()) + "\n" +
+                destination_name + source_string;
         meta_file.Write(meta.data(), static_cast<uint32_t>(meta.size()), &written);
         meta_file.Close();
         return true;
@@ -1494,6 +1503,53 @@ void TestUtimes() {
         "installing recovery leaves a mismatched successor destination untouched and retains "
         "backup and metadata");
   std::filesystem::remove_all(installing_successor_recovery_dir);
+
+  const auto backup_mismatch_recovery_dir = mount_root / "utimes-backup-mismatch-recovery";
+  Check(create_interrupted_rename_fixture(backup_mismatch_recovery_dir,
+                                          "restored-backup-mismatch.dat", "installing", {},
+                                          {}, true),
+        "create recorded-backup-identity mismatch recovery fixture");
+  const auto backup_mismatch_path = backup_mismatch_recovery_dir / ".kyty-rename-0";
+  const auto backup_mismatch_meta = backup_mismatch_recovery_dir / ".kyty-rename-0.meta";
+  Check(std::filesystem::remove(backup_mismatch_path),
+        "remove original backup before substitute creation");
+  Common::File backup_mismatch_file;
+  Check(backup_mismatch_file.Create(backup_mismatch_path),
+        "create substitute backup fixture");
+  uint32_t backup_mismatch_written = 0;
+  backup_mismatch_file.Write("substitute", 10, &backup_mismatch_written);
+  backup_mismatch_file.Close();
+  sys_file_identity_t backup_mismatch_identity {};
+  const bool backup_mismatch_identity_known =
+      SysFileGetEntryIdentity(backup_mismatch_path, backup_mismatch_identity);
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-backup-mismatch-recovery/restored-backup-mismatch.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            backup_mismatch_identity_known &&
+            std::filesystem::is_regular_file(backup_mismatch_path) &&
+            std::filesystem::file_size(backup_mismatch_path) == 10 &&
+            !std::filesystem::exists(backup_mismatch_recovery_dir /
+                                     "restored-backup-mismatch.dat") &&
+            std::filesystem::exists(backup_mismatch_meta),
+        "recovery retains a substituted backup when its identity differs from the record");
+  std::filesystem::remove_all(backup_mismatch_recovery_dir);
+
+  const auto backup_match_recovery_dir = mount_root / "utimes-backup-match-recovery";
+  Check(create_interrupted_rename_fixture(backup_match_recovery_dir,
+                                          "restored-backup-match.dat", "installing", {},
+                                          {}, true),
+        "create recorded-backup-identity match recovery fixture");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-backup-match-recovery/restored-backup-match.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(backup_match_recovery_dir /
+                                             "restored-backup-match.dat") &&
+            std::filesystem::file_size(backup_match_recovery_dir /
+                                       "restored-backup-match.dat") == 1 &&
+            !std::filesystem::exists(backup_match_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(backup_match_recovery_dir / ".kyty-rename-0.meta"),
+        "recovery restores the backup when its recorded identity matches");
+  std::filesystem::remove_all(backup_match_recovery_dir);
 
   const auto rolling_back_recovery_dir = mount_root / "utimes-rolling-back-recovery";
   Check(create_interrupted_rename_fixture(rolling_back_recovery_dir,

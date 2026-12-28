@@ -552,6 +552,8 @@ static std::string SerializeRenameRecoveryMetadata(std::string_view destination_
                                                    RenameRecoveryState state,
                                                    bool source_identity_known,
                                                    const sys_file_identity_t& source_identity,
+                                                   bool backup_identity_known,
+                                                   const sys_file_identity_t& backup_identity,
                                                    uint64_t transaction_id) {
 	std::string out(kRenameBackupMagic);
 	switch (state) {
@@ -565,6 +567,9 @@ static std::string SerializeRenameRecoveryMetadata(std::string_view destination_
 	out += source_identity_known ? "source_identity=1\n" : "source_identity=0\n";
 	out += "source_device=" + std::to_string(source_identity.device) + "\n";
 	out += "source_inode=" + std::to_string(source_identity.inode) + "\n";
+	out += backup_identity_known ? "backup_identity=1\n" : "backup_identity=0\n";
+	out += "backup_device=" + std::to_string(backup_identity.device) + "\n";
+	out += "backup_inode=" + std::to_string(backup_identity.inode) + "\n";
 	out += "destination_length=" + std::to_string(destination_name.size()) + "\n";
 	out += "source_length=" + std::to_string(source_path.size()) + "\n";
 	out.append(destination_name);
@@ -740,6 +745,15 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		       destination_identity.device == record->source_identity.device &&
 		       destination_identity.inode == record->source_identity.inode;
 	};
+	const auto backup_matches_record = [&]() {
+		if (!record->backup_identity_known) {
+			return true;
+		}
+		sys_file_identity_t backup_identity {};
+		return SysFileGetEntryIdentity(backup_path, backup_identity) &&
+		       backup_identity.device == record->backup_identity.device &&
+		       backup_identity.inode == record->backup_identity.inode;
+	};
 	const bool dest_exists = PathEntryExists(destination);
 	const bool forward_state =
 	    record->state == RenameRecoveryState::Committed ||
@@ -755,6 +769,11 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		return;
 	}
 	const auto remove_backup_and_meta = [&]() {
+		if (!backup_matches_record()) {
+			// Another writer replaced the backup entry; leave the substitute and record in
+			// place for authorized or manual handling instead of retiring them.
+			return;
+		}
 		// Confirm both parent directories are durable before retiring the backup so a later
 		// replay never sees an unconfirmed cross-directory forward move without a restore point.
 		if (!forward_cleanup_allowed()) {
@@ -780,6 +799,9 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		return;
 	}
 	if (record->state == RenameRecoveryState::RollingBack) {
+		if (!backup_matches_record()) {
+			return;
+		}
 		if (!dest_exists) {
 			if (Common::File::RenameFileNoReplace(backup_path, destination) &&
 			    sync_recovery_directories()) {
@@ -810,6 +832,9 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		return;
 	}
 	if (record->state == RenameRecoveryState::Installing) {
+		if (!backup_matches_record()) {
+			return;
+		}
 		if (dest_exists) {
 			if (destination_matches_source()) {
 				remove_backup_and_meta();
@@ -830,6 +855,9 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		if (destination_matches_source()) {
 			remove_backup_and_meta();
 		}
+		return;
+	}
+	if (!backup_matches_record()) {
 		return;
 	}
 	// The destination is absent, so restore the staged backup even if an authorized host-side
@@ -2707,7 +2735,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		const std::string meta_contents = SerializeRenameRecoveryMetadata(
 		    Common::PathToString(real_to.filename()), source_path_string,
 		    RenameRecoveryState::Staged, source_identity_known, source_identity,
-		    transaction_id);
+		    destination_identity_known, destination_identity, transaction_id);
 		if (!ParseRenameRecoveryMetadata(meta_contents).has_value() ||
 		    !WriteRenameRecoveryMetadata(backup_meta, meta_contents, *dir_sync.to)) {
 			return KERNEL_ERROR_EIO;
@@ -2779,7 +2807,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		const std::string installing_meta = SerializeRenameRecoveryMetadata(
 		    Common::PathToString(real_to.filename()), source_path_string,
 		    RenameRecoveryState::Installing, source_identity_known, source_identity,
-		    transaction_id);
+		    destination_identity_known, destination_identity, transaction_id);
 		if (!ParseRenameRecoveryMetadata(installing_meta).has_value() ||
 		    !WriteRenameRecoveryMetadata(backup_meta, installing_meta, *dir_sync.to)) {
 			if (Common::File::RenameFileNoReplace(backup, real_to) &&
@@ -2861,7 +2889,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		const std::string installed_meta = SerializeRenameRecoveryMetadata(
 		    Common::PathToString(real_to.filename()), source_path_string,
 		    RenameRecoveryState::Installed, source_identity_known, source_identity,
-		    transaction_id);
+		    destination_identity_known, destination_identity, transaction_id);
 		if (!ParseRenameRecoveryMetadata(installed_meta).has_value() ||
 		    !WriteRenameRecoveryMetadata(backup_meta, installed_meta, *dir_sync.to)) {
 			// The rename is already applied; the installing record still lets reconciliation
@@ -2906,7 +2934,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				const std::string rollback_meta = SerializeRenameRecoveryMetadata(
 				    Common::PathToString(real_to.filename()), source_path_string,
 				    RenameRecoveryState::RollingBack, source_identity_known, source_identity,
-				    transaction_id);
+				    destination_identity_known, destination_identity, transaction_id);
 				rollback_ready =
 				    ParseRenameRecoveryMetadata(rollback_meta).has_value() &&
 				    WriteRenameRecoveryMetadata(backup_meta, rollback_meta, *dir_sync.to);
@@ -2953,7 +2981,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		const std::string committed_meta = SerializeRenameRecoveryMetadata(
 		    Common::PathToString(real_to.filename()), source_path_string,
 		    RenameRecoveryState::Committed, source_identity_known, source_identity,
-		    transaction_id);
+		    destination_identity_known, destination_identity, transaction_id);
 		// The namespace move and installed record are already durable; if the committed marker
 		// cannot be published, reconciliation finishes cleanup from the installed record.
 		if (ParseRenameRecoveryMetadata(committed_meta).has_value() &&
