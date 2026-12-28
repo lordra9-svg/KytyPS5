@@ -98,12 +98,17 @@ public:
 	    bool allow_missing_directory = false, std::filesystem::path* mount_root = nullptr,
 	    bool follow_final_symlink = true, uint64_t* mount_id = nullptr,
 	    std::shared_ptr<Common::ArchiveReader>* archive_reader = nullptr);
+	// True only when the most specific (longest mount.dir) mount containing path, across
+	// every mount including read-only and archive mounts, is writable and non-archive.
 	[[nodiscard]] bool IsRecoveryPathWritable(const std::filesystem::path& path);
-	// Longest writable non-archive mount root lexically containing path, or empty.
+	// Most specific (longest mount.dir) writable non-archive mount root containing path, or
+	// empty when the governing mount is read-only, archive-backed or absent.
 	[[nodiscard]] std::filesystem::path FindWritableMountRoot(
 	    const std::filesystem::path& path);
-	// For a guest path inside a writable non-archive mount, return the mount root and the
-	// deepest existing host directory along the guest path (never outside that mount).
+	// For a guest path whose governing (longest matching point, across every mount including
+	// read-only and archive mounts) guest mount is writable and non-archive, return the mount
+	// root and the deepest existing host directory along the guest path (never outside that
+	// mount). Returns false when the governing mount is read-only, archive-backed or absent.
 	[[nodiscard]] bool FindWritableMountForGuestPath(std::string_view mounted_name,
 	                                                 std::filesystem::path& mount_root,
 	                                                 std::filesystem::path& existing_dir);
@@ -765,33 +770,6 @@ static bool PinnedEntryStillAtPath(const PinnedRenameEntry&   pinned,
 	       entry_identity.inode == expected_identity.inode;
 }
 
-// Move an unrelated entry that occupies a destination aside under a fresh hidden name
-// without replacing or deleting it. Keeps foreign data preserved and hidden from guests.
-static void QuarantineForeignEntry(const std::filesystem::path& path,
-                                   std::string_view             claim_base_name) {
-	const auto directory = path.parent_path();
-	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
-		const auto quarantine = directory / (std::string(claim_base_name) +
-		                                     ".meta.tmp-quarantine-" + RenameRandomSuffix() +
-		                                     "-" + std::to_string(attempt));
-		if (PathEntryExists(quarantine)) {
-			continue;
-		}
-		if (Common::File::RenameFileNoReplace(path, quarantine)) {
-			LOGF("\tRenameRecovery: moved unrelated entry %s to hidden quarantine %s\n",
-			     Common::PathToString(path).c_str(),
-			     Common::PathToString(quarantine).c_str());
-			return;
-		}
-		if (PathEntryExists(quarantine)) {
-			continue;
-		}
-		break;
-	}
-	LOGF("\tRenameRecovery: unable to quarantine unrelated entry %s\n",
-	     Common::PathToString(path).c_str());
-}
-
 // Move a backup entry to a fresh hidden name in the same directory without replacing any
 // existing entry, then verify that the moved entry still owns the recorded backup identity.
 // The chosen hidden name is durably recorded in the recovery metadata before the move so a
@@ -893,13 +871,15 @@ static void RestoreClaimedBackupName(const std::filesystem::path& claimed_path,
 }
 
 // Move a verified claimed entry to destination without replacing an existing entry and check
-// the resulting destination identity. A foreign entry that appears at the destination is moved
-// aside to hidden quarantine (never deleted) and reported as failure.
+// the resulting destination identity. Distinguish an identity query failure from a confirmed
+// mismatch: a failed query does not prove another writer replaced the entry, so nothing is
+// hidden or deleted and the owned entry is preserved at the recorded claim name when possible.
+// A confirmed mismatch belongs to another writer; that foreign destination is left in place
+// (never hidden, deleted or overwritten) and the metadata stays for a later authorized replay.
 static bool MovePinnedEntryNoReplace(const std::filesystem::path& claimed_path,
                                      const std::filesystem::path& destination,
                                      const sys_file_identity_t&   expected_identity,
-                                     const PinnedRenameEntry&     pinned,
-                                     std::string_view             claim_base_name) {
+                                     const PinnedRenameEntry&     pinned) {
 	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
 		LOGF("\tRenameRecovery: claimed backup %s changed before restore\n",
 		     Common::PathToString(claimed_path).c_str());
@@ -911,16 +891,35 @@ static bool MovePinnedEntryNoReplace(const std::filesystem::path& claimed_path,
 		return false;
 	}
 	sys_file_identity_t destination_identity {};
-	if (SysFileGetEntryIdentity(destination, destination_identity) &&
-	    destination_identity.device == expected_identity.device &&
+	const bool          destination_known =
+	    SysFileGetEntryIdentity(destination, destination_identity);
+	if (!destination_known) {
+		// An unconfirmed destination does not prove a foreign substitute: the moved entry may
+		// still be ours. Never quarantine or delete it; return the owned entry to its recorded
+		// claim name so the recovery record keeps referring to a recoverable location. If that
+		// move fails (for example a foreign entry now occupies the claim), leave the destination
+		// in place and retain the metadata.
+		LOGF("\tRenameRecovery: restored destination %s identity unconfirmed; restoring "
+		     "claim name\n",
+		     Common::PathToString(destination).c_str());
+		if (PathEntryExists(claimed_path) ||
+		    !Common::File::RenameFileNoReplace(destination, claimed_path)) {
+			LOGF("\tRenameRecovery: cannot restore claim name %s; leaving destination in "
+			     "place with metadata retained\n",
+			     Common::PathToString(claimed_path).c_str());
+		}
+		return false;
+	}
+	if (destination_identity.device == expected_identity.device &&
 	    destination_identity.inode == expected_identity.inode) {
 		return true;
 	}
-	// The destination no longer holds the entry just moved there: another writer replaced it.
-	// Never expose or delete unrelated data; move it to hidden quarantine and retain metadata.
-	LOGF("\tRenameRecovery: restored destination %s identity mismatch\n",
+	// The destination holds a different entry: another writer's legitimate successor. Leave
+	// it untouched and retain the recovery metadata so the state stays discoverable and
+	// replayable; never move, hide or delete the other writer's entry.
+	LOGF("\tRenameRecovery: destination %s holds a foreign successor; leaving it in place "
+	     "and retaining metadata\n",
 	     Common::PathToString(destination).c_str());
-	QuarantineForeignEntry(destination, claim_base_name);
 	return false;
 }
 
@@ -971,7 +970,7 @@ static bool RetireOwnedBackup(const std::filesystem::path& backup_path,
 
 // Restore a backup into a vacant destination only after confirming that the pinned claimed
 // entry still owns the recorded identity. Failures put the entry back at backup_path when
-// possible; a foreign destination entry is quarantined instead of exposed.
+// possible and retain the recovery metadata; a foreign destination entry is left in place.
 static bool RestoreOwnedBackup(const std::filesystem::path& backup_path,
                                const std::filesystem::path& destination,
                                const sys_file_identity_t&   expected_identity,
@@ -981,9 +980,7 @@ static bool RestoreOwnedBackup(const std::filesystem::path& backup_path,
 	if (isolate_backup(claimed_path, pinned) != RenameBackupClaimResult::Claimed) {
 		return false;
 	}
-	const auto base_name = Common::PathToString(backup_path.filename());
-	if (!MovePinnedEntryNoReplace(claimed_path, destination, expected_identity, pinned,
-	                              base_name)) {
+	if (!MovePinnedEntryNoReplace(claimed_path, destination, expected_identity, pinned)) {
 		if (PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
 			RestoreClaimedBackupName(claimed_path, backup_path, pinned, expected_identity);
 		}
@@ -1296,7 +1293,7 @@ static void ReconcileRenameRecoveryFileInternal(
 			}
 		}
 		if (!MovePinnedEntryNoReplace(claimed_backup, destination, record->backup_identity,
-		                              pinned_backup, backup_name)) {
+		                              pinned_backup)) {
 			if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
 			                           record->backup_identity)) {
 				RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
@@ -1409,9 +1406,12 @@ static bool SameHostPath(const std::filesystem::path& a, const std::filesystem::
 
 // Reconcile pending ancestor directories of a host path inside its writable mount (mount root
 // down to the parent) so a staged directory symlink that temporarily hid a descendant is
-// restored before the descendant is resolved again. Never scans outside mount_root.
-static void ReconcileRenameBackupAncestorsLocked(const std::filesystem::path& path,
-                                                 const std::filesystem::path& mount_root) {
+// restored before the descendant is resolved again. Never scans outside mount_root. Directories
+// already reconciled in this pass (recorded in visited) are skipped so shared ancestors are
+// enumerated only once.
+static void ReconcileRenameBackupAncestorsLocked(
+    const std::filesystem::path& path, const std::filesystem::path& mount_root,
+    std::vector<std::filesystem::path>* visited) {
 	if (path.empty() || mount_root.empty() || g_mount_points == nullptr) {
 		return;
 	}
@@ -1434,9 +1434,18 @@ static void ReconcileRenameBackupAncestorsLocked(const std::filesystem::path& pa
 	}
 	std::reverse(directories.begin(), directories.end());
 	for (const auto& directory: directories) {
+		if (visited != nullptr &&
+		    std::ranges::any_of(*visited, [&directory](const auto& seen) {
+			    return SameHostPath(seen, directory);
+		    })) {
+			continue;
+		}
 		std::error_code error;
 		if (!std::filesystem::is_directory(directory, error) || error) {
 			continue;
+		}
+		if (visited != nullptr) {
+			visited->push_back(directory);
 		}
 		ReconcileRenameBackups(directory);
 	}
@@ -1451,12 +1460,14 @@ static void ReconcileRenameBackupsForPath(const std::filesystem::path& path) {
 	if (mount_root.empty()) {
 		return;
 	}
-	ReconcileRenameBackupAncestorsLocked(path, mount_root);
+	ReconcileRenameBackupAncestorsLocked(path, mount_root, nullptr);
 }
 
-// True when an unresolved recovery record in directory still affects target (its destination
-// name, its source path, or a source inside a directory being moved). Mutations of such a
-// target are refused so the record's evidence is not lost.
+// True when an unresolved recovery record still affects target (its destination entry, its
+// source path, or a source inside a directory being moved). Mutations of such a target are
+// refused so the record's evidence is not lost. The destination is resolved against the
+// directory owning the record's metadata, not the directory being scanned: a source-directory
+// pointer can append a record whose destination lives in another directory.
 static bool UnresolvedRecoveryAffectsTarget(
     const std::vector<UnresolvedRenameRecovery>& unresolved,
     const std::filesystem::path&                 directory, const std::filesystem::path& target) {
@@ -1469,10 +1480,13 @@ static bool UnresolvedRecoveryAffectsTarget(
 			// The record's target could not be read; treat the whole directory as affected.
 			return true;
 		}
-		if (!record.destination_name.empty() &&
-		    SameHostPath(StripTrailingSeparators(directory / record.destination_name),
-		                 normalized_target)) {
-			return true;
+		if (!record.destination_name.empty()) {
+			const auto record_directory =
+			    record.meta_path.empty() ? directory : record.meta_path.parent_path();
+			if (SameHostPath(StripTrailingSeparators(record_directory / record.destination_name),
+			                 normalized_target)) {
+				return true;
+			}
 		}
 		if (!record.source_path.empty() &&
 		    (SameHostPath(record.source_path, normalized_target) ||
@@ -1509,9 +1523,23 @@ static void ReconcileRenameBackupsForGuestPath(std::string_view mounted_name,
 		// writable mount), and nothing outside the selected mount is ever scanned.
 		return;
 	}
-	ReconcileRenameBackupAncestorsLocked(existing_dir, mount_root);
+	// On a failed resolution the guest path can name a directory itself whose staged directory
+	// symlink record lives there (for example ".../alias/."), which the ancestor walk never
+	// reaches because it starts at path.parent_path(). Scan the resolved directory only in that
+	// fallback: a successful lookup must not enumerate the resolved directory itself, or every
+	// stat/open would update its access time. Both scans stay within the selected mount root
+	// and shared ancestors are enumerated once per pass through the visited set.
+	std::vector<std::filesystem::path> reconciled;
+	if (resolved_host.empty() && IsHostPathLexicallyWithin(existing_dir, mount_root)) {
+		std::error_code existing_error;
+		if (std::filesystem::is_directory(existing_dir, existing_error) && !existing_error) {
+			reconciled.push_back(existing_dir);
+			ReconcileRenameBackups(existing_dir);
+		}
+	}
+	ReconcileRenameBackupAncestorsLocked(existing_dir, mount_root, &reconciled);
 	if (!resolved_host.empty() && IsHostPathLexicallyWithin(resolved_host, mount_root)) {
-		ReconcileRenameBackupAncestorsLocked(resolved_host, mount_root);
+		ReconcileRenameBackupAncestorsLocked(resolved_host, mount_root, &reconciled);
 	}
 }
 
@@ -2017,9 +2045,6 @@ std::filesystem::path MountPoints::FindWritableMountRoot(
 	Common::LockGuard lock(m_mutex);
 	const MountPair*  best = nullptr;
 	for (const auto& mount: m_mount_pairs) {
-		if (Common::IsArchivePath(mount.dir) || mount.read_only) {
-			continue;
-		}
 		if (!IsHostPathLexicallyWithin(path, mount.dir)) {
 			continue;
 		}
@@ -2029,7 +2054,12 @@ std::filesystem::path MountPoints::FindWritableMountRoot(
 			best = &mount;
 		}
 	}
-	return best != nullptr ? best->dir : std::filesystem::path {};
+	if (best == nullptr || Common::IsArchivePath(best->dir) || best->read_only) {
+		// The most specific mount containing path governs it. A writable outer mount never
+		// authorizes recovery beneath a read-only or archive-backed nested mount.
+		return {};
+	}
+	return best->dir;
 }
 
 bool MountPoints::FindWritableMountForGuestPath(std::string_view mounted_name,
@@ -2057,10 +2087,10 @@ bool MountPoints::FindWritableMountForGuestPath(std::string_view mounted_name,
 	Common::LockGuard lock(m_mutex);
 	const MountPair*  best = nullptr;
 	size_t            best_components = 0;
+	// Select the governing guest mount across every mount, including read-only and
+	// archive-backed registrations. Filtering those out first would let a writable outer
+	// mount authorize recovery beneath a read-only or archive nested mount.
 	for (const auto& mount: m_mount_pairs) {
-		if (Common::IsArchivePath(mount.dir) || mount.read_only) {
-			continue;
-		}
 		std::vector<std::string_view> point_components;
 		for (size_t pos = 0; pos < static_cast<size_t>(mount.point.size());) {
 			while (pos < mount.point.size() && mount.point[pos] == '/') {
@@ -2092,11 +2122,12 @@ bool MountPoints::FindWritableMountForGuestPath(std::string_view mounted_name,
 			best_components = point_components.size();
 		}
 	}
-	if (best == nullptr) {
+	if (best == nullptr || Common::IsArchivePath(best->dir) || best->read_only) {
 		return false;
 	}
 	const auto root = StripTrailingSeparators(best->dir);
-	if (root.empty() || !std::filesystem::is_directory(root)) {
+	std::error_code root_error;
+	if (root.empty() || !std::filesystem::is_directory(root, root_error) || root_error) {
 		return false;
 	}
 	auto current = root;
@@ -2114,8 +2145,10 @@ bool MountPoints::FindWritableMountForGuestPath(std::string_view mounted_name,
 		}
 		if (std::filesystem::is_symlink(status)) {
 			const auto canonical = ResolveCanonicalHostPath(candidate);
+			std::error_code canonical_error;
 			if (canonical.empty() || !IsHostPathWithinMount(canonical, root) ||
-			    !std::filesystem::is_directory(canonical)) {
+			    !std::filesystem::is_directory(canonical, canonical_error) ||
+			    canonical_error) {
 				break;
 			}
 			current = canonical;
@@ -2134,9 +2167,31 @@ bool MountPoints::FindWritableMountForGuestPath(std::string_view mounted_name,
 
 bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
 	Common::LockGuard lock(m_mutex);
+	size_t best_size = 0;
+	bool   found     = false;
 	for (const auto& mount: m_mount_pairs) {
-		if (!Common::IsArchivePath(mount.dir) && !mount.read_only &&
-		    IsHostPathWithinMount(path, mount.dir)) {
+		if (!IsHostPathWithinMount(path, mount.dir)) {
+			continue;
+		}
+		const auto size = StripTrailingSeparators(mount.dir).native().size();
+		if (!found || size > best_size) {
+			found     = true;
+			best_size = size;
+		}
+	}
+	if (!found) {
+		return false;
+	}
+	// Only the governing (most specific) mount decides: a writable outer mount never
+	// authorizes recovery beneath a read-only or archive-backed nested mount. Equal-length
+	// mounts of the same backing directory (for example a writable alias of a read-only
+	// folder) remain writable for host-path replay; guest-path replay still selects one mount.
+	for (const auto& mount: m_mount_pairs) {
+		if (!IsHostPathWithinMount(path, mount.dir) ||
+		    StripTrailingSeparators(mount.dir).native().size() != best_size) {
+			continue;
+		}
+		if (!Common::IsArchivePath(mount.dir) && !mount.read_only) {
 			return true;
 		}
 	}
@@ -3768,7 +3823,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 						                      pinned_backup) == RenameBackupClaimResult::Claimed) {
 							if (MovePinnedEntryNoReplace(claimed_backup, real_to,
 							                             destination_identity,
-							                             pinned_backup, claim_base_name)) {
+							                             pinned_backup)) {
 								restored = true;
 							} else {
 								// A concurrent successor took the destination; leave the

@@ -1385,6 +1385,17 @@ void TestUtimes() {
     }
     return false;
   };
+  const auto has_quarantine_artifact = [](const std::filesystem::path& directory) {
+    std::error_code error;
+    for (std::filesystem::directory_iterator entry(directory, error), end;
+         !error && entry != end; entry.increment(error)) {
+      if (Common::PathToString(entry->path().filename())
+              .find(".meta.tmp-quarantine-") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
   const auto parse_recovery_with_claim = [](const std::string& claim_line) {
     const std::string metadata = "kyty-rename-v2\nstate=staged\n" + claim_line +
                                  "destination_length=1\nsource_length=1\nds";
@@ -1533,13 +1544,24 @@ void TestUtimes() {
   uint32_t installing_successor_written = 0;
   installing_successor_file.Write("successor", 9, &installing_successor_written);
   installing_successor_file.Close();
+  sys_file_identity_t installing_successor_identity {};
+  const bool installing_successor_identity_known =
+      SysFileGetEntryIdentity(installing_successor_destination,
+                              installing_successor_identity);
   std::filesystem::remove(installing_successor_recovery_dir / "source");
+  sys_file_identity_t installing_successor_after {};
   Check(FileSystem::KernelStat(
             "/savedata0/utimes-installing-successor-recovery/"
             "successor-installing.dat",
             &recovered_stat) == OK &&
             std::filesystem::is_regular_file(installing_successor_destination) &&
             std::filesystem::file_size(installing_successor_destination) == 9 &&
+            SysFileGetEntryIdentity(installing_successor_destination,
+                                    installing_successor_after) &&
+            installing_successor_identity_known &&
+            installing_successor_after.device == installing_successor_identity.device &&
+            installing_successor_after.inode == installing_successor_identity.inode &&
+            !has_quarantine_artifact(installing_successor_recovery_dir) &&
             !std::filesystem::exists(installing_successor_recovery_dir / "source") &&
             std::filesystem::is_regular_file(
                 installing_successor_recovery_dir / ".kyty-rename-0") &&
@@ -1547,6 +1569,17 @@ void TestUtimes() {
                 installing_successor_recovery_dir / ".kyty-rename-0.meta"),
         "installing recovery leaves a mismatched successor destination untouched and retains "
         "backup and metadata");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-installing-successor-recovery/"
+            "successor-installing.dat",
+            &recovered_stat) == OK &&
+            !has_quarantine_artifact(installing_successor_recovery_dir) &&
+            std::filesystem::is_regular_file(installing_successor_destination) &&
+            std::filesystem::file_size(installing_successor_destination) == 9 &&
+            std::filesystem::exists(
+                installing_successor_recovery_dir / ".kyty-rename-0.meta"),
+        "repeated recovery still leaves the foreign successor in place without creating a "
+        "hidden quarantine entry");
   std::filesystem::remove_all(installing_successor_recovery_dir);
 
   const auto backup_mismatch_recovery_dir = mount_root / "utimes-backup-mismatch-recovery";
@@ -2399,6 +2432,27 @@ void TestUtimes() {
             !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0") &&
             !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta"),
         "truncate reconciles a pending-ancestor directory symlink and reports EISDIR");
+  Check(reset_alias_pending_fixture() &&
+            [&]() {
+              const int dot_fd = FileSystem::KernelOpen(
+                  "/savedata0/utimes-alias-pending-recovery/alias/.", 0, 0);
+              const bool opened = dot_fd >= 3 && FileSystem::KernelClose(dot_fd) == OK;
+              return opened && std::filesystem::is_symlink(alias_pending_dir / "alias") &&
+                     std::filesystem::is_directory(alias_pending_target) &&
+                     !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0") &&
+                     !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta");
+            }(),
+        "open of a terminal dot reconciles a staged directory symlink recorded in the resolved "
+        "directory");
+  Check([&]() {
+    std::error_code reset_error;
+    std::filesystem::remove_all(alias_pending_dir, reset_error);
+    std::filesystem::create_directories(alias_pending_dir);
+    const int missing_fd = FileSystem::KernelOpen(
+        "/savedata0/utimes-alias-pending-recovery/alias/.", 0, 0);
+    return missing_fd == Libs::LibKernel::KERNEL_ERROR_ENOENT;
+  }(),
+        "open of a terminal dot without a recovery record still reports ENOENT");
   std::filesystem::remove_all(alias_pending_dir);
 
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
@@ -2460,6 +2514,143 @@ void TestUtimes() {
         "recovery restores a symlink without following it outside the mount");
   std::filesystem::remove_all(recovery_escape_dir);
   std::filesystem::remove(recovery_escape_target, escape_error);
+
+  // A source-directory pointer in A can reference (and append an unresolved record for) a
+  // destination in B. Mutations of an unrelated file named like that destination in A must
+  // still proceed, while mutations of the actual destination in B stay blocked.
+  {
+    const auto pointer_a = mount_root / "utimes-pointer-a";
+    const auto pointer_b = mount_root / "utimes-pointer-b";
+    Check(create_interrupted_rename_fixture(pointer_b, "save", "installing"),
+          "create pointer target recovery fixture");
+    const auto pointer_b_meta = pointer_b / ".kyty-rename-0.meta";
+    {
+      Common::File meta_read;
+      std::string contents;
+      const bool opened = meta_read.Open(pointer_b_meta, Common::File::Mode::Read);
+      uint32_t bytes = 0;
+      if (opened) {
+        const auto size = meta_read.Size();
+        contents.assign(static_cast<size_t>(size), '\0');
+        meta_read.Read(contents.data(), static_cast<uint32_t>(size), &bytes);
+        meta_read.Close();
+      }
+      const auto magic_end = contents.find('\n');
+      Check(opened && bytes == contents.size() && magic_end != std::string::npos,
+            "read pointer target recovery metadata");
+      if (magic_end != std::string::npos) {
+        contents.insert(magic_end + 1, "transaction=424242\n");
+        Common::File meta_write;
+        uint32_t written = 0;
+        const bool created = meta_write.Create(pointer_b_meta);
+        if (created) {
+          meta_write.Write(contents.data(), static_cast<uint32_t>(contents.size()),
+                           &written);
+          meta_write.Close();
+        }
+        Check(created && written == contents.size(),
+              "record transaction id in pointer target metadata");
+      }
+    }
+    {
+      Common::File pointer_b_destination;
+      Check(pointer_b_destination.Create(pointer_b / "save"),
+            "create foreign pointer target destination fixture");
+      uint32_t written = 0;
+      pointer_b_destination.Write("successor", 9, &written);
+      pointer_b_destination.Close();
+    }
+    std::filesystem::remove(pointer_b / "source");
+    std::filesystem::create_directories(pointer_a);
+    const auto pointer_meta = pointer_a / ".kyty-rename-src-0.meta";
+    {
+      const std::string pointer_contents =
+          "kyty-rename-pointer-v1\n424242\n" + Common::PathToString(pointer_b_meta);
+      Common::File pointer_file;
+      uint32_t written = 0;
+      const bool created = pointer_file.Create(pointer_meta);
+      if (created) {
+        pointer_file.Write(pointer_contents.data(),
+                           static_cast<uint32_t>(pointer_contents.size()), &written);
+        pointer_file.Close();
+      }
+      Check(created && written == pointer_contents.size(),
+            "create source-directory pointer fixture");
+    }
+    {
+      Common::File pointer_a_save;
+      Check(pointer_a_save.Create(pointer_a / "save"),
+            "create unrelated same-named file in pointer directory");
+      uint32_t written = 0;
+      pointer_a_save.Write("unrelated", 9, &written);
+      pointer_a_save.Close();
+    }
+    const auto pointer_b_backup = pointer_b / ".kyty-rename-0";
+    Check(FileSystem::KernelUnlink("/savedata0/utimes-pointer-a/save") == OK &&
+              !std::filesystem::exists(pointer_a / "save") &&
+              std::filesystem::exists(pointer_meta) &&
+              std::filesystem::is_regular_file(pointer_b / "save") &&
+              std::filesystem::file_size(pointer_b / "save") == 9 &&
+              std::filesystem::is_regular_file(pointer_b_backup) &&
+              std::filesystem::exists(pointer_b_meta) &&
+              !has_quarantine_artifact(pointer_b),
+          "unresolved pointer destination in another directory does not block an unrelated "
+          "target with the same name");
+    Check(FileSystem::KernelUnlink("/savedata0/utimes-pointer-b/save") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+              FileSystem::KernelRename("/savedata0/utimes-pointer-b/save",
+                                       "/savedata0/utimes-pointer-b/moved") ==
+                  Libs::LibKernel::KERNEL_ERROR_EIO &&
+              std::filesystem::is_regular_file(pointer_b / "save") &&
+              std::filesystem::file_size(pointer_b / "save") == 9 &&
+              !std::filesystem::exists(pointer_b / "moved") &&
+              std::filesystem::is_regular_file(pointer_b_backup) &&
+              std::filesystem::exists(pointer_b_meta) &&
+              std::filesystem::exists(pointer_meta) &&
+              !has_quarantine_artifact(pointer_b),
+          "unresolved pointer destination still blocks mutations of its own target directory");
+    std::filesystem::remove_all(pointer_a);
+    std::filesystem::remove_all(pointer_b);
+  }
+
+  // A writable outer mount must not authorize recovery inside a nested read-only mount: the
+  // governing (most specific) guest mount is the read-only one, so a failed lookup leaves the
+  // staged record, backup and metadata untouched instead of replaying them.
+  {
+    const auto nested_outer = mount_root / "utimes-nested-readonly-outer";
+    const auto nested_dir = nested_outer / "nested";
+    std::filesystem::create_directories(nested_dir / "child");
+    Check(create_interrupted_rename_fixture(nested_dir, "nested-restored.dat", "staged"),
+          "create nested read-only mount recovery fixture");
+    Check(create_interrupted_rename_fixture(nested_outer / "outer-control",
+                                             "restored-outer.dat", "staged"),
+          "create outer writable mount control recovery fixture");
+    FileSystem::Mount(nested_outer, "/utimesouter");
+    FileSystem::Mount(nested_dir, "/utimesouter/nested", true);
+    // A failed lookup beneath the nested read-only mount finds nested/child as the deepest
+    // existing directory, so the ancestor walk would enumerate the nested directory itself if
+    // the writable outer mount were selected instead of the governing read-only mount.
+    Check(FileSystem::KernelCheckReachability("/utimesouter/nested/child/missing/.") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::KernelOpen("/utimesouter/nested/nested-restored.dat", 0, 0) ==
+                  Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              std::filesystem::is_regular_file(nested_dir / ".kyty-rename-0") &&
+              std::filesystem::exists(nested_dir / ".kyty-rename-0.meta") &&
+              !std::filesystem::exists(nested_dir / "nested-restored.dat") &&
+              std::filesystem::is_regular_file(nested_dir / "source"),
+          "nested read-only mount blocks recovery of a staged record in its host directory");
+    Check(FileSystem::KernelStat("/utimesouter/outer-control/restored-outer.dat",
+                                 &recovered_stat) == OK &&
+              std::filesystem::is_regular_file(nested_outer / "outer-control" /
+                                               "restored-outer.dat") &&
+              !std::filesystem::exists(nested_outer / "outer-control" / ".kyty-rename-0") &&
+              !std::filesystem::exists(nested_outer / "outer-control" /
+                                       ".kyty-rename-0.meta"),
+          "writable outer mount still reconciles its own recovery records");
+    FileSystem::Umount("/utimesouter/nested");
+    FileSystem::Umount("/utimesouter");
+    std::filesystem::remove_all(nested_outer);
+  }
 
   const auto unlink_alias = mount_root / "utimes-unlink-alias";
   std::filesystem::create_symlink(mutation_target, unlink_alias, link_error);

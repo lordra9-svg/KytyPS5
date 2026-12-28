@@ -133,11 +133,28 @@ sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name) {
 }
 
 sys_file_t* SysFileOpenNoFollow(const std::filesystem::path& path) {
-	// O_PATH pins the directory entry itself and permits opening regular files, symbolic links
-	// and directories without following a final symlink. It cannot be wrapped by fdopen, so
-	// the descriptor is kept directly and only handle identity/close operations use it.
-	const int fd =
-	    open(get_internal_name(path).c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	// Pin the directory entry itself without following a final symbolic link or requiring read
+	// permission. The descriptor cannot be wrapped by fdopen, so it is kept directly and only
+	// handle identity/close operations use it.
+	const auto name = get_internal_name(path);
+#if defined(__linux__)
+	// O_PATH opens the directory entry itself and permits regular files, symbolic links and
+	// directories without following a final symlink or needing read permission.
+	const int fd = open(name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+#elif defined(__APPLE__)
+	// macOS has no O_PATH. O_EVTONLY opens the entry for monitoring without requiring read
+	// permission; O_SYMLINK opens the final symbolic link itself instead of its target. A
+	// non-throwing lstat decides which one is needed. This branch is not validated on the
+	// Linux build host.
+	struct stat link_info {};
+	const bool  is_link = lstat(name.c_str(), &link_info) == 0 && S_ISLNK(link_info.st_mode);
+	const int   flags   = is_link ? (O_SYMLINK | O_CLOEXEC) : (O_EVTONLY | O_NOFOLLOW | O_CLOEXEC);
+	const int   fd      = open(name.c_str(), flags);
+#else
+	// Unsupported host without O_PATH or O_EVTONLY: refuse to follow a final symbolic link and
+	// require read permission as a conservative fallback.
+	const int fd = open(name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+#endif
 	if (fd < 0) {
 		return nullptr;
 	}
