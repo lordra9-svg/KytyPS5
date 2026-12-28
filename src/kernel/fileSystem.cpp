@@ -677,6 +677,115 @@ static void HideRenameRecoveryEntries(const std::filesystem::path&         direc
 	});
 }
 
+enum class RenameBackupClaimResult { Claimed, Mismatch, Failed };
+
+// Move a backup entry to a fresh hidden name in the same directory without replacing any
+// existing entry, then verify that the moved entry still owns the recorded backup identity.
+// On mismatch, failure, or an unconfirmed identity the entry is put back at backup_path when
+// possible so the recovery record keeps referring to the same namespace entry.
+static RenameBackupClaimResult ClaimRenameBackup(const std::filesystem::path& backup_path,
+                                                 bool                         backup_identity_known,
+                                                 const sys_file_identity_t& expected_identity,
+                                                 std::filesystem::path&      claimed_path) {
+	claimed_path.clear();
+	const auto directory   = backup_path.parent_path();
+	const auto backup_name = Common::PathToString(backup_path.filename());
+	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
+		const auto candidate =
+		    directory / (backup_name + ".meta.tmp-retire-" + std::to_string(attempt));
+		if (PathEntryExists(candidate)) {
+			continue;
+		}
+		if (!Common::File::RenameFileNoReplace(backup_path, candidate)) {
+			if (PathEntryExists(candidate) && PathEntryExists(backup_path)) {
+				continue;
+			}
+			LOGF("\tRenameRecovery: failed to isolate backup %s\n",
+			     Common::PathToString(backup_path).c_str());
+			return RenameBackupClaimResult::Failed;
+		}
+		claimed_path = candidate;
+		break;
+	}
+	if (claimed_path.empty()) {
+		LOGF("\tRenameRecovery: no available hidden name for backup %s\n",
+		     Common::PathToString(backup_path).c_str());
+		return RenameBackupClaimResult::Failed;
+	}
+	sys_file_identity_t moved_identity {};
+	const bool          moved_known = SysFileGetEntryIdentity(claimed_path, moved_identity);
+	const bool          identity_matches =
+	    backup_identity_known && moved_known &&
+	    moved_identity.device == expected_identity.device &&
+	    moved_identity.inode == expected_identity.inode;
+	if (identity_matches) {
+		return RenameBackupClaimResult::Claimed;
+	}
+	if (!backup_identity_known || !moved_known) {
+		LOGF("\tRenameRecovery: backup identity for %s is unconfirmed; restoring name\n",
+		     Common::PathToString(backup_path).c_str());
+	} else {
+		LOGF("\tRenameRecovery: backup %s identity changed; restoring name\n",
+		     Common::PathToString(backup_path).c_str());
+	}
+	if (Common::File::RenameFileNoReplace(claimed_path, backup_path)) {
+		claimed_path.clear();
+	} else {
+		LOGF("\tRenameRecovery: failed to restore backup name; left %s hidden\n",
+		     Common::PathToString(claimed_path).c_str());
+	}
+	return RenameBackupClaimResult::Mismatch;
+}
+
+static void RestoreClaimedBackupName(const std::filesystem::path& claimed_path,
+                                     const std::filesystem::path& backup_path) {
+	if (!Common::File::RenameFileNoReplace(claimed_path, backup_path)) {
+		LOGF("\tRenameRecovery: failed to restore backup name; left %s hidden\n",
+		     Common::PathToString(claimed_path).c_str());
+	}
+}
+
+// Delete a backup only after isolating it under a hidden name and confirming that the moved
+// entry still matches the recorded identity. A substituted or unconfirmed entry is restored to
+// backup_path and preserved.
+static bool RetireOwnedBackup(const std::filesystem::path& backup_path,
+                              bool                         backup_identity_known,
+                              const sys_file_identity_t&   expected_identity) {
+	std::filesystem::path claimed_path;
+	if (ClaimRenameBackup(backup_path, backup_identity_known, expected_identity,
+	                      claimed_path) != RenameBackupClaimResult::Claimed) {
+		return false;
+	}
+	std::error_code remove_error;
+	if (std::filesystem::remove(claimed_path, remove_error)) {
+		return true;
+	}
+	LOGF("\tRenameRecovery: failed to remove retired backup %s\n",
+	     Common::PathToString(backup_path).c_str());
+	RestoreClaimedBackupName(claimed_path, backup_path);
+	return false;
+}
+
+// Restore a backup into a vacant destination only after confirming that the isolated entry
+// still owns the recorded identity. Failures put the entry back at backup_path when possible.
+static bool RestoreOwnedBackup(const std::filesystem::path& backup_path,
+                               const std::filesystem::path& destination,
+                               bool                         backup_identity_known,
+                               const sys_file_identity_t&   expected_identity) {
+	std::filesystem::path claimed_path;
+	if (ClaimRenameBackup(backup_path, backup_identity_known, expected_identity,
+	                      claimed_path) != RenameBackupClaimResult::Claimed) {
+		return false;
+	}
+	if (!Common::File::RenameFileNoReplace(claimed_path, destination)) {
+		LOGF("\tRenameRecovery: failed to restore backup to %s\n",
+		     Common::PathToString(destination).c_str());
+		RestoreClaimedBackupName(claimed_path, backup_path);
+		return false;
+	}
+	return true;
+}
+
 static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, int depth) {
 	const auto directory = meta_path.parent_path();
 	if (g_mount_points == nullptr || !g_mount_points->IsRecoveryPathWritable(directory)) {
@@ -747,7 +856,9 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	};
 	const auto backup_matches_record = [&]() {
 		if (!record->backup_identity_known) {
-			return true;
+			// A record without a confirmed backup identity cannot prove ownership of the
+			// current backup name; leave both the backup and metadata untouched.
+			return false;
 		}
 		sys_file_identity_t backup_identity {};
 		return SysFileGetEntryIdentity(backup_path, backup_identity) &&
@@ -760,9 +871,13 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	    record->state == RenameRecoveryState::Installed ||
 	    (dest_exists && destination_matches_source());
 	if (!PathEntryExists(backup_path)) {
-		if (cross_directory && forward_state &&
-		    (!forward_cleanup_allowed() || !sync_recovery_directories())) {
-			return;
+		const bool rolling_back          = record->state == RenameRecoveryState::RollingBack;
+		const bool check_forward_source  = cross_directory && forward_state;
+		if (rolling_back || check_forward_source) {
+			if ((check_forward_source && !forward_cleanup_allowed()) ||
+			    !sync_recovery_directories()) {
+				return;
+			}
 		}
 		std::error_code remove_error;
 		std::filesystem::remove(meta_path, remove_error);
@@ -770,8 +885,8 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	}
 	const auto remove_backup_and_meta = [&]() {
 		if (!backup_matches_record()) {
-			// Another writer replaced the backup entry; leave the substitute and record in
-			// place for authorized or manual handling instead of retiring them.
+			// Another writer replaced the backup entry (or the record has no confirmed backup
+			// identity); leave the backup and record in place instead of retiring them.
 			return;
 		}
 		// Confirm both parent directories are durable before retiring the backup so a later
@@ -782,13 +897,14 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		if (!sync_recovery_directories()) {
 			return;
 		}
-		std::error_code remove_error;
-		if (!std::filesystem::remove(backup_path, remove_error)) {
+		if (!RetireOwnedBackup(backup_path, record->backup_identity_known,
+		                       record->backup_identity)) {
 			return;
 		}
 		if (!SyncRenameDirectory(directory)) {
 			return;
 		}
+		std::error_code remove_error;
 		std::filesystem::remove(meta_path, remove_error);
 	};
 	if (record->state == RenameRecoveryState::Committed ||
@@ -803,7 +919,8 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 			return;
 		}
 		if (!dest_exists) {
-			if (Common::File::RenameFileNoReplace(backup_path, destination) &&
+			if (RestoreOwnedBackup(backup_path, destination, record->backup_identity_known,
+			                       record->backup_identity) &&
 			    sync_recovery_directories()) {
 				std::error_code remove_error;
 				std::filesystem::remove(meta_path, remove_error);
@@ -821,11 +938,21 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 			// authorized replay.
 			return;
 		}
-		if (!Common::File::RenameFileNoReplace(destination, record->source_path)) {
+		std::filesystem::path claimed_backup;
+		if (ClaimRenameBackup(backup_path, record->backup_identity_known,
+		                      record->backup_identity, claimed_backup) !=
+		    RenameBackupClaimResult::Claimed) {
 			return;
 		}
-		if (Common::File::RenameFileNoReplace(backup_path, destination) &&
-		    sync_recovery_directories()) {
+		if (!Common::File::RenameFileNoReplace(destination, record->source_path)) {
+			RestoreClaimedBackupName(claimed_backup, backup_path);
+			return;
+		}
+		if (!Common::File::RenameFileNoReplace(claimed_backup, destination)) {
+			RestoreClaimedBackupName(claimed_backup, backup_path);
+			return;
+		}
+		if (sync_recovery_directories()) {
 			std::error_code remove_error;
 			std::filesystem::remove(meta_path, remove_error);
 		}
@@ -844,7 +971,8 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		// Installing means the source move was never confirmed. Restore the old destination
 		// backup even when the source is also absent, instead of leaving the old destination
 		// hidden with no owner to restore it.
-		if (Common::File::RenameFileNoReplace(backup_path, destination) &&
+		if (RestoreOwnedBackup(backup_path, destination, record->backup_identity_known,
+		                       record->backup_identity) &&
 		    SyncRenameDirectory(directory)) {
 			std::error_code remove_error;
 			std::filesystem::remove(meta_path, remove_error);
@@ -863,7 +991,8 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	// The destination is absent, so restore the staged backup even if an authorized host-side
 	// operation moved or removed the source before replay. Otherwise the previous destination
 	// would remain hidden indefinitely.
-	if (Common::File::RenameFileNoReplace(backup_path, destination) &&
+	if (RestoreOwnedBackup(backup_path, destination, record->backup_identity_known,
+	                       record->backup_identity) &&
 	    SyncRenameDirectory(directory)) {
 		std::error_code remove_error;
 		std::filesystem::remove(meta_path, remove_error);
@@ -2986,14 +3115,17 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		// cannot be published, reconciliation finishes cleanup from the installed record.
 		if (ParseRenameRecoveryMetadata(committed_meta).has_value() &&
 		    WriteRenameRecoveryMetadata(backup_meta, committed_meta, *dir_sync.to)) {
-			std::error_code remove_error;
-			if (std::filesystem::remove(backup, remove_error)) {
+			if (RetireOwnedBackup(backup, destination_identity_known, destination_identity)) {
+				std::error_code remove_error;
 				std::filesystem::remove(backup_meta, remove_error);
 				if (pointer_created) {
 					std::filesystem::remove(backup_pointer, remove_error);
 				}
 			} else {
-				LOGF("\tKernelRename: failed to remove backup %s\n",
+				// The rename already succeeded. Keep any substituted or unconfirmed backup and
+				// its committed recovery metadata/pointer for later authorized handling.
+				LOGF("\tKernelRename: retaining backup %s and recovery record after cleanup "
+				     "failure\n",
 				     Common::PathToString(backup).c_str());
 			}
 		} else {

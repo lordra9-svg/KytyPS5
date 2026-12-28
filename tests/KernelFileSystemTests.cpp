@@ -1273,11 +1273,17 @@ void TestUtimes() {
   sys_file_identity_t recovery_source_identity {};
   const bool recovery_source_known =
       SysFileGetEntryIdentity(recovery_source, recovery_source_identity);
+  sys_file_identity_t recovery_backup_identity {};
+  const bool recovery_backup_known =
+      SysFileGetEntryIdentity(interrupted_backup, recovery_backup_identity);
   const std::string recovery_meta =
       "kyty-rename-v2\nstate=staged\nsource_identity=" +
       std::string(recovery_source_known ? "1" : "0") + "\nsource_device=" +
       std::to_string(recovery_source_identity.device) + "\nsource_inode=" +
-      std::to_string(recovery_source_identity.inode) + "\ndestination_length=" +
+      std::to_string(recovery_source_identity.inode) + "\nbackup_identity=" +
+      std::string(recovery_backup_known ? "1" : "0") + "\nbackup_device=" +
+      std::to_string(recovery_backup_identity.device) + "\nbackup_inode=" +
+      std::to_string(recovery_backup_identity.inode) + "\ndestination_length=" +
       std::to_string(recovery_destination_name.size()) + "\nsource_length=" +
       std::to_string(recovery_source_string.size()) + "\n" + recovery_destination_name +
       recovery_source_string;
@@ -1314,7 +1320,7 @@ void TestUtimes() {
           const std::string& state = "staged",
           const std::filesystem::path& backup_link_target = {},
           const std::filesystem::path& recorded_source_path = {},
-          bool record_backup_identity = false) {
+          bool record_backup_identity = true) {
         std::filesystem::create_directories(directory);
         const auto backup_path = directory / ".kyty-rename-0";
         const auto source_path = directory / "source";
@@ -1510,22 +1516,34 @@ void TestUtimes() {
                                           {}, true),
         "create recorded-backup-identity mismatch recovery fixture");
   const auto backup_mismatch_path = backup_mismatch_recovery_dir / ".kyty-rename-0";
+  const auto backup_mismatch_original =
+      backup_mismatch_recovery_dir / "original-backup";
   const auto backup_mismatch_meta = backup_mismatch_recovery_dir / ".kyty-rename-0.meta";
-  Check(std::filesystem::remove(backup_mismatch_path),
-        "remove original backup before substitute creation");
+  std::error_code backup_mismatch_move_error;
+  std::filesystem::rename(backup_mismatch_path, backup_mismatch_original,
+                          backup_mismatch_move_error);
+  Check(!backup_mismatch_move_error,
+        "move original backup aside before substitute creation");
   Common::File backup_mismatch_file;
   Check(backup_mismatch_file.Create(backup_mismatch_path),
         "create substitute backup fixture");
   uint32_t backup_mismatch_written = 0;
   backup_mismatch_file.Write("substitute", 10, &backup_mismatch_written);
   backup_mismatch_file.Close();
+  sys_file_identity_t backup_mismatch_original_identity {};
   sys_file_identity_t backup_mismatch_identity {};
-  const bool backup_mismatch_identity_known =
+  const bool backup_mismatch_identities_known =
+      SysFileGetEntryIdentity(backup_mismatch_original,
+                              backup_mismatch_original_identity) &&
       SysFileGetEntryIdentity(backup_mismatch_path, backup_mismatch_identity);
+  Check(backup_mismatch_identities_known &&
+            (backup_mismatch_original_identity.device != backup_mismatch_identity.device ||
+             backup_mismatch_original_identity.inode != backup_mismatch_identity.inode),
+        "substitute backup has a distinct identity from the original backup");
   Check(FileSystem::KernelStat(
             "/savedata0/utimes-backup-mismatch-recovery/restored-backup-mismatch.dat",
             &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
-            backup_mismatch_identity_known &&
+            backup_mismatch_identities_known &&
             std::filesystem::is_regular_file(backup_mismatch_path) &&
             std::filesystem::file_size(backup_mismatch_path) == 10 &&
             !std::filesystem::exists(backup_mismatch_recovery_dir /
@@ -1551,6 +1569,25 @@ void TestUtimes() {
         "recovery restores the backup when its recorded identity matches");
   std::filesystem::remove_all(backup_match_recovery_dir);
 
+  const auto unknown_identity_recovery_dir =
+      mount_root / "utimes-unknown-backup-identity-recovery";
+  Check(create_interrupted_rename_fixture(unknown_identity_recovery_dir,
+                                          "retained-unknown-backup.dat", "staged", {}, {},
+                                          false),
+        "create unknown-backup-identity recovery fixture");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-unknown-backup-identity-recovery/"
+            "retained-unknown-backup.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::is_regular_file(
+                unknown_identity_recovery_dir / ".kyty-rename-0") &&
+            std::filesystem::exists(
+                unknown_identity_recovery_dir / ".kyty-rename-0.meta") &&
+            !std::filesystem::exists(
+                unknown_identity_recovery_dir / "retained-unknown-backup.dat"),
+        "recovery leaves a backup with unknown identity and its metadata untouched");
+  std::filesystem::remove_all(unknown_identity_recovery_dir);
+
   const auto rolling_back_recovery_dir = mount_root / "utimes-rolling-back-recovery";
   Check(create_interrupted_rename_fixture(rolling_back_recovery_dir,
                                           "resumed-rolling-back.dat", "rolling_back"),
@@ -1574,6 +1611,48 @@ void TestUtimes() {
             !std::filesystem::exists(rolling_back_recovery_dir / ".kyty-rename-0.meta"),
         "rolling-back recovery resumes rollback and restores the old destination");
   std::filesystem::remove_all(rolling_back_recovery_dir);
+
+  const auto rolling_back_missing_backup_dir =
+      mount_root / "utimes-rolling-back-missing-backup";
+  Check(create_interrupted_rename_fixture(rolling_back_missing_backup_dir,
+                                          "retained-rolling-back.dat", "rolling_back"),
+        "create rolling-back missing-backup recovery fixture");
+  Check(std::filesystem::remove(rolling_back_missing_backup_dir / ".kyty-rename-0"),
+        "remove rolling-back backup before replay");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-rolling-back-missing-backup/retained-rolling-back.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(rolling_back_missing_backup_dir /
+                                     "retained-rolling-back.dat") &&
+            !std::filesystem::exists(rolling_back_missing_backup_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(
+                rolling_back_missing_backup_dir / ".kyty-rename-0.meta"),
+        "rolling-back recovery retires metadata when the backup is already absent");
+  std::filesystem::remove_all(rolling_back_missing_backup_dir);
+
+  const auto rolling_back_missing_backup_unsynced_dir =
+      mount_root / "utimes-rolling-back-missing-backup-unsynced";
+  const auto rolling_back_missing_backup_unsynced_source =
+      mount_root / "utimes-rolling-back-missing-backup-source-missing" / "source";
+  Check(create_interrupted_rename_fixture(rolling_back_missing_backup_unsynced_dir,
+                                          "retained-unsynced-rolling-back.dat",
+                                          "rolling_back", {},
+                                          rolling_back_missing_backup_unsynced_source),
+        "create unsynced rolling-back missing-backup recovery fixture");
+  Check(std::filesystem::remove(rolling_back_missing_backup_unsynced_dir /
+                                ".kyty-rename-0"),
+        "remove unsynced rolling-back backup before replay");
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-rolling-back-missing-backup-unsynced/"
+            "retained-unsynced-rolling-back.dat",
+            &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(rolling_back_missing_backup_unsynced_dir /
+                                     "retained-unsynced-rolling-back.dat") &&
+            std::filesystem::exists(
+                rolling_back_missing_backup_unsynced_dir / ".kyty-rename-0.meta"),
+        "rolling-back recovery retains metadata when recovery directories cannot be "
+        "synchronized");
+  std::filesystem::remove_all(rolling_back_missing_backup_unsynced_dir);
 
   const auto unauthorized_rolling_back_dir =
       mount_root / "utimes-unauthorized-rolling-back";
@@ -1634,13 +1713,19 @@ void TestUtimes() {
   sys_file_identity_t cross_dir_identity {};
   const bool cross_dir_identity_known =
       SysFileGetEntryIdentity(cross_dir_source, cross_dir_identity);
+  sys_file_identity_t cross_dir_backup_identity {};
+  const bool cross_dir_backup_identity_known =
+      SysFileGetEntryIdentity(cross_dir_backup, cross_dir_backup_identity);
   const std::string cross_dir_destination_name = "restored-cross-dir.dat";
   const std::string cross_dir_source_string = Common::PathToString(cross_dir_source);
   const std::string cross_dir_meta_contents =
       "kyty-rename-v2\nstate=rolling_back\nsource_identity=" +
       std::string(cross_dir_identity_known ? "1" : "0") + "\nsource_device=" +
       std::to_string(cross_dir_identity.device) + "\nsource_inode=" +
-      std::to_string(cross_dir_identity.inode) + "\ndestination_length=" +
+      std::to_string(cross_dir_identity.inode) + "\nbackup_identity=" +
+      std::string(cross_dir_backup_identity_known ? "1" : "0") + "\nbackup_device=" +
+      std::to_string(cross_dir_backup_identity.device) + "\nbackup_inode=" +
+      std::to_string(cross_dir_backup_identity.inode) + "\ndestination_length=" +
       std::to_string(cross_dir_destination_name.size()) + "\nsource_length=" +
       std::to_string(cross_dir_source_string.size()) + "\n" +
       cross_dir_destination_name + cross_dir_source_string;
@@ -1811,13 +1896,19 @@ void TestUtimes() {
   sys_file_identity_t escape_source_identity {};
   const bool escape_source_known =
       SysFileGetEntryIdentity(escape_source, escape_source_identity);
+  sys_file_identity_t escape_backup_identity {};
+  const bool escape_backup_identity_known =
+      SysFileGetEntryIdentity(escape_backup, escape_backup_identity);
   const std::string escape_destination = "restored-escape-link";
   const std::string escape_source_string = Common::PathToString(escape_source);
   const std::string escape_meta_contents =
       "kyty-rename-v2\nstate=staged\nsource_identity=" +
       std::string(escape_source_known ? "1" : "0") + "\nsource_device=" +
       std::to_string(escape_source_identity.device) + "\nsource_inode=" +
-      std::to_string(escape_source_identity.inode) + "\ndestination_length=" +
+      std::to_string(escape_source_identity.inode) + "\nbackup_identity=" +
+      std::string(escape_backup_identity_known ? "1" : "0") + "\nbackup_device=" +
+      std::to_string(escape_backup_identity.device) + "\nbackup_inode=" +
+      std::to_string(escape_backup_identity.inode) + "\ndestination_length=" +
       std::to_string(escape_destination.size()) + "\nsource_length=" +
       std::to_string(escape_source_string.size()) + "\n" + escape_destination +
       escape_source_string;
@@ -2670,12 +2761,17 @@ static bool CreateRenameRecoveryFixture(const std::filesystem::path &directory,
   source_file.Close();
   sys_file_identity_t identity {};
   const bool known = SysFileGetEntryIdentity(source, identity);
+  sys_file_identity_t backup_identity {};
+  const bool backup_known = SysFileGetEntryIdentity(backup, backup_identity);
   const std::string source_string = Common::PathToString(source);
   const std::string meta_contents =
       "kyty-rename-v2\nstate=" + state + "\nsource_identity=" +
       std::string(known ? "1" : "0") + "\nsource_device=" +
       std::to_string(identity.device) + "\nsource_inode=" +
-      std::to_string(identity.inode) + "\ndestination_length=" +
+      std::to_string(identity.inode) + "\nbackup_identity=" +
+      std::string(backup_known ? "1" : "0") + "\nbackup_device=" +
+      std::to_string(backup_identity.device) + "\nbackup_inode=" +
+      std::to_string(backup_identity.inode) + "\ndestination_length=" +
       std::to_string(destination_name.size()) + "\nsource_length=" +
       std::to_string(source_string.size()) + "\n" + destination_name + source_string;
   meta_file.Write(meta_contents.data(), static_cast<uint32_t>(meta_contents.size()), &written);
@@ -2756,11 +2852,17 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
   sys_file_identity_t overlap_source_identity {};
   const bool overlap_source_known =
       SysFileGetEntryIdentity(overlap_source, overlap_source_identity);
+  sys_file_identity_t overlap_backup_identity {};
+  const bool overlap_backup_identity_known =
+      SysFileGetEntryIdentity(overlap_backup, overlap_backup_identity);
   const std::string overlap_meta_contents =
       "kyty-rename-v2\nstate=staged\nsource_identity=" +
       std::string(overlap_source_known ? "1" : "0") + "\nsource_device=" +
       std::to_string(overlap_source_identity.device) + "\nsource_inode=" +
-      std::to_string(overlap_source_identity.inode) + "\ndestination_length=" +
+      std::to_string(overlap_source_identity.inode) + "\nbackup_identity=" +
+      std::string(overlap_backup_identity_known ? "1" : "0") + "\nbackup_device=" +
+      std::to_string(overlap_backup_identity.device) + "\nbackup_inode=" +
+      std::to_string(overlap_backup_identity.inode) + "\ndestination_length=" +
       std::to_string(overlap_destination_name.size()) + "\nsource_length=" +
       std::to_string(overlap_source_string.size()) + "\n" + overlap_destination_name +
       overlap_source_string;

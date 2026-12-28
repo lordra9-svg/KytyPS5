@@ -97,7 +97,11 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 			}
 			record.has_transaction = true;
 		} else if (line.starts_with("source_identity=")) {
-			record.source_identity_known = line.substr(16) == "1";
+			const auto value = line.substr(16);
+			if (value != "0" && value != "1") {
+				return {};
+			}
+			record.source_identity_known = value == "1";
 		} else if (line.starts_with("source_device=")) {
 			if (!parse_u64(line.substr(14), record.source_identity.device)) {
 				return {};
@@ -107,7 +111,11 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 				return {};
 			}
 		} else if (line.starts_with("backup_identity=")) {
-			record.backup_identity_known = line.substr(16) == "1";
+			const auto value = line.substr(16);
+			if (value != "0" && value != "1") {
+				return {};
+			}
+			record.backup_identity_known = value == "1";
 		} else if (line.starts_with("backup_device=")) {
 			if (!parse_u64(line.substr(14), record.backup_identity.device)) {
 				return {};
