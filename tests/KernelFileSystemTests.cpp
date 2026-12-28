@@ -1375,6 +1375,16 @@ void TestUtimes() {
         meta_file.Close();
         return true;
       };
+  const auto has_rename_recovery_artifact = [](const std::filesystem::path& directory) {
+    std::error_code error;
+    for (std::filesystem::directory_iterator entry(directory, error), end;
+         !error && entry != end; entry.increment(error)) {
+      if (Common::IsRenameRecoveryName(Common::PathToString(entry->path().filename()))) {
+        return true;
+      }
+    }
+    return false;
+  };
   const auto parse_recovery_with_claim = [](const std::string& claim_line) {
     const std::string metadata = "kyty-rename-v2\nstate=staged\n" + claim_line +
                                  "destination_length=1\nsource_length=1\nds";
@@ -1631,7 +1641,8 @@ void TestUtimes() {
                                        "restored-from-claim.dat") == 1 &&
             !std::filesystem::exists(claimed_recovery_dir / ".kyty-rename-0") &&
             !std::filesystem::exists(claimed_recovery_dir / claimed_backup_name) &&
-            !std::filesystem::exists(claimed_recovery_dir / ".kyty-rename-0.meta"),
+            !std::filesystem::exists(claimed_recovery_dir / ".kyty-rename-0.meta") &&
+            !has_rename_recovery_artifact(claimed_recovery_dir),
         "recovery restores a backup recorded at an interrupted claim name");
   std::filesystem::remove_all(claimed_recovery_dir);
 
@@ -1645,7 +1656,8 @@ void TestUtimes() {
             &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
             !std::filesystem::exists(claimed_installed_dir / ".kyty-rename-0") &&
             !std::filesystem::exists(claimed_installed_dir / claimed_backup_name) &&
-            !std::filesystem::exists(claimed_installed_dir / ".kyty-rename-0.meta"),
+            !std::filesystem::exists(claimed_installed_dir / ".kyty-rename-0.meta") &&
+            !has_rename_recovery_artifact(claimed_installed_dir),
         "installed recovery retires a backup recorded at an interrupted claim name");
   std::filesystem::remove_all(claimed_installed_dir);
 
@@ -1854,6 +1866,80 @@ void TestUtimes() {
                                      ".kyty-rename-0.meta.tmp-retire-0"),
         "recovery does not move the backup when the claim location cannot be recorded");
   std::filesystem::remove_all(claim_write_failure_dir);
+
+  const auto unresolved_mutation_dir =
+      mount_root / "utimes-mutation-unresolved-evidence";
+  Check(create_interrupted_rename_fixture(unresolved_mutation_dir, "ink-blk.dat",
+                                          "installing"),
+        "create unresolved-evidence mutation fixture");
+  const auto unresolved_destination = unresolved_mutation_dir / "ink-blk.dat";
+  const auto unresolved_backup = unresolved_mutation_dir / ".kyty-rename-0";
+  const auto unresolved_meta = unresolved_mutation_dir / ".kyty-rename-0.meta";
+  const auto unresolved_unrelated = unresolved_mutation_dir / "unrelated.dat";
+  {
+    Common::File unrelated_file;
+    Check(unrelated_file.Create(unresolved_unrelated),
+          "create unrelated file beside unresolved-evidence record");
+    unrelated_file.Close();
+  }
+  bool unresolved_blockers_created = true;
+  for (uint32_t attempt = 0; attempt < 1024; ++attempt) {
+    Common::File blocker;
+    if (!blocker.Create(unresolved_mutation_dir /
+                        (".kyty-rename-0.meta.tmp-" + std::to_string(attempt)))) {
+      unresolved_blockers_created = false;
+      break;
+    }
+  }
+  Check(unresolved_blockers_created &&
+            FileSystem::KernelUnlink(
+                "/savedata0/utimes-mutation-unresolved-evidence/ink-blk.dat") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(unresolved_destination) &&
+            std::filesystem::is_regular_file(unresolved_backup) &&
+            std::filesystem::file_size(unresolved_backup) == 1 &&
+            std::filesystem::exists(unresolved_meta),
+        "unlink refuses a destination whose unresolved installing record cannot be "
+        "reconciled");
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-mutation-unresolved-evidence/ink-blk.dat",
+            "/savedata0/utimes-mutation-unresolved-evidence/elsewhere.dat") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            FileSystem::KernelRename(
+                "/savedata0/utimes-mutation-unresolved-evidence/unrelated.dat",
+                "/savedata0/utimes-mutation-unresolved-evidence/ink-blk.dat") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(unresolved_destination) &&
+            !std::filesystem::exists(unresolved_mutation_dir / "elsewhere.dat") &&
+            std::filesystem::is_regular_file(unresolved_unrelated) &&
+            std::filesystem::is_regular_file(unresolved_backup) &&
+            std::filesystem::exists(unresolved_meta),
+        "rename refuses to move an unresolved destination or overwrite it with another "
+        "entry");
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-mutation-unresolved-evidence/unrelated.dat",
+            "/savedata0/utimes-mutation-unresolved-evidence/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(unresolved_mutation_dir / "renamed.dat") &&
+            !std::filesystem::exists(unresolved_unrelated),
+        "rename still moves an unrelated target beside unresolved recovery evidence");
+  Check(FileSystem::KernelUnlink(
+            "/savedata0/utimes-mutation-unresolved-evidence/renamed.dat") == OK &&
+            !std::filesystem::exists(unresolved_mutation_dir / "renamed.dat"),
+        "unlink still removes an unrelated target beside unresolved recovery evidence");
+  for (uint32_t attempt = 0; attempt < 1024; ++attempt) {
+    std::filesystem::remove(unresolved_mutation_dir /
+                            (".kyty-rename-0.meta.tmp-" + std::to_string(attempt)));
+  }
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-mutation-unresolved-evidence/ink-blk.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(unresolved_destination) &&
+            std::filesystem::file_size(unresolved_destination) == 1 &&
+            !std::filesystem::exists(unresolved_backup) &&
+            !std::filesystem::exists(unresolved_meta),
+        "removing the claim blockers lets reconciliation restore the installing "
+        "destination");
+  std::filesystem::remove_all(unresolved_mutation_dir);
 
   const auto rolling_back_recovery_dir = mount_root / "utimes-rolling-back-recovery";
   Check(create_interrupted_rename_fixture(rolling_back_recovery_dir,
@@ -2245,6 +2331,75 @@ void TestUtimes() {
                                    &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT,
         "trailing separator stat still rejects regular files and missing directories");
   std::filesystem::remove_all(alias_stat_recovery_dir);
+
+  const auto alias_pending_dir = mount_root / "utimes-alias-pending-recovery";
+  const auto alias_pending_target = alias_pending_dir / "target-dir";
+  const auto alias_pending_child = alias_pending_target / "child";
+  const auto reset_alias_pending_fixture = [&]() {
+    std::error_code reset_error;
+    std::filesystem::remove_all(alias_pending_dir, reset_error);
+    std::filesystem::create_directories(alias_pending_target);
+    Common::File child_file;
+    if (!child_file.Create(alias_pending_child)) {
+      return false;
+    }
+    uint32_t child_written = 0;
+    child_file.Write("abc", 3, &child_written);
+    child_file.Close();
+    return create_interrupted_rename_fixture(alias_pending_dir, "alias", "staged",
+                                             alias_pending_target);
+  };
+  Check(reset_alias_pending_fixture(),
+        "create pending-ancestor directory symlink recovery fixture");
+  const int alias_pending_fd = FileSystem::KernelOpen(
+      "/savedata0/utimes-alias-pending-recovery/alias/child", 0, 0);
+  Check(alias_pending_fd >= 3 &&
+            std::filesystem::is_symlink(alias_pending_dir / "alias") &&
+            std::filesystem::is_directory(alias_pending_target) &&
+            std::filesystem::is_regular_file(alias_pending_child) &&
+            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta"),
+        "open reconciles a staged directory symlink recorded in a pending ancestor");
+  if (alias_pending_fd >= 3) {
+    FileSystem::KernelClose(alias_pending_fd);
+  }
+  Check(reset_alias_pending_fixture() &&
+            FileSystem::KernelCheckReachability(
+                "/savedata0/utimes-alias-pending-recovery/alias") == OK &&
+            FileSystem::KernelCheckReachability(
+                "/savedata0/utimes-alias-pending-recovery/alias/") == OK &&
+            FileSystem::KernelCheckReachability(
+                "/savedata0/utimes-alias-pending-recovery/alias/child") == OK &&
+            std::filesystem::is_symlink(alias_pending_dir / "alias") &&
+            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta"),
+        "check reachability reconciles a pending-ancestor staged directory symlink");
+  Check(reset_alias_pending_fixture() &&
+            FileSystem::KernelStat("/savedata0/utimes-alias-pending-recovery/alias",
+                                   &recovered_stat) == OK &&
+            FileSystem::KernelStat("/savedata0/utimes-alias-pending-recovery/alias/",
+                                   &recovered_stat) == OK &&
+            FileSystem::KernelStat("/savedata0/utimes-alias-pending-recovery/alias/child",
+                                   &recovered_stat) == OK &&
+            std::filesystem::is_symlink(alias_pending_dir / "alias") &&
+            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta"),
+        "stat reconciles a pending-ancestor staged directory symlink");
+  Check(reset_alias_pending_fixture() &&
+            FileSystem::KernelUtimes(
+                "/savedata0/utimes-alias-pending-recovery/alias/", nullptr) == OK &&
+            std::filesystem::is_symlink(alias_pending_dir / "alias") &&
+            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta"),
+        "utimes reconciles a pending-ancestor staged directory symlink");
+  Check(reset_alias_pending_fixture() &&
+            FileSystem::KernelTruncate(
+                "/savedata0/utimes-alias-pending-recovery/alias/", 0) ==
+                Libs::LibKernel::KERNEL_ERROR_EISDIR &&
+            std::filesystem::is_symlink(alias_pending_dir / "alias") &&
+            std::filesystem::is_directory(alias_pending_target) &&
+            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta"),
+        "truncate reconciles a pending-ancestor directory symlink and reports EISDIR");
+  std::filesystem::remove_all(alias_pending_dir);
 
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
   const auto recovery_escape_target =

@@ -12,6 +12,9 @@
 #include "common/platform/sysFileIO.h"
 #include "common/stringUtils.h"
 
+#include <cstring>
+#include <vector>
+
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_file_t {
@@ -118,6 +121,21 @@ sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name) {
 	return new sys_file_t {handle};
 }
 
+sys_file_t* SysFileOpenNoFollow(const std::filesystem::path& path) {
+	// FILE_FLAG_OPEN_REPARSE_POINT opens a symbolic link itself rather than its target;
+	// FILE_FLAG_BACKUP_SEMANTICS also opens directories.
+	// DELETE access is requested so the same pinned handle can be renamed or deleted.
+	HANDLE handle = CreateFileW(path.c_str(),
+	                            FILE_READ_ATTRIBUTES | static_cast<DWORD>(DELETE),
+	                            FILE_SHARE_POSIX, nullptr, OPEN_EXISTING,
+	                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+	                            nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return nullptr;
+	}
+	return new sys_file_t {handle};
+}
+
 void SysFileClose(sys_file_t* f) {
 	CloseHandle(f->handle);
 	delete f;
@@ -210,6 +228,30 @@ bool SysFileUnlink(sys_file_t& f, const std::filesystem::path& name) {
 	}
 
 	return SysFileDeleteFile(name);
+}
+
+bool SysFileUnlinkHandle(sys_file_t& f) {
+	FILE_DISPOSITION_INFO info {};
+	info.DeleteFile = TRUE;
+	return SetFileInformationByHandle(f.handle, FileDispositionInfo, &info, sizeof(info)) != 0;
+}
+
+bool SysFileRenameHandleNoReplace(sys_file_t& f, const std::filesystem::path& dst) {
+	if (dst.empty()) {
+		return false;
+	}
+	auto dst_wide = dst.wstring();
+	if (GetFileAttributesW(dst_wide.c_str()) != INVALID_FILE_ATTRIBUTES) {
+		return false;
+	}
+	std::vector<char> buffer(sizeof(FILE_RENAME_INFO) + (dst_wide.size() + 1) * sizeof(WCHAR));
+	auto* const       info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+	info->ReplaceIfExists  = FALSE;
+	info->RootDirectory   = nullptr;
+	info->FileNameLength  = static_cast<DWORD>(dst_wide.size() * sizeof(WCHAR));
+	std::memcpy(info->FileName, dst_wide.c_str(), (dst_wide.size() + 1) * sizeof(WCHAR));
+	return SetFileInformationByHandle(f.handle, FileRenameInfo, info,
+	                                  static_cast<DWORD>(buffer.size())) != 0;
 }
 
 bool SysFileSeek(sys_file_t& f, uint64_t offset) {

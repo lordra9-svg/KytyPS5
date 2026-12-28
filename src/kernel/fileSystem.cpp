@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -98,6 +99,14 @@ public:
 	    bool follow_final_symlink = true, uint64_t* mount_id = nullptr,
 	    std::shared_ptr<Common::ArchiveReader>* archive_reader = nullptr);
 	[[nodiscard]] bool IsRecoveryPathWritable(const std::filesystem::path& path);
+	// Longest writable non-archive mount root lexically containing path, or empty.
+	[[nodiscard]] std::filesystem::path FindWritableMountRoot(
+	    const std::filesystem::path& path);
+	// For a guest path inside a writable non-archive mount, return the mount root and the
+	// deepest existing host directory along the guest path (never outside that mount).
+	[[nodiscard]] bool FindWritableMountForGuestPath(std::string_view mounted_name,
+	                                                 std::filesystem::path& mount_root,
+	                                                 std::filesystem::path& existing_dir);
 	[[nodiscard]] bool                  IsMountPoint(const std::string& point);
 	[[nodiscard]] std::shared_ptr<Common::ArchiveReader> GetArchiveReader(
 	    const std::filesystem::path& host_path);
@@ -110,6 +119,7 @@ private:
 
 struct File {
 	Common::File                        f;
+	std::unique_ptr<sys_file_t, void (*)(sys_file_t*)> pinned {nullptr, SysFileClose};
 	std::string                         name;
 	std::filesystem::path               real_name;
 	std::atomic_bool                    opened;
@@ -664,6 +674,8 @@ static bool IsRenameRecoveryArtifactPath(const std::filesystem::path& path) {
 }
 
 static std::filesystem::path StripTrailingSeparators(std::filesystem::path path);
+static bool IsHostPathLexicallyWithin(const std::filesystem::path& path,
+                                      const std::filesystem::path& root);
 
 static bool SyncRenameDirectory(const std::filesystem::path& directory) {
 	auto* dir_sync = SysFileOpenDirSync(directory);
@@ -686,26 +698,120 @@ static void HideRenameRecoveryEntries(const std::filesystem::path&         direc
 enum class RenameBackupClaimResult { Claimed, Mismatch, Failed };
 
 using RenameClaimRecorder = std::function<bool(std::string_view claim_name)>;
-using RenameBackupIsolator =
-    std::function<RenameBackupClaimResult(std::filesystem::path& claimed_path)>;
+
+// A pinned no-follow handle to an entry in the rename recovery namespace. Terminal operations
+// verify this handle still identifies the recorded entry before acting on any name.
+struct PinnedRenameEntry {
+	sys_file_t* handle = nullptr;
+	PinnedRenameEntry() = default;
+	PinnedRenameEntry(const PinnedRenameEntry&)            = delete;
+	PinnedRenameEntry& operator=(const PinnedRenameEntry&) = delete;
+	~PinnedRenameEntry() {
+		if (handle != nullptr) {
+			SysFileClose(handle);
+		}
+	}
+	[[nodiscard]] bool Matches(const sys_file_identity_t& expected) const {
+		sys_file_identity_t pinned {};
+		return handle != nullptr && SysFileGetIdentity(*handle, pinned) &&
+		       pinned.device == expected.device && pinned.inode == expected.inode;
+	}
+};
+
+using RenameBackupIsolator = std::function<RenameBackupClaimResult(
+    std::filesystem::path& claimed_path, PinnedRenameEntry& pinned)>;
+
+static std::string RenameRandomSuffix() {
+	// Claim names must be unpredictable: a writer that can guess the hidden name after the
+	// post-move identity check could substitute the entry before a name-based terminal
+	// operation. Mix 64 bits of host entropy per candidate; the attempt counter keeps
+	// candidates distinct within the bounded retry loop.
+	std::random_device random;
+	const auto         high = static_cast<uint64_t>(random());
+	const auto         low  = static_cast<uint64_t>(random());
+	const uint64_t     value = (high << 32u) ^ low;
+	char               buffer[32] {};
+	std::snprintf(buffer, sizeof(buffer), "%016" PRIx64, value);
+	return buffer;
+}
+
+// Open a no-follow handle pinned to path and confirm it identifies expected_identity.
+static bool OpenPinnedRenameEntry(const std::filesystem::path& path,
+                                  const sys_file_identity_t&  expected_identity,
+                                  PinnedRenameEntry&          pinned) {
+	pinned.handle = SysFileOpenNoFollow(path);
+	if (pinned.handle == nullptr) {
+		return false;
+	}
+	if (!pinned.Matches(expected_identity)) {
+		SysFileClose(pinned.handle);
+		pinned.handle = nullptr;
+		return false;
+	}
+	return true;
+}
+
+// Confirm the pinned handle still owns expected_identity and the claimed name still resolves
+// to that same entry, immediately before a name-based terminal operation.
+static bool PinnedEntryStillAtPath(const PinnedRenameEntry&   pinned,
+                                   const std::filesystem::path& path,
+                                   const sys_file_identity_t&   expected_identity) {
+	if (!pinned.Matches(expected_identity)) {
+		return false;
+	}
+	sys_file_identity_t entry_identity {};
+	return SysFileGetEntryIdentity(path, entry_identity) &&
+	       entry_identity.device == expected_identity.device &&
+	       entry_identity.inode == expected_identity.inode;
+}
+
+// Move an unrelated entry that occupies a destination aside under a fresh hidden name
+// without replacing or deleting it. Keeps foreign data preserved and hidden from guests.
+static void QuarantineForeignEntry(const std::filesystem::path& path,
+                                   std::string_view             claim_base_name) {
+	const auto directory = path.parent_path();
+	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
+		const auto quarantine = directory / (std::string(claim_base_name) +
+		                                     ".meta.tmp-quarantine-" + RenameRandomSuffix() +
+		                                     "-" + std::to_string(attempt));
+		if (PathEntryExists(quarantine)) {
+			continue;
+		}
+		if (Common::File::RenameFileNoReplace(path, quarantine)) {
+			LOGF("\tRenameRecovery: moved unrelated entry %s to hidden quarantine %s\n",
+			     Common::PathToString(path).c_str(),
+			     Common::PathToString(quarantine).c_str());
+			return;
+		}
+		if (PathEntryExists(quarantine)) {
+			continue;
+		}
+		break;
+	}
+	LOGF("\tRenameRecovery: unable to quarantine unrelated entry %s\n",
+	     Common::PathToString(path).c_str());
+}
 
 // Move a backup entry to a fresh hidden name in the same directory without replacing any
 // existing entry, then verify that the moved entry still owns the recorded backup identity.
 // The chosen hidden name is durably recorded in the recovery metadata before the move so a
-// crash after the move can still find the backup. On mismatch, failure, or an unconfirmed
-// identity the entry is put back at backup_path when possible so the recovery record keeps
-// referring to the same namespace entry.
+// crash after the move can still find the backup. On success a no-follow handle pinned to the
+// claimed entry is returned so terminal operations can verify the object, not just the name.
+// On mismatch, failure, or an unconfirmed identity the entry is put back at backup_path when
+// possible so the recovery record keeps referring to the same namespace entry.
 static RenameBackupClaimResult ClaimRenameBackup(const std::filesystem::path& backup_path,
                                                  std::string_view             claim_base_name,
                                                  bool                         backup_identity_known,
                                                  const sys_file_identity_t&   expected_identity,
                                                  const RenameClaimRecorder&   record_claim,
-                                                 std::filesystem::path&       claimed_path) {
+                                                 std::filesystem::path&       claimed_path,
+                                                 PinnedRenameEntry&           pinned) {
 	claimed_path.clear();
 	const auto directory = backup_path.parent_path();
 	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
-		const auto candidate = directory / (std::string(claim_base_name) + ".meta.tmp-retire-" +
-		                                    std::to_string(attempt));
+		const auto candidate = directory /
+		                       (std::string(claim_base_name) + ".meta.tmp-retire-" +
+		                        RenameRandomSuffix() + "-" + std::to_string(attempt));
 		if (PathEntryExists(candidate)) {
 			continue;
 		}
@@ -737,7 +843,21 @@ static RenameBackupClaimResult ClaimRenameBackup(const std::filesystem::path& ba
 	    moved_identity.device == expected_identity.device &&
 	    moved_identity.inode == expected_identity.inode;
 	if (identity_matches) {
-		return RenameBackupClaimResult::Claimed;
+		if (OpenPinnedRenameEntry(claimed_path, expected_identity, pinned)) {
+			return RenameBackupClaimResult::Claimed;
+		}
+		// The moved entry matched by name but a no-follow handle could not confirm the same
+		// object; do not authorize terminal operations on it. Put it back when possible and
+		// retain the recovery metadata.
+		LOGF("\tRenameRecovery: unable to pin claimed backup %s; restoring name\n",
+		     Common::PathToString(claimed_path).c_str());
+		if (Common::File::RenameFileNoReplace(claimed_path, backup_path)) {
+			claimed_path.clear();
+		} else {
+			LOGF("\tRenameRecovery: failed to restore backup name; left %s hidden\n",
+			     Common::PathToString(claimed_path).c_str());
+		}
+		return RenameBackupClaimResult::Failed;
 	}
 	if (!backup_identity_known || !moved_known) {
 		LOGF("\tRenameRecovery: backup identity for %s is unconfirmed; restoring name\n",
@@ -755,62 +875,160 @@ static RenameBackupClaimResult ClaimRenameBackup(const std::filesystem::path& ba
 	return RenameBackupClaimResult::Mismatch;
 }
 
+// Return a claimed entry to its canonical backup name only when the pinned handle still owns
+// the recorded identity; a foreign substitute at the claimed name is left untouched.
 static void RestoreClaimedBackupName(const std::filesystem::path& claimed_path,
-                                     const std::filesystem::path& backup_path) {
+                                     const std::filesystem::path& backup_path,
+                                     const PinnedRenameEntry&     pinned,
+                                     const sys_file_identity_t&   expected_identity) {
+	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
+		LOGF("\tRenameRecovery: claimed backup %s changed; retaining it hidden\n",
+		     Common::PathToString(claimed_path).c_str());
+		return;
+	}
 	if (!Common::File::RenameFileNoReplace(claimed_path, backup_path)) {
 		LOGF("\tRenameRecovery: failed to restore backup name; left %s hidden\n",
 		     Common::PathToString(claimed_path).c_str());
 	}
 }
 
-// Delete a backup only after isolating it under a hidden name and confirming that the moved
-// entry still matches the recorded identity. A substituted or unconfirmed entry is restored to
-// backup_path and preserved.
-static bool RetireOwnedBackup(const std::filesystem::path& backup_path,
-                              const RenameBackupIsolator&  isolate_backup) {
-	std::filesystem::path claimed_path;
-	if (isolate_backup(claimed_path) != RenameBackupClaimResult::Claimed) {
-		return false;
-	}
-	std::error_code remove_error;
-	if (std::filesystem::remove(claimed_path, remove_error)) {
-		return true;
-	}
-	LOGF("\tRenameRecovery: failed to remove retired backup %s\n",
-	     Common::PathToString(claimed_path).c_str());
-	RestoreClaimedBackupName(claimed_path, backup_path);
-	return false;
-}
-
-// Restore a backup into a vacant destination only after confirming that the isolated entry
-// still owns the recorded identity. Failures put the entry back at backup_path when possible.
-static bool RestoreOwnedBackup(const std::filesystem::path& backup_path,
-                               const std::filesystem::path& destination,
-                               const RenameBackupIsolator&  isolate_backup) {
-	std::filesystem::path claimed_path;
-	if (isolate_backup(claimed_path) != RenameBackupClaimResult::Claimed) {
+// Move a verified claimed entry to destination without replacing an existing entry and check
+// the resulting destination identity. A foreign entry that appears at the destination is moved
+// aside to hidden quarantine (never deleted) and reported as failure.
+static bool MovePinnedEntryNoReplace(const std::filesystem::path& claimed_path,
+                                     const std::filesystem::path& destination,
+                                     const sys_file_identity_t&   expected_identity,
+                                     const PinnedRenameEntry&     pinned,
+                                     std::string_view             claim_base_name) {
+	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
+		LOGF("\tRenameRecovery: claimed backup %s changed before restore\n",
+		     Common::PathToString(claimed_path).c_str());
 		return false;
 	}
 	if (!Common::File::RenameFileNoReplace(claimed_path, destination)) {
 		LOGF("\tRenameRecovery: failed to restore backup to %s\n",
 		     Common::PathToString(destination).c_str());
-		RestoreClaimedBackupName(claimed_path, backup_path);
+		return false;
+	}
+	sys_file_identity_t destination_identity {};
+	if (SysFileGetEntryIdentity(destination, destination_identity) &&
+	    destination_identity.device == expected_identity.device &&
+	    destination_identity.inode == expected_identity.inode) {
+		return true;
+	}
+	// The destination no longer holds the entry just moved there: another writer replaced it.
+	// Never expose or delete unrelated data; move it to hidden quarantine and retain metadata.
+	LOGF("\tRenameRecovery: restored destination %s identity mismatch\n",
+	     Common::PathToString(destination).c_str());
+	QuarantineForeignEntry(destination, claim_base_name);
+	return false;
+}
+
+// Delete a backup only after isolating it under a pinned hidden name and confirming that the
+// handle and name still identify the recorded entry. A substituted or unconfirmed entry is
+// restored to backup_path and preserved.
+static bool RetireOwnedBackup(const std::filesystem::path& backup_path,
+                              const sys_file_identity_t&   expected_identity,
+                              const RenameBackupIsolator&  isolate_backup) {
+	std::filesystem::path claimed_path;
+	PinnedRenameEntry     pinned;
+	if (isolate_backup(claimed_path, pinned) != RenameBackupClaimResult::Claimed) {
+		return false;
+	}
+	const auto base_name = Common::PathToString(backup_path.filename());
+	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
+		LOGF("\tRenameRecovery: claimed backup %s changed before retirement\n",
+		     Common::PathToString(claimed_path).c_str());
+		return false;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// Windows deletes through the pinned handle itself, so a name substitution after the
+	// check cannot redirect the deletion to another entry.
+	const bool removed = SysFileUnlinkHandle(*pinned.handle);
+#else
+	// Linux has no unlink-by-fd (unlinkat with AT_EMPTY_PATH returns EINVAL), so the pinned
+	// no-follow handle identity is verified immediately before removing the name; the
+	// randomized unpredictable claim name keeps the remaining name window unguessable.
+	std::error_code remove_error;
+	const bool      removed = std::filesystem::remove(claimed_path, remove_error);
+#endif
+	if (!removed) {
+		LOGF("\tRenameRecovery: failed to remove retired backup %s\n",
+		     Common::PathToString(claimed_path).c_str());
+		RestoreClaimedBackupName(claimed_path, backup_path, pinned, expected_identity);
+		return false;
+	}
+	if (PathEntryExists(claimed_path)) {
+		// A concurrent writer placed a new entry at the retired name; preserve it and retain
+		// metadata rather than reporting a clean retirement.
+		LOGF("\tRenameRecovery: foreign entry occupies retired name %s; retaining metadata\n",
+		     Common::PathToString(claimed_path).c_str());
+		return false;
+	}
+	(void)base_name;
+	return true;
+}
+
+// Restore a backup into a vacant destination only after confirming that the pinned claimed
+// entry still owns the recorded identity. Failures put the entry back at backup_path when
+// possible; a foreign destination entry is quarantined instead of exposed.
+static bool RestoreOwnedBackup(const std::filesystem::path& backup_path,
+                               const std::filesystem::path& destination,
+                               const sys_file_identity_t&   expected_identity,
+                               const RenameBackupIsolator&  isolate_backup) {
+	std::filesystem::path claimed_path;
+	PinnedRenameEntry     pinned;
+	if (isolate_backup(claimed_path, pinned) != RenameBackupClaimResult::Claimed) {
+		return false;
+	}
+	const auto base_name = Common::PathToString(backup_path.filename());
+	if (!MovePinnedEntryNoReplace(claimed_path, destination, expected_identity, pinned,
+	                              base_name)) {
+		if (PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
+			RestoreClaimedBackupName(claimed_path, backup_path, pinned, expected_identity);
+		}
 		return false;
 	}
 	return true;
 }
 
-static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, int depth) {
+struct UnresolvedRenameRecovery {
+	std::filesystem::path meta_path;
+	std::filesystem::path destination_name;
+	std::filesystem::path source_path;
+};
+
+// Reconcile one recovery metadata file and append any record that could not reach a terminal
+// state (metadata removed) to unresolved with the destination and source it still affects.
+static void ReconcileRenameRecoveryFileInternal(
+    const std::filesystem::path&           meta_path,
+    int                                    depth,
+    std::vector<UnresolvedRenameRecovery>& unresolved) {
 	const auto directory = meta_path.parent_path();
 	if (g_mount_points == nullptr || !g_mount_points->IsRecoveryPathWritable(directory)) {
+		if (const auto record = [&]() -> std::optional<RenameRecoveryRecord> {
+			    std::string ignored;
+			    if (!ReadRenameRecoveryFile(meta_path, ignored)) {
+				    return std::nullopt;
+			    }
+			    return ParseRenameRecoveryMetadata(ignored);
+		    }()) {
+			unresolved.push_back({meta_path, record->destination_name, record->source_path});
+		}
 		return;
 	}
 	std::string contents;
 	if (!ReadRenameRecoveryFile(meta_path, contents)) {
+		if (PathEntryExists(meta_path)) {
+			// An unreadable or malformed record may still hide the only evidence for its
+			// destination; report it without destination specificity.
+			unresolved.push_back({meta_path, {}, {}});
+		}
 		return;
 	}
 	if (const auto pointer = ParseRenamePointer(contents)) {
 		const auto pointer_name = Common::PathToString(pointer->target_meta.filename());
+		bool       pointer_removed = false;
 		if (depth < 2 && IsRenameMetaName(pointer_name) &&
 		    IsRenameRecoveryName(pointer_name) && pointer->target_meta != meta_path) {
 			std::string target_contents;
@@ -822,18 +1040,27 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 				    target_record->transaction_id == pointer->transaction_id;
 			}
 			if (transaction_matches) {
-				ReconcileRenameRecoveryFile(pointer->target_meta, depth + 1);
+				ReconcileRenameRecoveryFileInternal(pointer->target_meta, depth + 1,
+				                                    unresolved);
 				if (!PathEntryExists(pointer->target_meta)) {
 					std::error_code remove_error;
-					std::filesystem::remove(meta_path, remove_error);
+					pointer_removed = std::filesystem::remove(meta_path, remove_error);
 				}
 			} else if (!PathEntryExists(pointer->target_meta)) {
 				std::error_code remove_error;
-				std::filesystem::remove(meta_path, remove_error);
+				pointer_removed = std::filesystem::remove(meta_path, remove_error);
 			}
 		} else {
 			std::error_code remove_error;
-			std::filesystem::remove(meta_path, remove_error);
+			pointer_removed = std::filesystem::remove(meta_path, remove_error);
+		}
+		if (!pointer_removed && PathEntryExists(meta_path)) {
+			// Keep reporting a pointer whose target record could not be completed so
+			// mutations cannot hide the destination it still affects.
+			if (const auto unresolved_record = ParseRenameRecoveryMetadata(contents)) {
+				unresolved.push_back({meta_path, unresolved_record->destination_name,
+				                      unresolved_record->source_path});
+			}
 		}
 		return;
 	}
@@ -896,6 +1123,12 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	const auto backup_matches_record = [&]() {
 		return entry_matches_record(effective_backup_path);
 	};
+	const auto report_unresolved = [&]() {
+		if (PathEntryExists(meta_path)) {
+			unresolved.push_back(
+			    {meta_path, record->destination_name, record->source_path});
+		}
+	};
 	if (effective_backup_path != backup_path && !backup_matches_record()) {
 		// The entry recorded at the hidden claim name does not hold the recorded backup
 		// identity (or its identity is unconfirmed). Put it back under the canonical backup
@@ -905,6 +1138,7 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		if (!Common::File::RenameFileNoReplace(effective_backup_path, backup_path)) {
 			LOGF("\tRenameRecovery: failed to restore claimed backup name; retaining %s\n",
 			     Common::PathToString(effective_backup_path).c_str());
+			report_unresolved();
 			return;
 		}
 		effective_backup_path = backup_path;
@@ -929,11 +1163,14 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		SysFileCloseDirSync(claim_dir_sync);
 		return written;
 	};
-	const auto isolate_backup = [&](std::filesystem::path& claimed_path) {
+	const auto isolate_backup = [&](std::filesystem::path& claimed_path,
+	                                PinnedRenameEntry& pinned) {
 		if (effective_backup_path != backup_path) {
-			// The backup is already isolated at the recorded claim name; verify it again
-			// without moving it or rewriting the claim location.
-			if (!backup_matches_record()) {
+			// The backup is already isolated at the recorded claim name; pin a no-follow
+			// handle and verify it still owns the recorded identity without moving it or
+			// rewriting the claim location.
+			if (!OpenPinnedRenameEntry(effective_backup_path, record->backup_identity,
+			                           pinned)) {
 				return RenameBackupClaimResult::Mismatch;
 			}
 			claimed_path = effective_backup_path;
@@ -941,7 +1178,7 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		}
 		return ClaimRenameBackup(effective_backup_path, backup_name,
 		                         record->backup_identity_known, record->backup_identity,
-		                         record_claim, claimed_path);
+		                         record_claim, claimed_path, pinned);
 	};
 	const bool dest_exists = PathEntryExists(destination);
 	const bool forward_state =
@@ -954,35 +1191,44 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 		if (rolling_back || check_forward_source) {
 			if ((check_forward_source && !forward_cleanup_allowed()) ||
 			    !sync_recovery_directories()) {
+				report_unresolved();
 				return;
 			}
 		}
 		std::error_code remove_error;
 		std::filesystem::remove(meta_path, remove_error);
+		report_unresolved();
 		return;
 	}
 	const auto remove_backup_and_meta = [&]() {
 		if (!backup_matches_record()) {
 			// Another writer replaced the backup entry (or the record has no confirmed backup
 			// identity); leave the backup and record in place instead of retiring them.
+			report_unresolved();
 			return;
 		}
 		// Confirm both parent directories are durable before retiring the backup so a later
 		// replay never sees an unconfirmed cross-directory forward move without a restore point.
 		if (!forward_cleanup_allowed()) {
+			report_unresolved();
 			return;
 		}
 		if (!sync_recovery_directories()) {
+			report_unresolved();
 			return;
 		}
-		if (!RetireOwnedBackup(effective_backup_path, isolate_backup)) {
+		if (!RetireOwnedBackup(effective_backup_path, record->backup_identity,
+		                       isolate_backup)) {
+			report_unresolved();
 			return;
 		}
 		if (!SyncRenameDirectory(directory)) {
+			report_unresolved();
 			return;
 		}
 		std::error_code remove_error;
 		std::filesystem::remove(meta_path, remove_error);
+		report_unresolved();
 	};
 	if (record->state == RenameRecoveryState::Committed ||
 	    record->state == RenameRecoveryState::Installed) {
@@ -993,92 +1239,140 @@ static void ReconcileRenameRecoveryFile(const std::filesystem::path& meta_path, 
 	}
 	if (record->state == RenameRecoveryState::RollingBack) {
 		if (!backup_matches_record()) {
+			report_unresolved();
 			return;
 		}
 		if (!dest_exists) {
-			if (RestoreOwnedBackup(effective_backup_path, destination, isolate_backup) &&
+			if (RestoreOwnedBackup(effective_backup_path, destination,
+			                       record->backup_identity, isolate_backup) &&
 			    sync_recovery_directories()) {
 				std::error_code remove_error;
 				std::filesystem::remove(meta_path, remove_error);
 			}
+			report_unresolved();
 			return;
 		}
 		if (!destination_matches_source()) {
 			// A different entry now occupies the destination; leave the backup and recovery
 			// metadata in place instead of overwriting it.
+			report_unresolved();
 			return;
 		}
 		if (!g_mount_points->IsRecoveryPathWritable(source_directory)) {
 			// Rollback replay must not create an entry in a source directory that is no longer
 			// writable through an authorized mount; retain the backup and metadata for a later
 			// authorized replay.
+			report_unresolved();
 			return;
 		}
 		std::filesystem::path claimed_backup;
-		if (isolate_backup(claimed_backup) != RenameBackupClaimResult::Claimed) {
+		PinnedRenameEntry     pinned_backup;
+		if (isolate_backup(claimed_backup, pinned_backup) !=
+		    RenameBackupClaimResult::Claimed) {
+			report_unresolved();
 			return;
 		}
+		sys_file_identity_t destination_identity {};
+		const bool          destination_identity_known =
+		    SysFileGetEntryIdentity(destination, destination_identity);
 		if (!Common::File::RenameFileNoReplace(destination, record->source_path)) {
-			RestoreClaimedBackupName(claimed_backup, backup_path);
+			RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
+			                         record->backup_identity);
+			report_unresolved();
 			return;
 		}
-		if (!Common::File::RenameFileNoReplace(claimed_backup, destination)) {
-			RestoreClaimedBackupName(claimed_backup, backup_path);
+		if (destination_identity_known) {
+			sys_file_identity_t moved_source_identity {};
+			if (!SysFileGetEntryIdentity(record->source_path, moved_source_identity) ||
+			    moved_source_identity.device != destination_identity.device ||
+			    moved_source_identity.inode != destination_identity.inode) {
+				// The destination entry changed before it could be returned to the source.
+				// Keep the pinned backup and its metadata for a later replay instead of
+				// restoring over or deleting an unrelated entry.
+				LOGF("\tRenameRecovery: destination identity changed before rollback "
+				     "restore\n");
+				report_unresolved();
+				return;
+			}
+		}
+		if (!MovePinnedEntryNoReplace(claimed_backup, destination, record->backup_identity,
+		                              pinned_backup, backup_name)) {
+			if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
+			                           record->backup_identity)) {
+				RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
+				                         record->backup_identity);
+			}
+			report_unresolved();
 			return;
 		}
 		if (sync_recovery_directories()) {
 			std::error_code remove_error;
 			std::filesystem::remove(meta_path, remove_error);
 		}
+		report_unresolved();
 		return;
 	}
 	if (record->state == RenameRecoveryState::Installing) {
 		if (!backup_matches_record()) {
+			report_unresolved();
 			return;
 		}
 		if (dest_exists) {
 			if (destination_matches_source()) {
 				remove_backup_and_meta();
+			} else {
+				report_unresolved();
 			}
 			return;
 		}
 		// Installing means the source move was never confirmed. Restore the old destination
 		// backup even when the source is also absent, instead of leaving the old destination
 		// hidden with no owner to restore it.
-		if (RestoreOwnedBackup(effective_backup_path, destination, isolate_backup) &&
+		if (RestoreOwnedBackup(effective_backup_path, destination,
+		                       record->backup_identity, isolate_backup) &&
 		    SyncRenameDirectory(directory)) {
 			std::error_code remove_error;
 			std::filesystem::remove(meta_path, remove_error);
 		}
+		report_unresolved();
 		return;
 	}
 	if (dest_exists) {
 		if (destination_matches_source()) {
 			remove_backup_and_meta();
+		} else {
+			report_unresolved();
 		}
 		return;
 	}
 	if (!backup_matches_record()) {
+		report_unresolved();
 		return;
 	}
 	// The destination is absent, so restore the staged backup even if an authorized host-side
 	// operation moved or removed the source before replay. Otherwise the previous destination
 	// would remain hidden indefinitely.
-	if (RestoreOwnedBackup(effective_backup_path, destination, isolate_backup) &&
+	if (RestoreOwnedBackup(effective_backup_path, destination, record->backup_identity,
+	                       isolate_backup) &&
 	    SyncRenameDirectory(directory)) {
 		std::error_code remove_error;
 		std::filesystem::remove(meta_path, remove_error);
 	}
+	report_unresolved();
 }
 
-static void ReconcileRenameBackups(const std::filesystem::path& directory) {
+// Reconcile every recovery metadata file in directory (caller holds g_file_mutation_mutex or
+// is otherwise serialized) and return the records that could not reach a terminal state.
+static std::vector<UnresolvedRenameRecovery> ReconcileRenameBackupsCollect(
+    const std::filesystem::path& directory) {
+	std::vector<UnresolvedRenameRecovery> unresolved;
 	if (g_mount_points == nullptr || !g_mount_points->IsRecoveryPathWritable(directory)) {
-		return;
+		return unresolved;
 	}
 	std::error_code                iterator_error;
 	std::filesystem::directory_iterator iterator(directory, iterator_error);
 	if (iterator_error) {
-		return;
+		return unresolved;
 	}
 	for (; iterator != std::filesystem::directory_iterator();
 	     iterator.increment(iterator_error)) {
@@ -1094,7 +1388,57 @@ static void ReconcileRenameBackups(const std::filesystem::path& directory) {
 		if (!IsRenameRecoveryName(name) || !IsRenameMetaName(name)) {
 			continue;
 		}
-		ReconcileRenameRecoveryFile(iterator->path(), 0);
+		ReconcileRenameRecoveryFileInternal(iterator->path(), 0, unresolved);
+	}
+	return unresolved;
+}
+
+static void ReconcileRenameBackups(const std::filesystem::path& directory) {
+	(void)ReconcileRenameBackupsCollect(directory);
+}
+
+static bool SameHostPath(const std::filesystem::path& a, const std::filesystem::path& b) {
+	const auto left  = Common::PathToString(StripTrailingSeparators(a));
+	const auto right = Common::PathToString(StripTrailingSeparators(b));
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return Common::EqualNoCase(left, right);
+#else
+	return left == right;
+#endif
+}
+
+// Reconcile pending ancestor directories of a host path inside its writable mount (mount root
+// down to the parent) so a staged directory symlink that temporarily hid a descendant is
+// restored before the descendant is resolved again. Never scans outside mount_root.
+static void ReconcileRenameBackupAncestorsLocked(const std::filesystem::path& path,
+                                                 const std::filesystem::path& mount_root) {
+	if (path.empty() || mount_root.empty() || g_mount_points == nullptr) {
+		return;
+	}
+	const auto root   = StripTrailingSeparators(mount_root);
+	const auto parent = StripTrailingSeparators(path.parent_path());
+	if (root.empty() || parent.empty() || !IsHostPathLexicallyWithin(parent, root)) {
+		return;
+	}
+	std::vector<std::filesystem::path> directories;
+	for (auto current = parent;;) {
+		directories.push_back(current);
+		if (SameHostPath(current, root) || !current.has_parent_path()) {
+			break;
+		}
+		const auto next = current.parent_path();
+		if (next == current) {
+			break;
+		}
+		current = next;
+	}
+	std::reverse(directories.begin(), directories.end());
+	for (const auto& directory: directories) {
+		std::error_code error;
+		if (!std::filesystem::is_directory(directory, error) || error) {
+			continue;
+		}
+		ReconcileRenameBackups(directory);
 	}
 }
 
@@ -1103,7 +1447,40 @@ static void ReconcileRenameBackupsForPath(const std::filesystem::path& path) {
 		return;
 	}
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
-	ReconcileRenameBackups(path.parent_path());
+	const auto mount_root = g_mount_points->FindWritableMountRoot(path);
+	if (mount_root.empty()) {
+		return;
+	}
+	ReconcileRenameBackupAncestorsLocked(path, mount_root);
+}
+
+// True when an unresolved recovery record in directory still affects target (its destination
+// name, its source path, or a source inside a directory being moved). Mutations of such a
+// target are refused so the record's evidence is not lost.
+static bool UnresolvedRecoveryAffectsTarget(
+    const std::vector<UnresolvedRenameRecovery>& unresolved,
+    const std::filesystem::path&                 directory, const std::filesystem::path& target) {
+	if (target.empty()) {
+		return false;
+	}
+	const auto normalized_target = StripTrailingSeparators(target);
+	for (const auto& record: unresolved) {
+		if (record.destination_name.empty() && record.source_path.empty()) {
+			// The record's target could not be read; treat the whole directory as affected.
+			return true;
+		}
+		if (!record.destination_name.empty() &&
+		    SameHostPath(StripTrailingSeparators(directory / record.destination_name),
+		                 normalized_target)) {
+			return true;
+		}
+		if (!record.source_path.empty() &&
+		    (SameHostPath(record.source_path, normalized_target) ||
+		     IsHostPathLexicallyWithin(record.source_path, normalized_target))) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static void ReconcileRenameBackupsForDirectory(const std::filesystem::path& directory) {
@@ -1112,6 +1489,30 @@ static void ReconcileRenameBackupsForDirectory(const std::filesystem::path& dire
 	}
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
 	ReconcileRenameBackups(directory);
+}
+
+// Reconcile pending recovery records in the existing ancestor directories of a guest path
+// inside the selected writable non-archive mount, then reconcile the parent of the resolved
+// host path. Used after a strict resolution failed or an ancestor directory symlink was
+// staged away, so a descendant lookup can recover the staged ancestor before resolving again.
+// Never scans outside the selected mount.
+static void ReconcileRenameBackupsForGuestPath(std::string_view mounted_name,
+                                               const std::filesystem::path& resolved_host) {
+	if (g_mount_points == nullptr) {
+		return;
+	}
+	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
+	std::filesystem::path       mount_root;
+	std::filesystem::path       existing_dir;
+	if (!g_mount_points->FindWritableMountForGuestPath(mounted_name, mount_root, existing_dir)) {
+		// Read-only or archive mounts never reconcile (their recovery stays for an authorized
+		// writable mount), and nothing outside the selected mount is ever scanned.
+		return;
+	}
+	ReconcileRenameBackupAncestorsLocked(existing_dir, mount_root);
+	if (!resolved_host.empty() && IsHostPathLexicallyWithin(resolved_host, mount_root)) {
+		ReconcileRenameBackupAncestorsLocked(resolved_host, mount_root);
+	}
 }
 
 static std::filesystem::path StripTrailingSeparators(std::filesystem::path path) {
@@ -1611,6 +2012,126 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	return current_host;
 }
 
+std::filesystem::path MountPoints::FindWritableMountRoot(
+    const std::filesystem::path& path) {
+	Common::LockGuard lock(m_mutex);
+	const MountPair*  best = nullptr;
+	for (const auto& mount: m_mount_pairs) {
+		if (Common::IsArchivePath(mount.dir) || mount.read_only) {
+			continue;
+		}
+		if (!IsHostPathLexicallyWithin(path, mount.dir)) {
+			continue;
+		}
+		if (best == nullptr ||
+		    StripTrailingSeparators(mount.dir).native().size() >
+		        StripTrailingSeparators(best->dir).native().size()) {
+			best = &mount;
+		}
+	}
+	return best != nullptr ? best->dir : std::filesystem::path {};
+}
+
+bool MountPoints::FindWritableMountForGuestPath(std::string_view mounted_name,
+                                                std::filesystem::path& mount_root,
+                                                std::filesystem::path& existing_dir) {
+	mount_root.clear();
+	existing_dir.clear();
+	const std::string normalized = NormalizeGuestPath(mounted_name);
+	if (normalized.empty() || normalized[0] != '/') {
+		return false;
+	}
+	std::vector<std::string_view> components;
+	for (size_t pos = 0; pos < normalized.size();) {
+		while (pos < normalized.size() && normalized[pos] == '/') {
+			++pos;
+		}
+		const size_t start = pos;
+		while (pos < normalized.size() && normalized[pos] != '/') {
+			++pos;
+		}
+		if (start != pos) {
+			components.emplace_back(normalized.data() + start, pos - start);
+		}
+	}
+	Common::LockGuard lock(m_mutex);
+	const MountPair*  best = nullptr;
+	size_t            best_components = 0;
+	for (const auto& mount: m_mount_pairs) {
+		if (Common::IsArchivePath(mount.dir) || mount.read_only) {
+			continue;
+		}
+		std::vector<std::string_view> point_components;
+		for (size_t pos = 0; pos < static_cast<size_t>(mount.point.size());) {
+			while (pos < mount.point.size() && mount.point[pos] == '/') {
+				++pos;
+			}
+			const size_t start = pos;
+			while (pos < mount.point.size() && mount.point[pos] != '/') {
+				++pos;
+			}
+			if (start != pos) {
+				point_components.emplace_back(mount.point.data() + start, pos - start);
+			}
+		}
+		if (point_components.size() > components.size()) {
+			continue;
+		}
+		bool matches = true;
+		for (size_t i = 0; i < point_components.size(); ++i) {
+			if (point_components[i] != components[i]) {
+				matches = false;
+				break;
+			}
+		}
+		if (!matches) {
+			continue;
+		}
+		if (best == nullptr || point_components.size() > best_components) {
+			best           = &mount;
+			best_components = point_components.size();
+		}
+	}
+	if (best == nullptr) {
+		return false;
+	}
+	const auto root = StripTrailingSeparators(best->dir);
+	if (root.empty() || !std::filesystem::is_directory(root)) {
+		return false;
+	}
+	auto current = root;
+	for (size_t i = best_components; i < components.size(); ++i) {
+		auto component = Common::PathFromUtf8(std::string(components[i]));
+		if (Common::IsArchivePath(component)) {
+			// Archive markers and members are not host rename-recovery locations.
+			break;
+		}
+		const auto candidate = current / component;
+		std::error_code error;
+		const auto      status = std::filesystem::symlink_status(candidate, error);
+		if (error || status.type() == std::filesystem::file_type::not_found) {
+			break;
+		}
+		if (std::filesystem::is_symlink(status)) {
+			const auto canonical = ResolveCanonicalHostPath(candidate);
+			if (canonical.empty() || !IsHostPathWithinMount(canonical, root) ||
+			    !std::filesystem::is_directory(canonical)) {
+				break;
+			}
+			current = canonical;
+			continue;
+		}
+		if (!std::filesystem::is_directory(status)) {
+			// A non-directory entry cannot be an ancestor directory of the target.
+			break;
+		}
+		current = candidate;
+	}
+	mount_root  = best->dir;
+	existing_dir = current;
+	return true;
+}
+
 bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
 	Common::LockGuard lock(m_mutex);
 	for (const auto& mount: m_mount_pairs) {
@@ -1742,11 +2263,19 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	file->real_name = g_mount_points->ResolvePath(file->name, &read_only, true, nullptr, true,
 	                                              &mount_id, &archive_reader);
 	if (file->real_name.empty()) {
+		// A staged directory symlink in an ancestor directory can hide a descendant until the
+		// pending recovery record is replayed. Reconcile ancestors within the selected
+		// writable mount and resolve the descendant again.
+		ReconcileRenameBackupsForGuestPath(file->name, {});
+		file->real_name = g_mount_points->ResolvePath(file->name, &read_only, true, nullptr, true,
+		                                              &mount_id, &archive_reader);
+	}
+	if (file->real_name.empty()) {
 		g_files->DeleteDescriptor(descriptor);
 		return KERNEL_ERROR_ENOENT;
 	}
 	if (!read_only && !Common::IsArchivePath(file->real_name)) {
-		ReconcileRenameBackupsForPath(file->real_name);
+		ReconcileRenameBackupsForGuestPath(file->name, file->real_name);
 	}
 	{
 		bool     resolved_read_only = false;
@@ -2473,6 +3002,71 @@ int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
 	return StatHostPathInternal(real_file_name, sb, archive_reader);
 }
 
+// Reconcile recovery records that can affect a guest path, including pending ancestor
+// directories inside the selected writable mount. Re-resolves permissively when the strict
+// lookup failed so a stage-hidden ancestor symlink can be recovered, then resolves strictly.
+struct ReconcileGuestPathResult {
+	std::filesystem::path real_name;
+	bool                  read_only       = false;
+	uint64_t              mount_id        = 0;
+	std::shared_ptr<Common::ArchiveReader> archive_reader;
+	bool                  resolved        = false;
+};
+
+static ReconcileGuestPathResult ReconcileRenameBackupsForGuestTarget(
+    const char* path, bool allow_missing_directory = true) {
+	ReconcileGuestPathResult result;
+	if (path == nullptr || g_mount_points == nullptr) {
+		return result;
+	}
+	bool                  read_only = false;
+	uint64_t              mount_id  = 0;
+	std::shared_ptr<Common::ArchiveReader> archive_reader;
+	auto real_name = g_mount_points->ResolvePath(path, &read_only, allow_missing_directory, nullptr,
+	                                             true, &mount_id, &archive_reader);
+	if (real_name.empty()) {
+		ReconcileRenameBackupsForGuestPath(path, {});
+		real_name = g_mount_points->ResolvePath(path, &read_only, allow_missing_directory, nullptr,
+		                                        true, &mount_id, &archive_reader);
+	}
+	if (!real_name.empty() && !read_only && !Common::IsArchivePath(real_name)) {
+		ReconcileRenameBackupsForGuestPath(path, real_name);
+	}
+	// Strict re-resolution; read-only/archive qualification is the caller's responsibility.
+	bool     resolved_read_only = false;
+	uint64_t resolved_mount_id  = 0;
+	std::shared_ptr<Common::ArchiveReader> resolved_archive_reader;
+	auto resolved_real_name = g_mount_points->ResolvePath(
+	    path, &resolved_read_only, false, nullptr, true, &resolved_mount_id,
+	    &resolved_archive_reader);
+	if (!real_name.empty() && !resolved_real_name.empty() &&
+	    resolved_mount_id == mount_id) {
+		result.real_name      = std::move(resolved_real_name);
+		result.read_only      = resolved_read_only;
+		result.mount_id       = resolved_mount_id;
+		result.archive_reader = std::move(resolved_archive_reader);
+		result.resolved       = true;
+	}
+	return result;
+}
+
+// Enforce that a target path is not blocked by unresolved recovery evidence that would be
+// lost if the mutation removed or moved it. Returns false (and reports EIO) when blocked.
+static bool CheckUnresolvedRecoveryForMutation(
+    const std::vector<UnresolvedRenameRecovery>& unresolved,
+    const std::filesystem::path&                 directory,
+    const std::filesystem::path&                 host_target) {
+	if (host_target.empty()) {
+		return true;
+	}
+	if (UnresolvedRecoveryAffectsTarget(unresolved, directory, host_target)) {
+		LOGF("\tRenameRecovery: refusing mutation of %s while recovery evidence remains\n",
+		     Common::PathToString(host_target).c_str());
+		return false;
+	}
+	return true;
+}
+
 int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 	PRINT_NAME();
 
@@ -2494,33 +3088,9 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 		return StatHostPathInternal(real_root, sb, root_archive_reader);
 	}
 
-	bool     read_only = false;
-	uint64_t mount_id  = 0;
-	std::shared_ptr<Common::ArchiveReader> archive_reader;
-	auto     real_name = g_mount_points->ResolvePath(path, &read_only, true, nullptr, true,
-	                                                 &mount_id, &archive_reader);
-	if (!real_name.empty()) {
-		if (!read_only && !Common::IsArchivePath(real_name)) {
-			ReconcileRenameBackupsForPath(real_name);
-		}
-		// Always re-resolve strictly after the permissive first pass: read-only and archive
-		// paths must still enforce the directory requirement for trailing separators and "/.".
-		bool     resolved_read_only = false;
-		uint64_t resolved_mount_id  = 0;
-		std::shared_ptr<Common::ArchiveReader> resolved_archive_reader;
-		auto     resolved_real_name =
-		    g_mount_points->ResolvePath(path, &resolved_read_only, false, nullptr, true,
-		                                &resolved_mount_id, &resolved_archive_reader);
-		if (resolved_real_name.empty() || resolved_mount_id != mount_id) {
-			real_name.clear();
-			archive_reader.reset();
-		} else {
-			real_name = std::move(resolved_real_name);
-			read_only = resolved_read_only;
-			archive_reader = std::move(resolved_archive_reader);
-		}
-	}
-	return StatHostPathInternal(real_name, sb, archive_reader);
+	const auto resolved = ReconcileRenameBackupsForGuestTarget(path);
+	return StatHostPathInternal(resolved.resolved ? resolved.real_name : std::filesystem::path {},
+	                            sb, resolved.archive_reader);
 }
 
 int KYTY_SYSV_ABI KernelFstat(int d, FileStat* sb) {
@@ -2606,11 +3176,20 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 	if (IsRandomDevice(path)) {
 		return OK;
 	}
+	// Permissive first pass (allow_missing_directory=true) resolves a directory-qualified
+	// path whose staged directory symlink was hidden by an interrupted overwrite, reconcile
+	// only writable non-archive paths, then resolve strictly so directory qualification and
+	// read-only/archive rejection are still enforced.
 	bool     read_only = false;
 	uint64_t mount_id  = 0;
 	std::shared_ptr<Common::ArchiveReader> archive_reader;
-	auto     real_name = g_mount_points->ResolvePath(path, &read_only, false, nullptr, true,
+	auto     real_name = g_mount_points->ResolvePath(path, &read_only, true, nullptr, true,
 	                                                 &mount_id, &archive_reader);
+	if (real_name.empty()) {
+		ReconcileRenameBackupsForGuestPath(path, {});
+		real_name = g_mount_points->ResolvePath(path, &read_only, true, nullptr, true, &mount_id,
+		                                        &archive_reader);
+	}
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
@@ -2624,10 +3203,9 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 		}
 		return info->is_file ? KERNEL_ERROR_EROFS : KERNEL_ERROR_EISDIR;
 	};
-	if (const auto rejected = reject_archive_target()) {
-		return *rejected;
+	if (!read_only && !Common::IsArchivePath(real_name)) {
+		ReconcileRenameBackupsForGuestPath(path, real_name);
 	}
-	ReconcileRenameBackupsForPath(real_name);
 	bool     resolved_read_only = false;
 	uint64_t resolved_mount_id  = 0;
 	std::shared_ptr<Common::ArchiveReader> resolved_archive_reader;
@@ -2757,7 +3335,14 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 	}
 
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
-	ReconcileRenameBackups(real_file_name.parent_path());
+	// Reconcile first, then refuse to remove a target whose unresolved recovery record would
+	// lose its completion evidence (e.g. a lingering Installing record whose destination
+	// would otherwise stay absent instead of being restored).
+	const auto unresolved = ReconcileRenameBackupsCollect(real_file_name.parent_path());
+	if (!CheckUnresolvedRecoveryForMutation(unresolved, real_file_name.parent_path(),
+	                                        real_file_name)) {
+		return KERNEL_ERROR_EIO;
+	}
 
 	const bool      is_mount_root =
 	    !mount_root.empty() &&
@@ -2827,8 +3412,16 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 
 	// Serialize guest filesystem mutations and destination backup through cleanup.
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
-	ReconcileRenameBackups(real_from.parent_path());
-	ReconcileRenameBackups(real_to.parent_path());
+	// Reconcile both parent directories and refuse to move or overwrite a target whose
+	// unresolved recovery record could not reach a terminal state: renaming the destination
+	// away or another entry onto it would destroy the only completion evidence.
+	const auto unresolved_from = ReconcileRenameBackupsCollect(real_from.parent_path());
+	const auto unresolved_to   = ReconcileRenameBackupsCollect(real_to.parent_path());
+	if (!CheckUnresolvedRecoveryForMutation(unresolved_from, real_from.parent_path(),
+	                                        real_from) ||
+	    !CheckUnresolvedRecoveryForMutation(unresolved_to, real_to.parent_path(), real_to)) {
+		return KERNEL_ERROR_EIO;
+	}
 
 	std::error_code from_error;
 	const bool      from_is_link =
@@ -3164,20 +3757,28 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 							                                   *dir_sync.to);
 						};
 						std::filesystem::path claimed_backup;
+						PinnedRenameEntry     pinned_backup;
 						// Isolate the backup under a freshly recorded hidden claim name and
-						// confirm the moved entry still owns the original destination identity
-						// before exposing it at the destination. This binds the identity check
-						// to the entry that is actually restored instead of the staging name.
+						// pin a no-follow handle that still owns the original destination
+						// identity before exposing it at the destination. Every terminal step
+						// re-checks the pinned object, not only the claim name.
 						if (ClaimRenameBackup(backup, claim_base_name,
 						                      destination_identity_known, destination_identity,
-						                      record_claim,
-						                      claimed_backup) == RenameBackupClaimResult::Claimed) {
-							if (Common::File::RenameFileNoReplace(claimed_backup, real_to)) {
+						                      record_claim, claimed_backup,
+						                      pinned_backup) == RenameBackupClaimResult::Claimed) {
+							if (MovePinnedEntryNoReplace(claimed_backup, real_to,
+							                             destination_identity,
+							                             pinned_backup, claim_base_name)) {
 								restored = true;
 							} else {
 								// A concurrent successor took the destination; leave the
 								// owned backup for replay instead of replacing it.
-								RestoreClaimedBackupName(claimed_backup, backup);
+								if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
+								                           destination_identity)) {
+									RestoreClaimedBackupName(claimed_backup, backup,
+									                         pinned_backup,
+									                         destination_identity);
+								}
 							}
 						} else {
 							LOGF("\tKernelRename: backup identity unconfirmed during live "
@@ -3238,11 +3839,13 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				return ParseRenameRecoveryMetadata(claimed_meta).has_value() &&
 				       WriteRenameRecoveryMetadata(backup_meta, claimed_meta, *dir_sync.to);
 			};
-			const auto isolate_backup = [&](std::filesystem::path& claimed_path) {
+			const auto isolate_backup = [&](std::filesystem::path& claimed_path,
+			                                PinnedRenameEntry& pinned) {
 				return ClaimRenameBackup(backup, claim_base_name, destination_identity_known,
-				                         destination_identity, record_claim, claimed_path);
+				                         destination_identity, record_claim, claimed_path,
+				                         pinned);
 			};
-			if (RetireOwnedBackup(backup, isolate_backup)) {
+			if (RetireOwnedBackup(backup, destination_identity, isolate_backup)) {
 				std::error_code remove_error;
 				std::filesystem::remove(backup_meta, remove_error);
 				if (pointer_created) {
@@ -3344,12 +3947,20 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 		}
 	}
 
+	// Permissive first pass (allow_missing_directory=true) lets a directory-qualified path
+	// reach recovery when an interrupted overwrite staged its directory symlink away;
+	// reconcile only writable non-archive paths, then resolve strictly before updating.
 	bool                  read_only = false;
 	std::filesystem::path mount_root;
 	uint64_t              mount_id = 0;
 	std::shared_ptr<Common::ArchiveReader> archive_reader;
 	auto                  real_name = g_mount_points->ResolvePath(
-	    path, &read_only, false, &mount_root, true, &mount_id, &archive_reader);
+	    path, &read_only, true, &mount_root, true, &mount_id, &archive_reader);
+	if (real_name.empty()) {
+		ReconcileRenameBackupsForGuestPath(path, {});
+		real_name = g_mount_points->ResolvePath(path, &read_only, true, &mount_root, true,
+		                                        &mount_id, &archive_reader);
+	}
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
@@ -3360,10 +3971,9 @@ int KYTY_SYSV_ABI KernelUtimes(const char* path, const KernelTimeval* times) {
 		return GetResolvedInfo(real_name, archive_reader) ? KERNEL_ERROR_EROFS
 		                                                  : KERNEL_ERROR_ENOENT;
 	};
-	if (const auto rejected = reject_archive_target()) {
-		return *rejected;
+	if (!read_only && !Common::IsArchivePath(real_name)) {
+		ReconcileRenameBackupsForGuestPath(path, real_name);
 	}
-	ReconcileRenameBackupsForPath(real_name);
 	bool                  resolved_read_only = false;
 	std::filesystem::path resolved_mount_root;
 	uint64_t              resolved_mount_id = 0;
@@ -3692,27 +4302,36 @@ int KYTY_SYSV_ABI KernelCheckReachability(const char* path) {
 		return OK;
 	}
 
+	// Permissive first pass (allow_missing_directory=true) recovers a directory-qualified
+	// path whose staged directory symlink was hidden, reconcile only writable non-archive
+	// host paths (including pending ancestors inside that mount), then always resolve
+	// strictly outside the writable gate so read-only and archive qualification is kept.
 	bool     read_only = false;
 	uint64_t mount_id  = 0;
 	std::shared_ptr<Common::ArchiveReader> archive_reader;
-	auto     real_name = g_mount_points->ResolvePath(mounted_path, &read_only, false, nullptr,
+	auto     real_name = g_mount_points->ResolvePath(mounted_path, &read_only, true, nullptr,
 	                                                 true, &mount_id, &archive_reader);
+	if (real_name.empty()) {
+		ReconcileRenameBackupsForGuestPath(mounted_path, {});
+		real_name = g_mount_points->ResolvePath(mounted_path, &read_only, true, nullptr, true,
+		                                        &mount_id, &archive_reader);
+	}
 	if (!real_name.empty() && !read_only && !Common::IsArchivePath(real_name)) {
-		ReconcileRenameBackupsForPath(real_name);
-		bool     resolved_read_only = false;
-		uint64_t resolved_mount_id  = 0;
-		std::shared_ptr<Common::ArchiveReader> resolved_archive_reader;
-		auto     resolved_real_name =
-		    g_mount_points->ResolvePath(mounted_path, &resolved_read_only, false, nullptr, true,
-		                                &resolved_mount_id, &resolved_archive_reader);
-		if (resolved_real_name.empty() || resolved_mount_id != mount_id) {
-			real_name.clear();
-			archive_reader.reset();
-		} else {
-			real_name = std::move(resolved_real_name);
-			read_only = resolved_read_only;
-			archive_reader = std::move(resolved_archive_reader);
-		}
+		ReconcileRenameBackupsForGuestPath(mounted_path, real_name);
+	}
+	bool     resolved_read_only = false;
+	uint64_t resolved_mount_id  = 0;
+	std::shared_ptr<Common::ArchiveReader> resolved_archive_reader;
+	auto     resolved_real_name =
+	    g_mount_points->ResolvePath(mounted_path, &resolved_read_only, false, nullptr, true,
+	                                &resolved_mount_id, &resolved_archive_reader);
+	if (resolved_real_name.empty() || resolved_mount_id != mount_id) {
+		real_name.clear();
+		archive_reader.reset();
+	} else {
+		real_name = std::move(resolved_real_name);
+		read_only = resolved_read_only;
+		archive_reader = std::move(resolved_archive_reader);
 	}
 
 	return GetResolvedInfo(real_name, archive_reader) ? OK : KERNEL_ERROR_ENOENT;

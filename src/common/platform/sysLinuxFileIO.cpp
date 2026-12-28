@@ -33,6 +33,8 @@ extern "C" int sync_volume_np(const char* path, int flags);
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_file_t {
 	FILE* f;
+	// A pinned no-follow handle is an O_PATH descriptor, which fopen/fdopen cannot wrap.
+	int pinned_fd;
 };
 
 // NOLINTNEXTLINE(readability-identifier-naming)
@@ -76,7 +78,7 @@ static sys_file_t* OpenHostFile(const std::filesystem::path& file_name, const ch
 	}
 	// Independent handles must observe writes and truncation immediately.
 	setvbuf(f, nullptr, _IONBF, 0);
-	return new sys_file_t {f};
+	return new sys_file_t {f, -1};
 }
 
 sys_file_t* SysFileCreate(const std::filesystem::path& file_name) {
@@ -100,7 +102,7 @@ sys_file_t* SysFileCreateExclusive(const std::filesystem::path& file_name) {
 		return nullptr;
 	}
 	setvbuf(f, nullptr, _IONBF, 0);
-	return new sys_file_t {f};
+	return new sys_file_t {f, -1};
 }
 
 sys_file_t* SysFileOpenR(const std::filesystem::path& file_name) {
@@ -127,11 +129,27 @@ sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name) {
 		close(fd);
 		return nullptr;
 	}
-	return new sys_file_t {f};
+	return new sys_file_t {f, -1};
+}
+
+sys_file_t* SysFileOpenNoFollow(const std::filesystem::path& path) {
+	// O_PATH pins the directory entry itself and permits opening regular files, symbolic links
+	// and directories without following a final symlink. It cannot be wrapped by fdopen, so
+	// the descriptor is kept directly and only handle identity/close operations use it.
+	const int fd =
+	    open(get_internal_name(path).c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		return nullptr;
+	}
+	return new sys_file_t {nullptr, fd};
 }
 
 void SysFileClose(sys_file_t* f) {
-	fclose(f->f);
+	if (f->pinned_fd >= 0) {
+		close(f->pinned_fd);
+	} else if (f->f != nullptr) {
+		fclose(f->f);
+	}
 	delete f;
 }
 
@@ -171,9 +189,13 @@ bool SysFileGetEntryIdentity(const std::filesystem::path& path, sys_file_identit
 	return true;
 }
 
+static int sys_file_fd(const sys_file_t& f) {
+	return f.pinned_fd >= 0 ? f.pinned_fd : fileno(f.f);
+}
+
 bool SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out) {
 	struct stat s {};
-	if (0 != fstat(fileno(f.f), &s)) {
+	if (0 != fstat(sys_file_fd(f), &s)) {
 		return false;
 	}
 	out.device = static_cast<uint64_t>(s.st_dev);
@@ -205,6 +227,18 @@ bool SysFileTruncate(sys_file_t& f, uint64_t size) {
 
 bool SysFileUnlink(sys_file_t& /*f*/, const std::filesystem::path& name) {
 	return SysFileDeleteFile(name);
+}
+
+bool SysFileUnlinkHandle(sys_file_t& /*f*/) {
+	// Linux has no unlink-by-fd (unlinkat with AT_EMPTY_PATH returns EINVAL), even for
+	// O_PATH descriptors. Callers must verify the pinned handle identity and then act on a
+	// freshly checked pathname.
+	return false;
+}
+
+bool SysFileRenameHandleNoReplace(sys_file_t& /*f*/, const std::filesystem::path& /*dst*/) {
+	// Linux has no rename-by-fd and renameat2 rejects /proc/self/fd paths as sources.
+	return false;
 }
 
 bool SysFileSeek(sys_file_t& f, uint64_t offset) {
