@@ -98,11 +98,11 @@ public:
 	    bool allow_missing_directory = false, std::filesystem::path* mount_root = nullptr,
 	    bool follow_final_symlink = true, uint64_t* mount_id = nullptr,
 	    std::shared_ptr<Common::ArchiveReader>* archive_reader = nullptr);
-	// True only when the most specific (longest mount.dir) mount containing path, across
-	// every mount including read-only and archive mounts, is writable and non-archive.
+	// True only when the most specific (longest canonical mount root) mount containing path,
+	// across every mount including read-only and archive mounts, is writable and non-archive.
 	[[nodiscard]] bool IsRecoveryPathWritable(const std::filesystem::path& path);
-	// Most specific (longest mount.dir) writable non-archive mount root containing path, or
-	// empty when the governing mount is read-only, archive-backed or absent.
+	// Most specific (longest mount.dir) writable non-archive mount root lexically containing
+	// path, or empty when the governing mount is read-only, archive-backed or absent.
 	[[nodiscard]] std::filesystem::path FindWritableMountRoot(
 	    const std::filesystem::path& path);
 	// For a guest path whose governing (longest matching point, across every mount including
@@ -2043,7 +2043,11 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 std::filesystem::path MountPoints::FindWritableMountRoot(
     const std::filesystem::path& path) {
 	Common::LockGuard lock(m_mutex);
-	const MountPair*  best = nullptr;
+	// Containment here is lexical (unlike IsRecoveryPathWritable), so every candidate mount.dir
+	// is a raw component prefix of path and a nested mount always has a longer raw spelling than
+	// the outer mount containing it. Ranking by raw size therefore matches lexical nesting, and
+	// callers that walk ancestors from the returned root compare raw spellings the same way.
+	const MountPair* best = nullptr;
 	for (const auto& mount: m_mount_pairs) {
 		if (!IsHostPathLexicallyWithin(path, mount.dir)) {
 			continue;
@@ -2167,28 +2171,36 @@ bool MountPoints::FindWritableMountForGuestPath(std::string_view mounted_name,
 
 bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
 	Common::LockGuard lock(m_mutex);
-	size_t best_size = 0;
-	bool   found     = false;
+	// Rank and compare mounts by their canonical root: IsHostPathWithinMount canonicalizes both
+	// sides, so the raw mount spelling (for example a longer symlink alias to the same backing
+	// directory) must not decide which mount governs path.
+	std::filesystem::path best_root;
 	for (const auto& mount: m_mount_pairs) {
 		if (!IsHostPathWithinMount(path, mount.dir)) {
 			continue;
 		}
-		const auto size = StripTrailingSeparators(mount.dir).native().size();
-		if (!found || size > best_size) {
-			found     = true;
-			best_size = size;
+		const auto root = StripTrailingSeparators(ResolveCanonicalHostPath(mount.dir));
+		if (root.empty()) {
+			continue;
+		}
+		if (best_root.empty() || root.native().size() > best_root.native().size()) {
+			best_root = root;
 		}
 	}
-	if (!found) {
+	if (best_root.empty()) {
 		return false;
 	}
 	// Only the governing (most specific) mount decides: a writable outer mount never
-	// authorizes recovery beneath a read-only or archive-backed nested mount. Equal-length
-	// mounts of the same backing directory (for example a writable alias of a read-only
-	// folder) remain writable for host-path replay; guest-path replay still selects one mount.
+	// authorizes recovery beneath a read-only or archive-backed nested mount. Mounts that
+	// resolve to the same canonical backing directory (for example a writable alias of a
+	// read-only folder) share governance and remain writable for host-path replay; guest-path
+	// replay still selects one mount.
 	for (const auto& mount: m_mount_pairs) {
-		if (!IsHostPathWithinMount(path, mount.dir) ||
-		    StripTrailingSeparators(mount.dir).native().size() != best_size) {
+		if (!IsHostPathWithinMount(path, mount.dir)) {
+			continue;
+		}
+		const auto root = StripTrailingSeparators(ResolveCanonicalHostPath(mount.dir));
+		if (root.empty() || !SameHostPath(root, best_root)) {
 			continue;
 		}
 		if (!Common::IsArchivePath(mount.dir) && !mount.read_only) {

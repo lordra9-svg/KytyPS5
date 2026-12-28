@@ -38,6 +38,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -1375,26 +1376,38 @@ void TestUtimes() {
         meta_file.Close();
         return true;
       };
+  // nullopt distinguishes a failed scan from a successful scan with no artifact: callers
+  // compare against false so an unreadable directory cannot make an assertion pass.
   const auto has_rename_recovery_artifact = [](const std::filesystem::path& directory) {
-    std::error_code error;
+    std::optional<bool> result  = false;
+    std::error_code     error;
     for (std::filesystem::directory_iterator entry(directory, error), end;
          !error && entry != end; entry.increment(error)) {
       if (Common::IsRenameRecoveryName(Common::PathToString(entry->path().filename()))) {
-        return true;
+        result = true;
+        break;
       }
     }
-    return false;
+    if (error) {
+      return std::optional<bool> {};
+    }
+    return result;
   };
   const auto has_quarantine_artifact = [](const std::filesystem::path& directory) {
-    std::error_code error;
+    std::optional<bool> result  = false;
+    std::error_code     error;
     for (std::filesystem::directory_iterator entry(directory, error), end;
          !error && entry != end; entry.increment(error)) {
       if (Common::PathToString(entry->path().filename())
               .find(".meta.tmp-quarantine-") != std::string::npos) {
-        return true;
+        result = true;
+        break;
       }
     }
-    return false;
+    if (error) {
+      return std::optional<bool> {};
+    }
+    return result;
   };
   const auto parse_recovery_with_claim = [](const std::string& claim_line) {
     const std::string metadata = "kyty-rename-v2\nstate=staged\n" + claim_line +
@@ -1561,7 +1574,7 @@ void TestUtimes() {
             installing_successor_identity_known &&
             installing_successor_after.device == installing_successor_identity.device &&
             installing_successor_after.inode == installing_successor_identity.inode &&
-            !has_quarantine_artifact(installing_successor_recovery_dir) &&
+            has_quarantine_artifact(installing_successor_recovery_dir) == false &&
             !std::filesystem::exists(installing_successor_recovery_dir / "source") &&
             std::filesystem::is_regular_file(
                 installing_successor_recovery_dir / ".kyty-rename-0") &&
@@ -1573,7 +1586,7 @@ void TestUtimes() {
             "/savedata0/utimes-installing-successor-recovery/"
             "successor-installing.dat",
             &recovered_stat) == OK &&
-            !has_quarantine_artifact(installing_successor_recovery_dir) &&
+            has_quarantine_artifact(installing_successor_recovery_dir) == false &&
             std::filesystem::is_regular_file(installing_successor_destination) &&
             std::filesystem::file_size(installing_successor_destination) == 9 &&
             std::filesystem::exists(
@@ -1675,7 +1688,7 @@ void TestUtimes() {
             !std::filesystem::exists(claimed_recovery_dir / ".kyty-rename-0") &&
             !std::filesystem::exists(claimed_recovery_dir / claimed_backup_name) &&
             !std::filesystem::exists(claimed_recovery_dir / ".kyty-rename-0.meta") &&
-            !has_rename_recovery_artifact(claimed_recovery_dir),
+            has_rename_recovery_artifact(claimed_recovery_dir) == false,
         "recovery restores a backup recorded at an interrupted claim name");
   std::filesystem::remove_all(claimed_recovery_dir);
 
@@ -1690,7 +1703,7 @@ void TestUtimes() {
             !std::filesystem::exists(claimed_installed_dir / ".kyty-rename-0") &&
             !std::filesystem::exists(claimed_installed_dir / claimed_backup_name) &&
             !std::filesystem::exists(claimed_installed_dir / ".kyty-rename-0.meta") &&
-            !has_rename_recovery_artifact(claimed_installed_dir),
+            has_rename_recovery_artifact(claimed_installed_dir) == false,
         "installed recovery retires a backup recorded at an interrupted claim name");
   std::filesystem::remove_all(claimed_installed_dir);
 
@@ -2593,7 +2606,7 @@ void TestUtimes() {
               std::filesystem::file_size(pointer_b / "save") == 9 &&
               std::filesystem::is_regular_file(pointer_b_backup) &&
               std::filesystem::exists(pointer_b_meta) &&
-              !has_quarantine_artifact(pointer_b),
+              has_quarantine_artifact(pointer_b) == false,
           "unresolved pointer destination in another directory does not block an unrelated "
           "target with the same name");
     Check(FileSystem::KernelUnlink("/savedata0/utimes-pointer-b/save") ==
@@ -2607,7 +2620,7 @@ void TestUtimes() {
               std::filesystem::is_regular_file(pointer_b_backup) &&
               std::filesystem::exists(pointer_b_meta) &&
               std::filesystem::exists(pointer_meta) &&
-              !has_quarantine_artifact(pointer_b),
+              has_quarantine_artifact(pointer_b) == false,
           "unresolved pointer destination still blocks mutations of its own target directory");
     std::filesystem::remove_all(pointer_a);
     std::filesystem::remove_all(pointer_b);
@@ -2650,6 +2663,62 @@ void TestUtimes() {
     FileSystem::Umount("/utimesouter/nested");
     FileSystem::Umount("/utimesouter");
     std::filesystem::remove_all(nested_outer);
+  }
+
+  // A longer symlink spelling of the same backing directory must not decide mount
+  // governance: mounts are ranked by their canonical root.
+  {
+    const auto rank_root = mount_root / "utimes-rank-alias";
+    const auto rank_real = rank_root / "r";
+    const auto rank_nested = rank_real / "n";
+    std::filesystem::create_directories(rank_nested);
+    std::error_code rank_error;
+    std::filesystem::create_directory_symlink(rank_real,
+                                              rank_root / "long-readonly-alias", rank_error);
+    Check(!rank_error &&
+              create_interrupted_rename_fixture(rank_nested, "rank-restored.dat", "staged"),
+          "create long read-only alias and nested writable mount recovery fixture");
+    FileSystem::Mount(rank_root / "long-readonly-alias", "/utimesrankalias", true);
+    FileSystem::Mount(rank_nested, "/utimesranknested");
+    Check(FileSystem::KernelStat("/utimesranknested/rank-restored.dat", &recovered_stat) == OK &&
+              std::filesystem::is_regular_file(rank_nested / "rank-restored.dat") &&
+              std::filesystem::file_size(rank_nested / "rank-restored.dat") == 1 &&
+              !std::filesystem::exists(rank_nested / ".kyty-rename-0") &&
+              !std::filesystem::exists(rank_nested / ".kyty-rename-0.meta"),
+          "a longer read-only alias does not outrank a nested writable mount for recovery");
+    FileSystem::Umount("/utimesranknested");
+    FileSystem::Umount("/utimesrankalias");
+    std::filesystem::remove_all(rank_root);
+  }
+  {
+    const auto rank_reverse_root = mount_root / "utimes-rank-reverse";
+    const auto rank_reverse_real = rank_reverse_root / "r";
+    const auto rank_reverse_nested = rank_reverse_real / "n";
+    std::filesystem::create_directories(rank_reverse_nested);
+    std::error_code rank_reverse_error;
+    std::filesystem::create_directory_symlink(rank_reverse_real,
+                                              rank_reverse_root / "long-writable-alias",
+                                              rank_reverse_error);
+    Check(!rank_reverse_error &&
+              create_interrupted_rename_fixture(rank_reverse_nested, "rank-blocked.dat",
+                                                "staged"),
+          "create long writable alias and nested read-only mount recovery fixture");
+    FileSystem::Mount(rank_reverse_root / "long-writable-alias", "/utimesrankwritable");
+    FileSystem::Mount(rank_reverse_nested, "/utimesrankreadonly", true);
+    Check(FileSystem::KernelStat("/utimesrankwritable/n/rank-blocked.dat",
+                                 &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::KernelOpen("/utimesrankwritable/n/rank-blocked.dat", 0, 0) ==
+                  Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::KernelStat("/utimesrankreadonly/rank-blocked.dat",
+                                     &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              std::filesystem::is_regular_file(rank_reverse_nested / ".kyty-rename-0") &&
+              std::filesystem::exists(rank_reverse_nested / ".kyty-rename-0.meta") &&
+              !std::filesystem::exists(rank_reverse_nested / "rank-blocked.dat"),
+          "a longer writable alias does not authorize recovery inside a nested read-only "
+          "mount");
+    FileSystem::Umount("/utimesrankreadonly");
+    FileSystem::Umount("/utimesrankwritable");
+    std::filesystem::remove_all(rank_reverse_root);
   }
 
   const auto unlink_alias = mount_root / "utimes-unlink-alias";
