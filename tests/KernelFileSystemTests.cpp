@@ -1223,6 +1223,19 @@ void TestUtimes() {
             !std::filesystem::exists(mount_root / ".kyty-rename-0"),
         "rename replaces a maximum-length destination using a short backup name");
   Check(Common::File::DeleteFile(long_destination), "remove long-name rename fixture");
+  const auto missing_parent_dir = mount_root / "utimes-rename-missing-parent";
+  std::filesystem::create_directories(missing_parent_dir);
+  Common::File missing_parent_source;
+  Check(missing_parent_source.Create(missing_parent_dir / "source"),
+        "create missing-parent rename source fixture");
+  missing_parent_source.Close();
+  Check(FileSystem::KernelRename("/savedata0/utimes-rename-missing-parent/source",
+                                 "/savedata0/utimes-rename-missing-parent/newdir/dest") ==
+                OK &&
+            !std::filesystem::exists(missing_parent_dir / "source") &&
+            std::filesystem::is_regular_file(missing_parent_dir / "newdir" / "dest"),
+        "rename creates a missing destination parent directory");
+  std::filesystem::remove_all(missing_parent_dir);
 #ifndef _WIN32
   const auto no_read_dir = mount_root / "utimes-no-read-rename";
   std::filesystem::create_directories(no_read_dir);
@@ -1238,7 +1251,11 @@ void TestUtimes() {
                                std::filesystem::perms::owner_write |
                                    std::filesystem::perms::owner_exec,
                                std::filesystem::perm_options::replace, no_read_error);
-  if (!no_read_error) {
+  std::error_code no_read_probe_error;
+  {
+    std::filesystem::directory_iterator no_read_probe(no_read_dir, no_read_probe_error);
+  }
+  if (!no_read_error && no_read_probe_error) {
     Check(FileSystem::KernelRename("/savedata0/utimes-no-read-rename/source",
                                    "/savedata0/utimes-no-read-rename/destination") ==
                 Libs::LibKernel::KERNEL_ERROR_EIO &&
@@ -1478,7 +1495,9 @@ void TestUtimes() {
           "create unreadable mutation outside fixture");
     unreadable_mutation_outside_file.Close();
     std::error_code unreadable_mutation_error;
-    std::filesystem::permissions(unreadable_mutation_dir, std::filesystem::perms::owner_exec,
+    std::filesystem::permissions(unreadable_mutation_dir,
+                                 std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::owner_exec,
                                  std::filesystem::perm_options::replace,
                                  unreadable_mutation_error);
     const bool unreadable_mutation_ready = !unreadable_mutation_error;

@@ -556,10 +556,24 @@ static bool ReadRenameRecoveryFile(const std::filesystem::path& path, std::strin
 	return true;
 }
 
-static bool PathEntryExists(const std::filesystem::path& path) {
+enum class PathEntryState { Absent, Present, Unknown };
+
+static PathEntryState QueryPathEntry(const std::filesystem::path& path) {
 	std::error_code error;
 	const auto      status = std::filesystem::symlink_status(path, error);
-	return !error && status.type() != std::filesystem::file_type::not_found;
+	if (error) {
+		if (error == std::errc::no_such_file_or_directory ||
+		    error == std::errc::not_a_directory) {
+			return PathEntryState::Absent;
+		}
+		return PathEntryState::Unknown;
+	}
+	return status.type() == std::filesystem::file_type::not_found ? PathEntryState::Absent
+	                                                              : PathEntryState::Present;
+}
+
+static bool PathEntryExists(const std::filesystem::path& path) {
+	return QueryPathEntry(path) == PathEntryState::Present;
 }
 
 static std::string SerializeRenameRecoveryMetadata(std::string_view destination_name,
@@ -1177,12 +1191,19 @@ static void ReconcileRenameRecoveryFileInternal(
 		                         record->backup_identity_known, record->backup_identity,
 		                         record_claim, claimed_path, pinned);
 	};
-	const bool dest_exists = PathEntryExists(destination);
+	const bool dest_exists = QueryPathEntry(destination) == PathEntryState::Present;
 	const bool forward_state =
 	    record->state == RenameRecoveryState::Committed ||
 	    record->state == RenameRecoveryState::Installed ||
 	    (dest_exists && destination_matches_source());
-	if (!PathEntryExists(effective_backup_path)) {
+	const auto backup_state = QueryPathEntry(effective_backup_path);
+	if (backup_state == PathEntryState::Unknown) {
+		// A failed lookup must not be mistaken for a confirmed absent backup: removing the
+		// metadata would discard the only record that can restore the verified backup.
+		report_unresolved();
+		return;
+	}
+	if (backup_state == PathEntryState::Absent) {
 		const bool rolling_back          = record->state == RenameRecoveryState::RollingBack;
 		const bool check_forward_source  = cross_directory && forward_state;
 		if (rolling_back || check_forward_source) {
@@ -1375,6 +1396,17 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
 		return result;
 	}
 	if (!g_mount_points->IsRecoveryPathWritable(directory)) {
+		return result;
+	}
+	const auto directory_state = QueryPathEntry(directory);
+	if (directory_state == PathEntryState::Unknown) {
+		result.scan_failed = true;
+		return result;
+	}
+	if (directory_state == PathEntryState::Absent) {
+		// A missing directory cannot contain recovery records; callers such as rename
+		// create missing destination parents after this scan. Existing unreadable
+		// directories still fail the scan below.
 		return result;
 	}
 	std::error_code                iterator_error;
