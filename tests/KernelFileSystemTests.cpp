@@ -1516,19 +1516,31 @@ void TestUtimes() {
             "/savedata0/utimes-unreadable-mutation-outside.dat",
             "/savedata0/utimes-unreadable-mutation/renamed.dat") ==
             Libs::LibKernel::KERNEL_ERROR_EIO;
+    const bool unreadable_open_blocked =
+        unreadable_mutation_ready &&
+        FileSystem::KernelOpen("/savedata0/utimes-unreadable-mutation/created.dat", 0x202,
+                               0666) == Libs::LibKernel::KERNEL_ERROR_EIO;
+    const bool unreadable_mkdir_blocked =
+        unreadable_mutation_ready &&
+        FileSystem::KernelMkdir("/savedata0/utimes-unreadable-mutation/newdir", 0777) ==
+            Libs::LibKernel::KERNEL_ERROR_EIO;
     std::filesystem::permissions(unreadable_mutation_dir,
                                  std::filesystem::perms::owner_all,
                                  std::filesystem::perm_options::replace,
                                  unreadable_mutation_error);
     Check(unreadable_mutation_ready && unreadable_unlink_blocked &&
               unreadable_rename_source_blocked &&
-              unreadable_rename_destination_blocked &&
+              unreadable_rename_destination_blocked && unreadable_open_blocked &&
+              unreadable_mkdir_blocked &&
               std::filesystem::is_regular_file(unreadable_mutation_target) &&
               !std::filesystem::exists(unreadable_mutation_renamed) &&
+              !std::filesystem::exists(unreadable_mutation_dir / "created.dat") &&
+              !std::filesystem::exists(unreadable_mutation_dir / "newdir") &&
               std::filesystem::is_regular_file(unreadable_mutation_outside) &&
               std::filesystem::is_regular_file(unreadable_mutation_dir / ".kyty-rename-0") &&
               std::filesystem::exists(unreadable_mutation_dir / ".kyty-rename-0.meta"),
-          "unlink and rename refuse mutation when the recovery directory scan fails");
+          "unlink, rename, open with create and mkdir refuse mutation when the recovery "
+          "directory scan fails");
     std::filesystem::remove_all(unreadable_mutation_dir);
     std::filesystem::remove(unreadable_mutation_outside);
   }
@@ -2089,6 +2101,96 @@ void TestUtimes() {
         "destination");
   std::filesystem::remove_all(unresolved_mutation_dir);
 
+  const auto create_unresolved_dir = mount_root / "utimes-open-mkdir-unresolved";
+  Check(create_interrupted_rename_fixture(create_unresolved_dir, "ink-blk.dat",
+                                          "installing"),
+        "create unresolved-evidence open/mkdir fixture");
+  const auto create_unresolved_destination = create_unresolved_dir / "ink-blk.dat";
+  const auto create_unresolved_backup = create_unresolved_dir / ".kyty-rename-0";
+  const auto create_unresolved_meta = create_unresolved_dir / ".kyty-rename-0.meta";
+  const auto create_unresolved_existing = create_unresolved_dir / "unrelated.dat";
+  {
+    Common::File existing_file;
+    Check(existing_file.Create(create_unresolved_existing),
+          "create existing file beside unresolved-evidence open/mkdir fixture");
+    uint32_t written = 0;
+    existing_file.Write("keep", 4, &written);
+    existing_file.Close();
+  }
+  bool create_unresolved_blockers = true;
+  for (uint32_t attempt = 0; attempt < 1024; ++attempt) {
+    Common::File blocker;
+    if (!blocker.Create(create_unresolved_dir /
+                        (".kyty-rename-0.meta.tmp-" + std::to_string(attempt)))) {
+      create_unresolved_blockers = false;
+      break;
+    }
+  }
+  Check(create_unresolved_blockers &&
+            FileSystem::KernelOpen(
+                "/savedata0/utimes-open-mkdir-unresolved/ink-blk.dat", 0x202, 0666) ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            FileSystem::KernelMkdir(
+                "/savedata0/utimes-open-mkdir-unresolved/ink-blk.dat", 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(create_unresolved_destination) &&
+            std::filesystem::is_regular_file(create_unresolved_backup) &&
+            std::filesystem::file_size(create_unresolved_backup) == 1 &&
+            std::filesystem::exists(create_unresolved_meta),
+        "open with O_CREAT and mkdir refuse a destination with unresolved recovery "
+        "evidence");
+  const int create_unrelated_fd = FileSystem::KernelOpen(
+      "/savedata0/utimes-open-mkdir-unresolved/created.dat", 0x202, 0666);
+  Check(create_unrelated_fd >= 3 && FileSystem::KernelClose(create_unrelated_fd) == OK &&
+            std::filesystem::is_regular_file(create_unresolved_dir / "created.dat") &&
+            std::filesystem::is_regular_file(create_unresolved_backup) &&
+            std::filesystem::exists(create_unresolved_meta),
+        "open still creates an unrelated file beside unresolved recovery evidence");
+  const int create_readonly_fd = FileSystem::KernelOpen(
+      "/savedata0/utimes-open-mkdir-unresolved/unrelated.dat", 0, 0);
+  Check(create_readonly_fd >= 3 &&
+            FileSystem::KernelClose(create_readonly_fd) == OK,
+        "read-only open still opens an existing file beside unresolved recovery evidence");
+  Check(FileSystem::KernelMkdir(
+            "/savedata0/utimes-open-mkdir-unresolved/newdir", 0777) == OK &&
+            std::filesystem::is_directory(create_unresolved_dir / "newdir") &&
+            std::filesystem::is_regular_file(create_unresolved_backup) &&
+            std::filesystem::exists(create_unresolved_meta),
+        "mkdir still creates an unrelated directory beside unresolved recovery evidence");
+  std::filesystem::remove_all(create_unresolved_dir);
+
+  const auto truncate_unresolved_dir = mount_root / "utimes-truncate-unresolved";
+  Check(create_interrupted_rename_fixture(truncate_unresolved_dir, "existing.dat",
+                                          "installing"),
+        "create unresolved truncate fixture");
+  const auto truncate_unresolved_path = truncate_unresolved_dir / "existing.dat";
+  {
+    Common::File existing_file;
+    Check(existing_file.Create(truncate_unresolved_path),
+          "create mismatched destination for unresolved truncate fixture");
+    uint32_t written = 0;
+    existing_file.Write("keep", 4, &written);
+    existing_file.Close();
+  }
+  const int truncate_readonly_fd = FileSystem::KernelOpen(
+      "/savedata0/utimes-truncate-unresolved/existing.dat", 0, 0);
+  Check(truncate_readonly_fd >= 3 &&
+            FileSystem::KernelClose(truncate_readonly_fd) == OK &&
+            FileSystem::KernelOpen(
+                "/savedata0/utimes-truncate-unresolved/existing.dat", 0x402, 0666) ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            FileSystem::KernelOpen(
+                "/savedata0/utimes-truncate-unresolved/existing.dat", 0x602, 0666) ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            std::filesystem::is_regular_file(truncate_unresolved_path) &&
+            std::filesystem::file_size(truncate_unresolved_path) == 4 &&
+            std::filesystem::is_regular_file(truncate_unresolved_dir /
+                                             ".kyty-rename-0") &&
+            std::filesystem::exists(truncate_unresolved_dir / ".kyty-rename-0.meta"),
+        "read-only open of an unresolved destination works while truncating it is "
+        "refused");
+  std::filesystem::remove_all(truncate_unresolved_dir);
+
   const auto rolling_back_recovery_dir = mount_root / "utimes-rolling-back-recovery";
   Check(create_interrupted_rename_fixture(rolling_back_recovery_dir,
                                           "resumed-rolling-back.dat", "rolling_back"),
@@ -2568,6 +2670,18 @@ void TestUtimes() {
     return missing_fd == Libs::LibKernel::KERNEL_ERROR_ENOENT;
   }(),
         "open of a terminal dot without a recovery record still reports ENOENT");
+  Check(reset_alias_pending_fixture() &&
+            [&]() {
+              const int case_fd = FileSystem::KernelOpen(
+                  "/savedata0/UTIMES-ALIAS-PENDING-RECOVERY/alias/.", 0, 0);
+              const bool opened = case_fd >= 3 && FileSystem::KernelClose(case_fd) == OK;
+              return opened &&
+                     std::filesystem::is_symlink(alias_pending_dir / "alias") &&
+                     std::filesystem::is_directory(alias_pending_target) &&
+                     !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0") &&
+                     !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta");
+            }(),
+        "case-variant recovery fallback resolves host components case-insensitively");
   std::filesystem::remove_all(alias_pending_dir);
 
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
@@ -2728,6 +2842,123 @@ void TestUtimes() {
     std::filesystem::remove_all(pointer_b);
   }
 
+  // A readable pointer target with a different transaction id must not block mutations in
+  // the pointer's directory.
+  {
+    const auto mismatch_a = mount_root / "utimes-pointer-mismatch-a";
+    const auto mismatch_b = mount_root / "utimes-pointer-mismatch-b";
+    std::filesystem::create_directories(mismatch_a);
+    std::filesystem::create_directories(mismatch_b);
+    const auto mismatch_target = mismatch_b / ".kyty-rename-0.meta";
+    {
+      Common::File target;
+      Check(target.Create(mismatch_target), "create mismatched pointer target record");
+      const std::string target_contents =
+          "kyty-rename-v2\nstate=staged\ntransaction=111\n"
+          "destination_length=1\nsource_length=1\nds";
+      uint32_t written = 0;
+      target.Write(target_contents.data(), static_cast<uint32_t>(target_contents.size()),
+                   &written);
+      target.Close();
+    }
+    const auto mismatch_pointer = mismatch_a / ".kyty-rename-src-0.meta";
+    {
+      Common::File pointer_file;
+      Check(pointer_file.Create(mismatch_pointer),
+            "create mismatched transaction pointer fixture");
+      const std::string pointer_contents = "kyty-rename-pointer-v1\n424242\n" +
+                                           Common::PathToString(mismatch_target);
+      uint32_t written = 0;
+      pointer_file.Write(pointer_contents.data(),
+                         static_cast<uint32_t>(pointer_contents.size()), &written);
+      pointer_file.Close();
+    }
+    Common::File mismatch_unrelated;
+    Check(mismatch_unrelated.Create(mismatch_a / "unrelated.dat"),
+          "create unrelated file in mismatched transaction pointer directory");
+    mismatch_unrelated.Close();
+    Check(FileSystem::KernelUnlink("/savedata0/utimes-pointer-mismatch-a/unrelated.dat") ==
+                OK &&
+            !std::filesystem::exists(mismatch_a / "unrelated.dat") &&
+            std::filesystem::exists(mismatch_pointer) &&
+            std::filesystem::is_regular_file(mismatch_target),
+          "readable pointer target with a different transaction id does not block "
+          "mutations");
+    std::filesystem::remove_all(mismatch_a);
+    std::filesystem::remove_all(mismatch_b);
+  }
+
+#if defined(__linux__)
+  if (geteuid() != 0) {
+    const auto unreadable_a = mount_root / "utimes-pointer-unreadable-a";
+    const auto unreadable_b = mount_root / "utimes-pointer-unreadable-b";
+    std::filesystem::create_directories(unreadable_a);
+    std::filesystem::create_directories(unreadable_b);
+    const auto unreadable_target = unreadable_b / ".kyty-rename-0.meta";
+    {
+      Common::File target;
+      Check(target.Create(unreadable_target),
+            "create unreadable pointer target record");
+      const std::string target_contents = "unreadable-target-record";
+      uint32_t written = 0;
+      target.Write(target_contents.data(), static_cast<uint32_t>(target_contents.size()),
+                   &written);
+      target.Close();
+    }
+    const auto unreadable_pointer = unreadable_a / ".kyty-rename-src-0.meta";
+    {
+      Common::File pointer_file;
+      Check(pointer_file.Create(unreadable_pointer),
+            "create unreadable target pointer fixture");
+      const std::string pointer_contents = "kyty-rename-pointer-v1\n424242\n" +
+                                           Common::PathToString(unreadable_target);
+      uint32_t written = 0;
+      pointer_file.Write(pointer_contents.data(),
+                         static_cast<uint32_t>(pointer_contents.size()), &written);
+      pointer_file.Close();
+    }
+    const auto unreadable_unrelated = unreadable_a / "unrelated.dat";
+    {
+      Common::File unrelated_file;
+      Check(unrelated_file.Create(unreadable_unrelated),
+            "create unrelated file beside unreadable pointer target");
+      unrelated_file.Close();
+    }
+    std::error_code unreadable_error;
+    std::filesystem::permissions(unreadable_target, std::filesystem::perms::none,
+                                 std::filesystem::perm_options::replace, unreadable_error);
+    const bool unreadable_ready = !unreadable_error;
+    Check(unreadable_ready &&
+              FileSystem::KernelUnlink(
+                  "/savedata0/utimes-pointer-unreadable-a/unrelated.dat") ==
+                  Libs::LibKernel::KERNEL_ERROR_EIO &&
+              FileSystem::KernelRename(
+                  "/savedata0/utimes-pointer-unreadable-a/unrelated.dat",
+                  "/savedata0/utimes-pointer-unreadable-a/moved.dat") ==
+                  Libs::LibKernel::KERNEL_ERROR_EIO &&
+              FileSystem::KernelOpen(
+                  "/savedata0/utimes-pointer-unreadable-a/created.dat", 0x202, 0666) ==
+                  Libs::LibKernel::KERNEL_ERROR_EIO &&
+              std::filesystem::is_regular_file(unreadable_unrelated) &&
+              !std::filesystem::exists(unreadable_a / "moved.dat") &&
+              !std::filesystem::exists(unreadable_a / "created.dat") &&
+              std::filesystem::exists(unreadable_pointer) &&
+              std::filesystem::exists(unreadable_target),
+          "unreadable pointer target record retains the pointer and blocks directory "
+          "mutations");
+    std::filesystem::permissions(unreadable_target, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, unreadable_error);
+    Check(FileSystem::KernelUnlink(
+              "/savedata0/utimes-pointer-unreadable-a/unrelated.dat") == OK &&
+              !std::filesystem::exists(unreadable_unrelated) &&
+              std::filesystem::exists(unreadable_pointer) &&
+              std::filesystem::exists(unreadable_target),
+          "restoring pointer target readability stops blocking mismatched mutations");
+    std::filesystem::remove_all(unreadable_a);
+    std::filesystem::remove_all(unreadable_b);
+  }
+#endif
+
   // A writable outer mount must not authorize recovery inside a nested read-only mount: the
   // governing (most specific) guest mount is the read-only one, so a failed lookup leaves the
   // staged record, backup and metadata untouched instead of replaying them.
@@ -2821,6 +3052,155 @@ void TestUtimes() {
     FileSystem::Umount("/utimesrankreadonly");
     FileSystem::Umount("/utimesrankwritable");
     std::filesystem::remove_all(rank_reverse_root);
+  }
+
+  // An unrelated mount whose host root cannot be canonicalized must not block mutations in
+  // every other mount.
+  {
+    const auto unavailable_parent = mount_root / "utimes-f2-unavailable-parent";
+    const auto unavailable_addon = unavailable_parent / "addon";
+    std::filesystem::create_directories(unavailable_addon);
+    const auto unavailable_unrelated = mount_root / "utimes-f2-unrelated.dat";
+    {
+      Common::File unrelated_file;
+      Check(unrelated_file.Create(unavailable_unrelated),
+            "create unrelated file for unavailable mount fixture");
+      unrelated_file.Close();
+    }
+    FileSystem::Mount(unavailable_addon, "/utimesf2unavail");
+#if defined(__linux__)
+    if (geteuid() != 0) {
+      std::error_code unavailable_error;
+      std::filesystem::permissions(unavailable_parent, std::filesystem::perms::none,
+                                   std::filesystem::perm_options::replace,
+                                   unavailable_error);
+      std::error_code probe_error;
+      (void)std::filesystem::weakly_canonical(unavailable_addon, probe_error);
+      const bool parent_inaccessible = !unavailable_error && probe_error;
+      const auto result = parent_inaccessible
+                              ? FileSystem::KernelUnlink("/savedata0/utimes-f2-unrelated.dat")
+                              : OK;
+      std::filesystem::permissions(unavailable_parent,
+                                   std::filesystem::perms::owner_all,
+                                   std::filesystem::perm_options::replace,
+                                   unavailable_error);
+      Check(parent_inaccessible && result == OK &&
+                !std::filesystem::exists(unavailable_unrelated),
+            "an inaccessible unrelated mount does not block unlink in another mount");
+    }
+#endif
+    FileSystem::Umount("/utimesf2unavail");
+    std::filesystem::remove_all(unavailable_parent);
+    std::filesystem::remove(unavailable_unrelated);
+  }
+
+  // An unavailable nested read-only mount still yields Unknown for paths inside the
+  // canonical root recorded at mount time, even through a writable outer mount.
+  {
+    const auto loop_root = mount_root / "utimes-f2-loop";
+    const auto loop_real = loop_root / "r";
+    const auto loop_nested = loop_real / "n";
+    std::filesystem::create_directories(loop_nested);
+    const auto loop_alias = loop_root / "mountlink";
+    const auto loop_target = loop_nested / "target.dat";
+    std::error_code loop_error;
+    std::filesystem::create_directory_symlink(loop_nested, loop_alias, loop_error);
+    {
+      Common::File target_file;
+      Check(!loop_error && target_file.Create(loop_target),
+            "create unavailable nested read-only mount fixture");
+      target_file.Close();
+    }
+    if (!loop_error) {
+      FileSystem::Mount(loop_alias, "/utimesf2readonly", true);
+      std::filesystem::remove(loop_alias, loop_error);
+      std::filesystem::create_symlink(loop_alias, loop_alias, loop_error);
+      const bool loop_ready = !loop_error;
+      Check(loop_ready &&
+                FileSystem::KernelUnlink(
+                    "/savedata0/utimes-f2-loop/r/n/target.dat") ==
+                    Libs::LibKernel::KERNEL_ERROR_EIO &&
+                std::filesystem::is_regular_file(loop_target),
+            "an unavailable nested read-only mount still blocks mutations beneath its "
+            "recorded canonical root");
+      FileSystem::Umount("/utimesf2readonly");
+      std::filesystem::remove(loop_alias, loop_error);
+      Check(FileSystem::KernelUnlink("/savedata0/utimes-f2-loop/r/n/target.dat") == OK &&
+                !std::filesystem::exists(loop_target),
+            "removing the unavailable nested read-only mount allows the mutation");
+    }
+    std::filesystem::remove_all(loop_root);
+  }
+
+  // Recovery fallback must follow ResolvePath's symlink-aware component walk: parent
+  // traversal after a directory symlink stays in read-only mount A and must not select the
+  // writable mount B named later by the raw path.
+  {
+    const auto symlink_a = mount_root / "utimes-f5-a";
+    const auto symlink_b = mount_root / "utimes-f5-b";
+    const auto symlink_a_dir = symlink_a / "sub" / "dir";
+    std::filesystem::create_directories(symlink_a_dir);
+    std::filesystem::create_directories(symlink_b);
+    std::error_code symlink_error;
+    std::filesystem::create_directory_symlink(symlink_a_dir, symlink_a / "link",
+                                              symlink_error);
+    Check(!symlink_error &&
+              create_interrupted_rename_fixture(symlink_b, "missing", "staged"),
+          "create symlink-aware cross-mount recovery fixtures");
+    if (!symlink_error) {
+      FileSystem::Mount(symlink_a, "/utimes-symlink-a", true);
+      FileSystem::Mount(symlink_b, "/utimes-symlink-b");
+      Check(FileSystem::KernelCheckReachability(
+                "/utimes-symlink-a/link/../../utimes-symlink-b/missing/.") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+                !std::filesystem::exists(symlink_b / "missing") &&
+                std::filesystem::is_regular_file(symlink_b / ".kyty-rename-0") &&
+                std::filesystem::exists(symlink_b / ".kyty-rename-0.meta") &&
+                std::filesystem::is_regular_file(symlink_b / "source"),
+            "recovery fallback follows directory symlink parent traversal and does not "
+            "replay the writable mount");
+      FileSystem::Umount("/utimes-symlink-b");
+      FileSystem::Umount("/utimes-symlink-a");
+    }
+    std::filesystem::remove_all(symlink_a);
+    std::filesystem::remove_all(symlink_b);
+  }
+
+  // With a writable governing mount A, the same walk reconciles A's records and leaves B
+  // untouched.
+  {
+    const auto symlink_aw = mount_root / "utimes-f5-wa";
+    const auto symlink_bw = mount_root / "utimes-f5-wb";
+    const auto symlink_aw_dir = symlink_aw / "sub" / "dir";
+    std::filesystem::create_directories(symlink_aw_dir);
+    std::filesystem::create_directories(symlink_bw);
+    std::error_code symlink_error;
+    std::filesystem::create_directory_symlink(symlink_aw_dir, symlink_aw / "link",
+                                              symlink_error);
+    Check(!symlink_error &&
+              create_interrupted_rename_fixture(symlink_aw, "a-restored.dat", "staged") &&
+              create_interrupted_rename_fixture(symlink_bw, "missing", "staged"),
+          "create writable symlink-aware cross-mount recovery fixtures");
+    if (!symlink_error) {
+      FileSystem::Mount(symlink_aw, "/utimes-symlink-wa");
+      FileSystem::Mount(symlink_bw, "/utimes-symlink-wb");
+      Check(FileSystem::KernelCheckReachability(
+                "/utimes-symlink-wa/link/../../utimes-symlink-wb/missing/.") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+                std::filesystem::is_regular_file(symlink_aw / "a-restored.dat") &&
+                !std::filesystem::exists(symlink_aw / ".kyty-rename-0") &&
+                !std::filesystem::exists(symlink_aw / ".kyty-rename-0.meta") &&
+                !std::filesystem::exists(symlink_bw / "missing") &&
+                std::filesystem::is_regular_file(symlink_bw / ".kyty-rename-0") &&
+                std::filesystem::exists(symlink_bw / ".kyty-rename-0.meta") &&
+                std::filesystem::is_regular_file(symlink_bw / "source"),
+            "recovery fallback reconciles its governing writable mount without replaying "
+            "the other mount");
+      FileSystem::Umount("/utimes-symlink-wb");
+      FileSystem::Umount("/utimes-symlink-wa");
+    }
+    std::filesystem::remove_all(symlink_aw);
+    std::filesystem::remove_all(symlink_bw);
   }
 
   const auto unlink_alias = mount_root / "utimes-unlink-alias";

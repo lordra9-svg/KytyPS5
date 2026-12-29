@@ -81,10 +81,14 @@ enum class RecoveryPathAuthorization {
 	Unknown,
 };
 
+static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::path& path);
+static std::filesystem::path StripTrailingSeparators(std::filesystem::path path);
+
 class MountPoints {
 public:
 	struct MountPair {
 		std::filesystem::path dir;
+		std::filesystem::path canonical_dir;
 		std::string           point;
 		std::shared_ptr<Common::ArchiveReader> archive;
 		bool                                   read_only;
@@ -125,6 +129,17 @@ public:
 	    const std::filesystem::path& host_path);
 
 private:
+	struct ResolvePathTrace {
+		bool                  valid = true;
+		const MountPair*      mount = nullptr;
+		std::filesystem::path deepest_existing_dir;
+	};
+
+	std::filesystem::path ResolvePathInternal(
+	    std::string_view mounted_name, bool* read_only, bool allow_missing_directory,
+	    std::filesystem::path* mount_root, bool follow_final_symlink, uint64_t* mount_id,
+	    std::shared_ptr<Common::ArchiveReader>* archive_reader, ResolvePathTrace* trace);
+
 	std::vector<MountPair> m_mount_pairs;
 	Common::Mutex          m_mutex;
 	uint64_t               m_next_mount_id = 1;
@@ -357,8 +372,9 @@ void MountPoints::Mount(const std::filesystem::path& folder, const std::string& 
 	Umount(point_str);
 
 	MountPair p;
-	p.dir       = folder;
-	p.point     = point_str;
+	p.dir           = folder;
+	p.canonical_dir = StripTrailingSeparators(ResolveCanonicalHostPath(folder));
+	p.point         = point_str;
 	p.archive   = Common::OpenArchive(folder);
 	p.read_only = read_only || Common::IsArchivePath(folder);
 	p.id        = m_next_mount_id++;
@@ -1054,8 +1070,10 @@ static void ReconcileRenameRecoveryFileInternal(
 		if (depth < 2 && IsRenameMetaName(pointer_name) &&
 		    IsRenameRecoveryName(pointer_name) && pointer->target_meta != meta_path) {
 			std::string target_contents;
-			bool        transaction_matches = false;
-			if (ReadRenameRecoveryFile(pointer->target_meta, target_contents)) {
+			const bool  target_readable =
+			    ReadRenameRecoveryFile(pointer->target_meta, target_contents);
+			bool transaction_matches = false;
+			if (target_readable) {
 				const auto target_record = ParseRenameRecoveryMetadata(target_contents);
 				transaction_matches =
 				    target_record && target_record->has_transaction &&
@@ -1079,6 +1097,12 @@ static void ReconcileRenameRecoveryFileInternal(
 				if (target_state == PathEntryState::Absent) {
 					std::error_code remove_error;
 					pointer_removed = std::filesystem::remove(meta_path, remove_error);
+				} else if (!target_readable) {
+					// The target record exists but could not be read, so its contents and
+					// transaction cannot be checked. Retain the pointer and block mutations
+					// of the directory it still affects instead of silently dropping it.
+					unresolved.push_back({meta_path, {}, {}});
+					pointer_reported = true;
 				} else if (target_state == PathEntryState::Unknown) {
 					// Keep the pointer and report it explicitly: the final fallback below
 					// parses pointer format as recovery metadata, which rejects it.
@@ -1771,6 +1795,23 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
                                                    bool follow_final_symlink, uint64_t* mount_id,
                                                    std::shared_ptr<Common::ArchiveReader>* archive_reader) {
 	Common::LockGuard lock(m_mutex);
+	return ResolvePathInternal(mounted_name, read_only, allow_missing_directory, mount_root,
+	                           follow_final_symlink, mount_id, archive_reader, nullptr);
+}
+
+std::filesystem::path MountPoints::ResolvePathInternal(
+    std::string_view mounted_name, bool* read_only, bool allow_missing_directory,
+    std::filesystem::path* mount_root, bool follow_final_symlink, uint64_t* mount_id,
+    std::shared_ptr<Common::ArchiveReader>* archive_reader, ResolvePathTrace* trace) {
+	if (trace != nullptr) {
+		*trace = ResolvePathTrace {};
+	}
+	const auto abort_walk = [trace]() -> std::filesystem::path {
+		if (trace != nullptr) {
+			trace->valid = false;
+		}
+		return {};
+	};
 	if (mount_id != nullptr) {
 		*mount_id = 0;
 	}
@@ -1780,7 +1821,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 
 	const std::string             raw = Common::FixFilenameSlash(mounted_name);
 	if (raw.empty() || raw[0] != '/') {
-		return {};
+		return abort_walk();
 	}
 	std::vector<std::string_view> raw_components;
 	for (size_t pos = 0; pos < raw.size();) {
@@ -1899,7 +1940,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			        ? Common::GetArchiveInfo(current_mount->archive, current_host)
 			        : Common::File::GetInfo(current_host);
 			if (!info || info->is_file) {
-				return {};
+				return abort_walk();
 			}
 			bool at_mount_root = false;
 			if (Common::IsArchivePath(current_mount->dir)) {
@@ -1915,7 +1956,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			if (at_mount_root) {
 				if (enclosing_stack.empty()) {
 					if (current_mount != root_mount || root_mount == nullptr) {
-						return {};
+						return abort_walk();
 					}
 				} else {
 					auto saved = std::move(enclosing_stack.back());
@@ -1930,7 +1971,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			} else {
 				const auto parent = current_host.parent_path();
 				if (parent.empty() || !IsHostPathWithinMount(parent, current_mount->dir)) {
-					return {};
+					return abort_walk();
 				}
 				current_host = parent;
 				in_virtual_archive = Common::IsArchivePath(current_host);
@@ -1946,7 +1987,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			if (IsRenameTempName(component) || current_mount == nullptr ||
 			    IsRenameRecoveryArtifact(current_host, component) ||
 			    !PathEntryExists(current_host / Common::PathFromUtf8(std::string(component)))) {
-				return {};
+				return abort_walk();
 			}
 		}
 
@@ -1976,7 +2017,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				guest_components = std::move(candidate);
 				++i;
 			} else {
-				return {};
+				return abort_walk();
 			}
 			continue;
 		}
@@ -2037,7 +2078,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			const auto canonical_archive = ResolveCanonicalHostPath(resolved_archive);
 			if (canonical_archive.empty() ||
 			    !IsHostPathWithinMount(canonical_archive, current_mount->dir)) {
-				return {};
+				return abort_walk();
 			}
 			// Keep the archive-marker component virtual and literal. Following a native symlink
 			// named "game.zar!" would redirect later members to unrelated native I/O.
@@ -2050,7 +2091,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		const auto resolved = ResolveHostComponentPath(candidate);
 		if (!in_virtual_archive && !Common::IsArchivePath(current_mount->dir) &&
 		    IsRenameRecoveryArtifactPath(resolved)) {
-			return {};
+			return abort_walk();
 		}
 		std::error_code error;
 		const auto      status = std::filesystem::symlink_status(resolved, error);
@@ -2058,27 +2099,27 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			if (follow_final_symlink || has_following_component) {
 				const auto target = ResolveCanonicalHostPath(resolved);
 				if (target.empty() || !IsHostPathWithinMount(target, current_mount->dir)) {
-					return {};
+					return abort_walk();
 				}
 				const auto canonical_root = ResolveCanonicalHostPath(current_mount->dir);
 				if (canonical_root.empty()) {
-					return {};
+					return abort_walk();
 				}
 				const auto target_relative = target.lexically_relative(canonical_root);
 				if (target_relative.empty()) {
-					return {};
+					return abort_walk();
 				}
 				const auto target_path = target_relative == "."
 				                             ? current_mount->dir
 				                             : current_mount->dir / target_relative;
 				if (!in_virtual_archive && IsRenameRecoveryArtifactPath(target_path)) {
-					return {};
+					return abort_walk();
 				}
 				current_host = target_path;
 				via_symlink = true;
 			} else {
 				if (directory_qualified && !allow_missing_directory) {
-					return {};
+					return abort_walk();
 				}
 				current_host = resolved;
 			}
@@ -2090,7 +2131,33 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 	}
 
 	if (current_mount == nullptr) {
-		return {};
+		return abort_walk();
+	}
+
+	if (trace != nullptr) {
+		trace->mount = current_mount;
+		trace->deepest_existing_dir = [&]() -> std::filesystem::path {
+			const auto root = StripTrailingSeparators(current_mount->dir);
+			if (!root.empty() && !Common::IsArchivePath(current_mount->dir)) {
+				auto current = StripTrailingSeparators(current_host);
+				while (!current.empty() && IsHostPathLexicallyWithin(current, root)) {
+					std::error_code directory_error;
+					if (std::filesystem::is_directory(current, directory_error) &&
+					    !directory_error) {
+						return current;
+					}
+					if (SameHostPath(current, root) || !current.has_parent_path()) {
+						break;
+					}
+					const auto parent = current.parent_path();
+					if (parent == current) {
+						break;
+					}
+					current = parent;
+				}
+			}
+			return {};
+		}();
 	}
 
 	const auto& p = *current_mount;
@@ -2178,101 +2245,34 @@ bool MountPoints::FindWritableMountForGuestPath(std::string_view mounted_name,
                                                 std::filesystem::path& existing_dir) {
 	mount_root.clear();
 	existing_dir.clear();
-	const std::string normalized = NormalizeGuestPath(mounted_name);
-	if (normalized.empty() || normalized[0] != '/') {
-		return false;
-	}
-	std::vector<std::string_view> components;
-	for (size_t pos = 0; pos < normalized.size();) {
-		while (pos < normalized.size() && normalized[pos] == '/') {
-			++pos;
-		}
-		const size_t start = pos;
-		while (pos < normalized.size() && normalized[pos] != '/') {
-			++pos;
-		}
-		if (start != pos) {
-			components.emplace_back(normalized.data() + start, pos - start);
-		}
-	}
 	Common::LockGuard lock(m_mutex);
-	const MountPair*  best = nullptr;
-	size_t            best_components = 0;
-	// Select the governing guest mount across every mount, including read-only and
-	// archive-backed registrations. Filtering those out first would let a writable outer
-	// mount authorize recovery beneath a read-only or archive nested mount.
-	for (const auto& mount: m_mount_pairs) {
-		std::vector<std::string_view> point_components;
-		for (size_t pos = 0; pos < static_cast<size_t>(mount.point.size());) {
-			while (pos < mount.point.size() && mount.point[pos] == '/') {
-				++pos;
-			}
-			const size_t start = pos;
-			while (pos < mount.point.size() && mount.point[pos] != '/') {
-				++pos;
-			}
-			if (start != pos) {
-				point_components.emplace_back(mount.point.data() + start, pos - start);
-			}
-		}
-		if (point_components.size() > components.size()) {
-			continue;
-		}
-		bool matches = true;
-		for (size_t i = 0; i < point_components.size(); ++i) {
-			if (point_components[i] != components[i]) {
-				matches = false;
-				break;
-			}
-		}
-		if (!matches) {
-			continue;
-		}
-		if (best == nullptr || point_components.size() > best_components) {
-			best           = &mount;
-			best_components = point_components.size();
-		}
-	}
-	if (best == nullptr || Common::IsArchivePath(best->dir) || best->read_only) {
+	// Share ResolvePath's symlink-aware component walk (including component-wise
+	// case-insensitive host resolution through ResolveHostComponentPath) so the recovery
+	// fallback selects the same governing mount for the raw guest path. A structural
+	// resolution failure (for example an escaping symlink or parent traversal across a
+	// mount boundary) returns false instead of guessing a mount.
+	ResolvePathTrace trace;
+	bool read_only = false;
+	uint64_t mount_id = 0;
+	std::shared_ptr<Common::ArchiveReader> archive_reader;
+	(void)ResolvePathInternal(mounted_name, &read_only, true, nullptr, true, &mount_id,
+	                          &archive_reader, &trace);
+	if (!trace.valid || trace.mount == nullptr) {
 		return false;
 	}
-	const auto root = StripTrailingSeparators(best->dir);
+	const auto& governing = *trace.mount;
+	// Filter read-only and archive-backed mounts only after selecting the governing mount:
+	// a writable outer mount never authorizes recovery beneath a nested read-only mount.
+	if (Common::IsArchivePath(governing.dir) || governing.read_only) {
+		return false;
+	}
+	const auto root = StripTrailingSeparators(governing.dir);
 	std::error_code root_error;
 	if (root.empty() || !std::filesystem::is_directory(root, root_error) || root_error) {
 		return false;
 	}
-	auto current = root;
-	for (size_t i = best_components; i < components.size(); ++i) {
-		auto component = Common::PathFromUtf8(std::string(components[i]));
-		if (Common::IsArchivePath(component)) {
-			// Archive markers and members are not host rename-recovery locations.
-			break;
-		}
-		const auto candidate = current / component;
-		std::error_code error;
-		const auto      status = std::filesystem::symlink_status(candidate, error);
-		if (error || status.type() == std::filesystem::file_type::not_found) {
-			break;
-		}
-		if (std::filesystem::is_symlink(status)) {
-			const auto canonical = ResolveCanonicalHostPath(candidate);
-			std::error_code canonical_error;
-			if (canonical.empty() || !IsHostPathWithinMount(canonical, root) ||
-			    !std::filesystem::is_directory(canonical, canonical_error) ||
-			    canonical_error) {
-				break;
-			}
-			current = canonical;
-			continue;
-		}
-		if (!std::filesystem::is_directory(status)) {
-			// A non-directory entry cannot be an ancestor directory of the target.
-			break;
-		}
-		current = candidate;
-	}
-	mount_root  = best->dir;
-	existing_dir = current;
+	mount_root = governing.dir;
+	existing_dir = trace.deepest_existing_dir.empty() ? root : trace.deepest_existing_dir;
 	return true;
 }
 
@@ -2301,14 +2301,25 @@ RecoveryPathAuthorization MountPoints::IsRecoveryPathWritable(
 	std::filesystem::path        best_root;
 	bool                         mount_lookup_unknown = false;
 	for (const auto& mount: m_mount_pairs) {
-		const auto root = StripTrailingSeparators(ResolveCanonicalHostPath(mount.dir));
-		if (root.empty()) {
-			// A mount root that cannot be canonicalized could still be the governing mount
-			// for path; report unknown authorization instead of silently skipping it.
-			mount_lookup_unknown = true;
-			continue;
+		auto root = StripTrailingSeparators(ResolveCanonicalHostPath(mount.dir));
+		const bool root_unavailable = root.empty();
+		if (root_unavailable) {
+			// An unavailable mount root (for example its host parent lost search permission)
+			// must not block unrelated paths. Fall back to the canonical root recorded at mount
+			// time and only report Unknown when that root could govern path. If no root was
+			// recorded, containment cannot be ruled out conservatively.
+			root = StripTrailingSeparators(mount.canonical_dir);
+			if (root.empty()) {
+				mount_lookup_unknown = true;
+				continue;
+			}
 		}
 		if (!IsCanonicalHostPathWithinMount(canonical_path, root)) {
+			continue;
+		}
+		if (root_unavailable) {
+			// This unavailable mount could govern path; do not guess its authorization.
+			mount_lookup_unknown = true;
 			continue;
 		}
 		if (best_root.empty() || root.native().size() > best_root.native().size()) {
@@ -2385,6 +2396,10 @@ static std::optional<Common::File::Info> GetResolvedInfo(
 	}
 	return Common::File::GetInfo(real_name);
 }
+
+static bool CheckUnresolvedRecoveryForMutation(
+    const ReconcileRenameBackupsResult& scan, const std::filesystem::path& directory,
+    const std::filesystem::path& host_target);
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
@@ -2568,7 +2583,26 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	} else {
 		bool result = false;
 
-		if (creat && (!file_exist || trunc)) {
+		const bool creates = creat && (!file_exist || trunc);
+		const bool truncates_existing =
+		    trunc && rw_mode != Common::File::Mode::Read;
+		const bool guarded_mutation =
+		    !read_only && !Common::IsArchivePath(file->real_name) &&
+		    (creates || truncates_existing);
+		std::unique_lock<std::mutex> mutation_lock(g_file_mutation_mutex,
+		                                           std::defer_lock);
+		if (guarded_mutation) {
+			mutation_lock.lock();
+			const auto recovery_scan =
+			    ReconcileRenameBackupsCollect(file->real_name.parent_path());
+			if (!CheckUnresolvedRecoveryForMutation(
+			        recovery_scan, file->real_name.parent_path(), file->real_name)) {
+				g_files->DeleteDescriptor(descriptor);
+				return KERNEL_ERROR_EIO;
+			}
+		}
+
+		if (creates) {
 			Common::File::CreateDirectories(file->real_name.parent_path());
 			result = file->f.Create(file->real_name);
 
@@ -4400,7 +4434,12 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
 	if (!read_only) {
-		ReconcileRenameBackups(real_name.parent_path());
+		const auto recovery_scan =
+		    ReconcileRenameBackupsCollect(real_name.parent_path());
+		if (!CheckUnresolvedRecoveryForMutation(recovery_scan, real_name.parent_path(),
+		                                        real_name)) {
+			return KERNEL_ERROR_EIO;
+		}
 	}
 
 	std::error_code link_error;
