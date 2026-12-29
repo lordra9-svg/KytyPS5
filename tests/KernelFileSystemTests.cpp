@@ -3097,6 +3097,162 @@ void TestUtimes() {
     std::filesystem::remove_all(denied_outer);
   }
 
+  // A staged directory symlink recorded in an ancestor directory that is denied by a nested
+  // read-only mount must block mutations beneath its unresolved destination through the
+  // writable outer mount, while unrelated entries still work and the record is replayed once
+  // the read-only mount is removed.
+  {
+    const auto f1c_outer = mount_root / "utimes-f1c-outer";
+    const auto f1c_pending = f1c_outer / "pending";
+    const auto f1c_target = f1c_pending / "target-dir";
+    std::filesystem::create_directories(f1c_target);
+    Common::File f1c_source;
+    Check(f1c_source.Create(f1c_outer / "source"), "create F1 ancestor rename source fixture");
+    f1c_source.Close();
+    Check(create_interrupted_rename_fixture(f1c_pending, "alias", "staged",
+                                            std::filesystem::path("target-dir")),
+          "create nested read-only staged directory symlink fixture");
+    FileSystem::Mount(f1c_outer, "/utimes-f1c-outer");
+    FileSystem::Mount(f1c_pending, "/utimes-f1c-locked", true);
+    const auto f1c_artifacts_intact = [&]() {
+      return std::filesystem::is_symlink(f1c_pending / ".kyty-rename-0") &&
+             std::filesystem::exists(f1c_pending / ".kyty-rename-0.meta") &&
+             std::filesystem::is_regular_file(f1c_pending / "source");
+    };
+    Check(f1c_artifacts_intact() &&
+              !std::filesystem::exists(f1c_pending / "alias") &&
+              FileSystem::KernelRename("/utimes-f1c-outer/source",
+                                       "/utimes-f1c-outer/pending/alias/new") ==
+                  Libs::LibKernel::KERNEL_ERROR_EIO &&
+              std::filesystem::is_regular_file(f1c_outer / "source") &&
+              !std::filesystem::exists(f1c_pending / "alias") &&
+              f1c_artifacts_intact(),
+          "rename beneath an unresolved denied-ancestor destination is refused");
+    Check(FileSystem::KernelOpen("/utimes-f1c-outer/pending/alias/created.dat", 0x202,
+                                 0666) ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+              !std::filesystem::exists(f1c_pending / "alias") &&
+              !std::filesystem::exists(f1c_pending / "alias" / "created.dat") &&
+              f1c_artifacts_intact(),
+          "open creation beneath an unresolved denied-ancestor destination is refused");
+    const int f1c_unrelated_fd = FileSystem::KernelOpen(
+        "/utimes-f1c-outer/pending/unrelated.dat", 0x202, 0666);
+    Check(f1c_unrelated_fd >= 3 && FileSystem::KernelClose(f1c_unrelated_fd) == OK &&
+              std::filesystem::is_regular_file(f1c_pending / "unrelated.dat") &&
+              f1c_artifacts_intact(),
+          "unrelated creation beside the denied ancestor still works");
+    Check(FileSystem::KernelUnlink("/utimes-f1c-outer/pending/unrelated.dat") == OK &&
+              !std::filesystem::exists(f1c_pending / "unrelated.dat") &&
+              f1c_artifacts_intact(),
+          "unrelated unlink beside the denied ancestor still works");
+    FileSystem::Umount("/utimes-f1c-locked");
+    Check(FileSystem::KernelStat("/utimes-f1c-outer/pending/alias", &recovered_stat) == OK &&
+              std::filesystem::is_symlink(f1c_pending / "alias") &&
+              std::filesystem::is_directory(f1c_target) &&
+              !std::filesystem::exists(f1c_pending / ".kyty-rename-0") &&
+              !std::filesystem::exists(f1c_pending / ".kyty-rename-0.meta"),
+          "writable reconciliation restores the staged directory symlink after the read-only "
+          "mount is removed");
+    FileSystem::Umount("/utimes-f1c-outer");
+    std::filesystem::remove_all(f1c_outer);
+  }
+
+  // Creation decisions stay correct when recovery records are present: O_CREAT without
+  // O_TRUNC keeps existing contents, O_CREAT|O_EXCL reports EEXIST, outward symlinks stay
+  // rejected, and ordinary staged recovery still restores and retires its metadata.
+  {
+    const auto f2_flags_dir = mount_root / "utimes-f2-open-flags";
+    std::filesystem::create_directories(f2_flags_dir);
+    const auto f2_existing = f2_flags_dir / "existing.dat";
+    {
+      Common::File existing;
+      Check(existing.Create(f2_existing), "create existing F2 open fixture");
+      uint32_t written = 0;
+      existing.Write("keep", 4, &written);
+      existing.Close();
+    }
+    const int f2_creat_fd = FileSystem::KernelOpen(
+        "/savedata0/utimes-f2-open-flags/existing.dat", 0x202, 0666);
+    Check(f2_creat_fd >= 3 && FileSystem::KernelClose(f2_creat_fd) == OK &&
+              std::filesystem::is_regular_file(f2_existing) &&
+              std::filesystem::file_size(f2_existing) == 4,
+          "O_CREAT without O_TRUNC preserves an existing regular file");
+    Check(FileSystem::KernelOpen("/savedata0/utimes-f2-open-flags/existing.dat", 0xa02,
+                                 0666) == Libs::LibKernel::KERNEL_ERROR_EEXIST &&
+              std::filesystem::file_size(f2_existing) == 4,
+          "O_CREAT with O_EXCL reports EEXIST for an existing regular file");
+    const int f2_create_new_fd = FileSystem::KernelOpen(
+        "/savedata0/utimes-f2-open-flags/new.dat", 0x202, 0666);
+    Check(f2_create_new_fd >= 3 && FileSystem::KernelClose(f2_create_new_fd) == OK &&
+              std::filesystem::is_regular_file(f2_flags_dir / "new.dat"),
+          "O_CREAT still creates a missing regular file");
+    const int f2_trunc_fd = FileSystem::KernelOpen(
+        "/savedata0/utimes-f2-open-flags/existing.dat", 0x602, 0666);
+    Check(f2_trunc_fd >= 3 && FileSystem::KernelClose(f2_trunc_fd) == OK &&
+              std::filesystem::is_regular_file(f2_existing) &&
+              std::filesystem::file_size(f2_existing) == 0,
+          "O_CREAT with O_TRUNC truncates an existing regular file");
+    {
+      Common::File rewrite;
+      Check(rewrite.Open(f2_existing, Common::File::Mode::ReadWrite),
+            "reopen F2 open fixture for write");
+      uint32_t written = 0;
+      rewrite.Write("keep", 4, &written);
+      rewrite.Close();
+    }
+    const auto f2_outside = mount_root.parent_path() /
+                            (mount_root.filename().string() + "-utimes-open-outside.dat");
+    {
+      Common::File outside_fixture;
+      Check(outside_fixture.Create(f2_outside), "create F2 open escape target fixture");
+      uint32_t written = 0;
+      outside_fixture.Write("safe", 4, &written);
+      outside_fixture.Close();
+    }
+    std::error_code f2_link_error;
+    const auto f2_outside_link = f2_flags_dir / "outward-link";
+    std::filesystem::create_symlink(f2_outside, f2_outside_link, f2_link_error);
+    Check(!f2_link_error &&
+              FileSystem::KernelOpen("/savedata0/utimes-f2-open-flags/outward-link", 0x202,
+                                     0666) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              std::filesystem::is_symlink(f2_outside_link) &&
+              std::filesystem::file_size(f2_outside) == 4,
+          "O_CREAT through an outward symlink is rejected and leaves the outside target "
+          "untouched");
+    std::filesystem::remove(f2_outside_link, f2_link_error);
+    std::filesystem::remove(f2_outside, f2_link_error);
+    std::filesystem::remove_all(f2_flags_dir);
+
+    const auto f2_recover_dir = mount_root / "utimes-f2-open-recovery";
+    Check(create_interrupted_rename_fixture(f2_recover_dir, "restored.dat", "staged"),
+          "create F2 normal staged file recovery fixture");
+    const int f2_recovery_fd = FileSystem::KernelOpen(
+        "/savedata0/utimes-f2-open-recovery/restored.dat", 0x202, 0666);
+    Check(f2_recovery_fd >= 3 && FileSystem::KernelClose(f2_recovery_fd) == OK &&
+              std::filesystem::is_regular_file(f2_recover_dir / "restored.dat") &&
+              std::filesystem::file_size(f2_recover_dir / "restored.dat") == 1 &&
+              !std::filesystem::exists(f2_recover_dir / ".kyty-rename-0") &&
+              !std::filesystem::exists(f2_recover_dir / ".kyty-rename-0.meta"),
+          "O_CREAT open reconciles a staged regular file without truncating it");
+    std::filesystem::remove_all(f2_recover_dir);
+
+    const auto f2_alias_dir = mount_root / "utimes-f2-open-alias";
+    const auto f2_alias_target = f2_alias_dir / "target-dir";
+    std::filesystem::create_directories(f2_alias_target);
+    Check(create_interrupted_rename_fixture(f2_alias_dir, "alias", "staged",
+                                            f2_alias_target),
+          "create F2 staged directory symlink open fixture");
+    const int f2_alias_fd = FileSystem::KernelOpen(
+        "/savedata0/utimes-f2-open-alias/alias/created.dat", 0x202, 0666);
+    Check(f2_alias_fd >= 3 && FileSystem::KernelClose(f2_alias_fd) == OK &&
+              std::filesystem::is_symlink(f2_alias_dir / "alias") &&
+              std::filesystem::is_regular_file(f2_alias_target / "created.dat") &&
+              !std::filesystem::exists(f2_alias_dir / ".kyty-rename-0") &&
+              !std::filesystem::exists(f2_alias_dir / ".kyty-rename-0.meta"),
+          "O_CREAT open reconciles a staged directory symlink and creates in its target");
+    std::filesystem::remove_all(f2_alias_dir);
+  }
+
   // A longer symlink spelling of the same backing directory must not decide mount
   // governance: mounts are ranked by their canonical root.
   {

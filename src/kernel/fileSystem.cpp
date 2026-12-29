@@ -1593,6 +1593,60 @@ static bool SameHostPath(const std::filesystem::path& a, const std::filesystem::
 #endif
 }
 
+// Reconcile every existing ancestor directory of path inside mount_root (from mount_root down
+// to the parent) and collect the records that remain unresolved. Callers hold
+// g_file_mutation_mutex; this helper never locks. Missing or non-directory ancestors are
+// skipped like ReconcileRenameBackupAncestorsLocked, and lexical containment keeps the scan
+// inside the governing mount. An ancestor whose state cannot be determined marks the scan
+// failed so callers refuse the mutation instead of treating it as empty.
+static ReconcileRenameBackupsResult ReconcileRenameBackupAncestorsCollectLocked(
+    const std::filesystem::path& path, const std::filesystem::path& mount_root) {
+	ReconcileRenameBackupsResult result;
+	if (path.empty() || mount_root.empty() || g_mount_points == nullptr) {
+		return result;
+	}
+	const auto root   = StripTrailingSeparators(mount_root);
+	const auto parent = StripTrailingSeparators(path.parent_path());
+	if (root.empty() || parent.empty() || !IsHostPathLexicallyWithin(parent, root)) {
+		return result;
+	}
+	std::vector<std::filesystem::path> directories;
+	for (auto current = parent;;) {
+		directories.push_back(current);
+		if (SameHostPath(current, root) || !current.has_parent_path()) {
+			break;
+		}
+		const auto next = current.parent_path();
+		if (next == current) {
+			break;
+		}
+		current = next;
+	}
+	std::reverse(directories.begin(), directories.end());
+	for (const auto& directory: directories) {
+		const auto state = QueryPathEntry(directory);
+		if (state == PathEntryState::Absent) {
+			continue;
+		}
+		if (state == PathEntryState::Unknown) {
+			result.scan_failed = true;
+			continue;
+		}
+		std::error_code error;
+		if (!std::filesystem::is_directory(directory, error)) {
+			if (error && error != std::errc::not_a_directory) {
+				result.scan_failed = true;
+			}
+			continue;
+		}
+		auto scan = ReconcileRenameBackupsCollect(directory);
+		result.scan_failed = result.scan_failed || scan.scan_failed;
+		result.unresolved.insert(result.unresolved.end(), scan.unresolved.begin(),
+		                         scan.unresolved.end());
+	}
+	return result;
+}
+
 // Reconcile pending ancestor directories of a host path inside its writable mount (mount root
 // down to the parent) so a staged directory symlink that temporarily hid a descendant is
 // restored before the descendant is resolved again. Never scans outside mount_root. Directories
@@ -1672,8 +1726,12 @@ static bool UnresolvedRecoveryAffectsTarget(
 		if (!record.destination_name.empty()) {
 			const auto record_directory =
 			    record.meta_path.empty() ? directory : record.meta_path.parent_path();
-			if (SameHostPath(StripTrailingSeparators(record_directory / record.destination_name),
-			                 normalized_target)) {
+			const auto destination =
+			    StripTrailingSeparators(record_directory / record.destination_name);
+			// A mutation beneath the unresolved destination could create or replace entries
+			// inside it before the record restores the staged entry, so descendants count too.
+			if (SameHostPath(destination, normalized_target) ||
+			    IsHostPathLexicallyWithin(normalized_target, destination)) {
 				return true;
 			}
 		}
@@ -2533,16 +2591,17 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 
 	bool     read_only = false;
 	uint64_t mount_id  = 0;
+	std::filesystem::path                  mount_root;
 	std::shared_ptr<Common::ArchiveReader> archive_reader;
-	file->real_name = g_mount_points->ResolvePath(file->name, &read_only, true, nullptr, true,
-	                                              &mount_id, &archive_reader);
+	file->real_name = g_mount_points->ResolvePath(file->name, &read_only, true, &mount_root,
+	                                              true, &mount_id, &archive_reader);
 	if (file->real_name.empty()) {
 		// A staged directory symlink in an ancestor directory can hide a descendant until the
 		// pending recovery record is replayed. Reconcile ancestors within the selected
 		// writable mount and resolve the descendant again.
 		ReconcileRenameBackupsForGuestPath(file->name, {});
-		file->real_name = g_mount_points->ResolvePath(file->name, &read_only, true, nullptr, true,
-		                                              &mount_id, &archive_reader);
+		file->real_name = g_mount_points->ResolvePath(file->name, &read_only, true, &mount_root,
+		                                              true, &mount_id, &archive_reader);
 	}
 	if (file->real_name.empty()) {
 		g_files->DeleteDescriptor(descriptor);
@@ -2554,15 +2613,19 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	{
 		bool     resolved_read_only = false;
 		uint64_t resolved_mount_id  = 0;
+		std::filesystem::path      resolved_mount_root;
 		std::shared_ptr<Common::ArchiveReader> resolved_archive_reader;
 		auto     resolved_real_name =
-		    g_mount_points->ResolvePath(file->name, &resolved_read_only, false, nullptr, true,
-		                                &resolved_mount_id, &resolved_archive_reader);
-		if (resolved_real_name.empty() || resolved_mount_id != mount_id) {
+		    g_mount_points->ResolvePath(file->name, &resolved_read_only, false,
+		                                &resolved_mount_root, true, &resolved_mount_id,
+		                                &resolved_archive_reader);
+		if (resolved_real_name.empty() || resolved_mount_id != mount_id ||
+		    resolved_mount_root.empty()) {
 			g_files->DeleteDescriptor(descriptor);
 			return KERNEL_ERROR_ENOENT;
 		}
 		file->real_name = std::move(resolved_real_name);
+		mount_root      = std::move(resolved_mount_root);
 		read_only       = resolved_read_only;
 		archive_reader  = std::move(resolved_archive_reader);
 	}
@@ -2647,9 +2710,8 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	} else {
 		bool result = false;
 
-		const bool creates = creat && (!file_exist || trunc);
-		const bool truncates_existing =
-		    trunc && rw_mode != Common::File::Mode::Read;
+		bool creates = creat && (!file_exist || trunc);
+		bool truncates_existing = trunc && rw_mode != Common::File::Mode::Read;
 		const bool guarded_mutation =
 		    !read_only && !Common::IsArchivePath(file->real_name) &&
 		    (creates || truncates_existing);
@@ -2657,10 +2719,78 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		                                           std::defer_lock);
 		if (guarded_mutation) {
 			mutation_lock.lock();
-			const auto recovery_scan =
-			    ReconcileRenameBackupsCollect(file->real_name.parent_path());
-			if (!CheckUnresolvedRecoveryForMutation(
-			        recovery_scan, file->real_name.parent_path(), file->real_name)) {
+			// Reconcile ancestors and refuse mutations blocked by unresolved recovery
+			// evidence, then refresh the resolved target under the held lock. A recovery
+			// replay can restore an entry that changes the existence, type or truncation
+			// decision, so the action must be computed from the refreshed target instead of
+			// the pre-lock classification.
+			bool ready = false;
+			for (int attempt = 0; attempt < 3 && !ready; ++attempt) {
+				const auto recovery_scan = ReconcileRenameBackupAncestorsCollectLocked(
+				    file->real_name, mount_root);
+				if (!CheckUnresolvedRecoveryForMutation(
+				        recovery_scan, file->real_name.parent_path(), file->real_name)) {
+					g_files->DeleteDescriptor(descriptor);
+					return KERNEL_ERROR_EIO;
+				}
+				bool     refreshed_read_only = false;
+				uint64_t refreshed_mount_id  = 0;
+				std::filesystem::path refreshed_mount_root;
+				std::shared_ptr<Common::ArchiveReader> refreshed_archive_reader;
+				auto refreshed_name =
+				    g_mount_points->ResolvePath(file->name, &refreshed_read_only, false,
+				                                &refreshed_mount_root, true,
+				                                &refreshed_mount_id,
+				                                &refreshed_archive_reader);
+				if (refreshed_name.empty() || refreshed_mount_id != mount_id ||
+				    refreshed_mount_root.empty()) {
+					g_files->DeleteDescriptor(descriptor);
+					return KERNEL_ERROR_ENOENT;
+				}
+				const bool target_changed =
+				    !SameHostPath(refreshed_name, file->real_name) ||
+				    !SameHostPath(refreshed_mount_root, mount_root);
+				file->real_name = std::move(refreshed_name);
+				mount_root      = std::move(refreshed_mount_root);
+				read_only       = refreshed_read_only;
+				archive_reader  = std::move(refreshed_archive_reader);
+				const auto refreshed_info =
+				    archive_reader != nullptr
+				        ? Common::GetArchiveInfo(archive_reader, file->real_name)
+				        : Common::File::GetInfo(file->real_name);
+				const bool refreshed_dir  = refreshed_info && !refreshed_info->is_file;
+				const bool refreshed_file = refreshed_info && refreshed_info->is_file;
+				if (!creat && !refreshed_dir && !refreshed_file) {
+					g_files->DeleteDescriptor(descriptor);
+					return KERNEL_ERROR_ENOENT;
+				}
+				if (excl && creat && refreshed_info) {
+					g_files->DeleteDescriptor(descriptor);
+					return KERNEL_ERROR_EEXIST;
+				}
+				if (read_only &&
+				    (rw_mode != Common::File::Mode::Read || trunc || !refreshed_info)) {
+					g_files->DeleteDescriptor(descriptor);
+					return KERNEL_ERROR_EROFS;
+				}
+				if (trunc && rw_mode == Common::File::Mode::Read) {
+					g_files->DeleteDescriptor(descriptor);
+					return KERNEL_ERROR_EACCES;
+				}
+				if (refreshed_dir) {
+					// The initial permissive lookup saw a non-directory (or a missing
+					// entry), but the target now names a directory. Never create or truncate
+					// over it; report the type mismatch like a directory open would.
+					g_files->DeleteDescriptor(descriptor);
+					return KERNEL_ERROR_EISDIR;
+				}
+				creates = creat && (!refreshed_file || trunc);
+				truncates_existing = trunc && rw_mode != Common::File::Mode::Read;
+				if (!target_changed) {
+					ready = true;
+				}
+			}
+			if (!ready) {
 				g_files->DeleteDescriptor(descriptor);
 				return KERNEL_ERROR_EIO;
 			}
@@ -3702,8 +3832,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	    Common::IsArchivePath(real_to)) {
 		return KERNEL_ERROR_EROFS;
 	}
-	const auto normalized_from = StripTrailingSeparators(real_from);
-	const auto normalized_to   = StripTrailingSeparators(real_to);
+	auto normalized_from = StripTrailingSeparators(real_from);
+	auto normalized_to   = StripTrailingSeparators(real_to);
 	if ((!real_from.empty() && normalized_from == StripTrailingSeparators(from_root)) ||
 	    (!real_to.empty() && normalized_to == StripTrailingSeparators(to_root))) {
 		return KERNEL_ERROR_EBUSY;
@@ -3711,14 +3841,67 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 
 	// Serialize guest filesystem mutations and destination backup through cleanup.
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
-	// Reconcile both parent directories and refuse to move or overwrite a target whose
-	// unresolved recovery record could not reach a terminal state: renaming the destination
-	// away or another entry onto it would destroy the only completion evidence.
-	const auto recovery_scan_from = ReconcileRenameBackupsCollect(real_from.parent_path());
-	const auto recovery_scan_to   = ReconcileRenameBackupsCollect(real_to.parent_path());
-	if (!CheckUnresolvedRecoveryForMutation(recovery_scan_from, real_from.parent_path(),
-	                                        real_from) ||
-	    !CheckUnresolvedRecoveryForMutation(recovery_scan_to, real_to.parent_path(), real_to)) {
+	// Reconcile both governing mounts (all existing ancestors up to each mount root) and
+	// refuse to move or overwrite a target whose unresolved recovery record could not reach a
+	// terminal state: renaming the destination away or another entry onto it would destroy the
+	// only completion evidence. A writable mount can replay a staged ancestor directory
+	// symlink whose restoration changes how either guest path resolves, so refresh both
+	// resolutions under the held lock and rescan when they moved. At most three scans run
+	// before giving up rather than looping on livelocked recovery state.
+	const auto collect_recovery = [](const std::filesystem::path& host,
+	                                 const std::filesystem::path& root) {
+		if (!host.empty() && !root.empty()) {
+			return ReconcileRenameBackupAncestorsCollectLocked(host, root);
+		}
+		return ReconcileRenameBackupsCollect(host.parent_path());
+	};
+	bool resolved_ready = false;
+	for (int attempt = 0; attempt < 3 && !resolved_ready; ++attempt) {
+		const auto recovery_scan_from = collect_recovery(real_from, from_root);
+		const auto recovery_scan_to   = collect_recovery(real_to, to_root);
+		if (!CheckUnresolvedRecoveryForMutation(recovery_scan_from, real_from.parent_path(),
+		                                        real_from) ||
+		    !CheckUnresolvedRecoveryForMutation(recovery_scan_to, real_to.parent_path(),
+		                                        real_to)) {
+			return KERNEL_ERROR_EIO;
+		}
+
+		bool                  refreshed_from_read_only = false;
+		bool                  refreshed_to_read_only   = false;
+		std::filesystem::path refreshed_from_root;
+		std::filesystem::path refreshed_to_root;
+		auto refreshed_from = g_mount_points->ResolvePath(
+		    from, &refreshed_from_read_only, false, &refreshed_from_root, false);
+		auto refreshed_to = g_mount_points->ResolvePath(
+		    to, &refreshed_to_read_only, false, &refreshed_to_root, false);
+		if (refreshed_from_read_only || refreshed_to_read_only ||
+		    Common::IsArchivePath(refreshed_from) || Common::IsArchivePath(refreshed_to)) {
+			return KERNEL_ERROR_EROFS;
+		}
+		const auto refreshed_normalized_from = StripTrailingSeparators(refreshed_from);
+		const auto refreshed_normalized_to   = StripTrailingSeparators(refreshed_to);
+		if ((!refreshed_from.empty() &&
+		     refreshed_normalized_from == StripTrailingSeparators(refreshed_from_root)) ||
+		    (!refreshed_to.empty() &&
+		     refreshed_normalized_to == StripTrailingSeparators(refreshed_to_root))) {
+			return KERNEL_ERROR_EBUSY;
+		}
+		const bool resolution_changed =
+		    !SameHostPath(refreshed_from, real_from) ||
+		    !SameHostPath(refreshed_to, real_to) ||
+		    !SameHostPath(refreshed_from_root, from_root) ||
+		    !SameHostPath(refreshed_to_root, to_root);
+		real_from      = std::move(refreshed_from);
+		real_to        = std::move(refreshed_to);
+		from_root      = std::move(refreshed_from_root);
+		to_root        = std::move(refreshed_to_root);
+		normalized_from = refreshed_normalized_from;
+		normalized_to   = refreshed_normalized_to;
+		if (!resolution_changed) {
+			resolved_ready = true;
+		}
+	}
+	if (!resolved_ready) {
 		return KERNEL_ERROR_EIO;
 	}
 
