@@ -1358,22 +1358,35 @@ static void ReconcileRenameRecoveryFileInternal(
 	report_unresolved();
 }
 
-// Reconcile every recovery metadata file in directory (caller holds g_file_mutation_mutex or
-// is otherwise serialized) and return the records that could not reach a terminal state.
-static std::vector<UnresolvedRenameRecovery> ReconcileRenameBackupsCollect(
-    const std::filesystem::path& directory) {
+struct ReconcileRenameBackupsResult {
 	std::vector<UnresolvedRenameRecovery> unresolved;
-	if (g_mount_points == nullptr || !g_mount_points->IsRecoveryPathWritable(directory)) {
-		return unresolved;
+	bool                                  scan_failed = false;
+};
+
+// Reconcile every recovery metadata file in directory (caller holds g_file_mutation_mutex or
+// is otherwise serialized) and return the records that could not reach a terminal state. A
+// failed directory scan must not look like an empty directory: scan_failed reports that the
+// directory could not be enumerated completely.
+static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
+    const std::filesystem::path& directory) {
+	ReconcileRenameBackupsResult result;
+	if (g_mount_points == nullptr) {
+		result.scan_failed = true;
+		return result;
+	}
+	if (!g_mount_points->IsRecoveryPathWritable(directory)) {
+		return result;
 	}
 	std::error_code                iterator_error;
 	std::filesystem::directory_iterator iterator(directory, iterator_error);
 	if (iterator_error) {
-		return unresolved;
+		result.scan_failed = true;
+		return result;
 	}
 	for (; iterator != std::filesystem::directory_iterator();
 	     iterator.increment(iterator_error)) {
 		if (iterator_error) {
+			result.scan_failed = true;
 			break;
 		}
 		const auto name = Common::PathToString(iterator->path().filename());
@@ -1385,9 +1398,12 @@ static std::vector<UnresolvedRenameRecovery> ReconcileRenameBackupsCollect(
 		if (!IsRenameRecoveryName(name) || !IsRenameMetaName(name)) {
 			continue;
 		}
-		ReconcileRenameRecoveryFileInternal(iterator->path(), 0, unresolved);
+		ReconcileRenameRecoveryFileInternal(iterator->path(), 0, result.unresolved);
 	}
-	return unresolved;
+	if (iterator_error) {
+		result.scan_failed = true;
+	}
+	return result;
 }
 
 static void ReconcileRenameBackups(const std::filesystem::path& directory) {
@@ -2173,8 +2189,15 @@ bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
 	Common::LockGuard lock(m_mutex);
 	// Rank and compare mounts by their canonical root: IsHostPathWithinMount canonicalizes both
 	// sides, so the raw mount spelling (for example a longer symlink alias to the same backing
-	// directory) must not decide which mount governs path.
-	std::filesystem::path best_root;
+	// directory) must not decide which mount governs path. Snapshot each containing mount's
+	// canonical root and containment once so a host writer retargeting a mount symlink cannot
+	// make the ranking pass and the governance pass observe different filesystem states.
+	struct ContainingMount {
+		const MountPair*      mount;
+		std::filesystem::path canonical_root;
+	};
+	std::vector<ContainingMount> containing;
+	std::filesystem::path        best_root;
 	for (const auto& mount: m_mount_pairs) {
 		if (!IsHostPathWithinMount(path, mount.dir)) {
 			continue;
@@ -2186,6 +2209,7 @@ bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
 		if (best_root.empty() || root.native().size() > best_root.native().size()) {
 			best_root = root;
 		}
+		containing.push_back({&mount, root});
 	}
 	if (best_root.empty()) {
 		return false;
@@ -2195,15 +2219,11 @@ bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
 	// resolve to the same canonical backing directory (for example a writable alias of a
 	// read-only folder) share governance and remain writable for host-path replay; guest-path
 	// replay still selects one mount.
-	for (const auto& mount: m_mount_pairs) {
-		if (!IsHostPathWithinMount(path, mount.dir)) {
+	for (const auto& entry: containing) {
+		if (!SameHostPath(entry.canonical_root, best_root)) {
 			continue;
 		}
-		const auto root = StripTrailingSeparators(ResolveCanonicalHostPath(mount.dir));
-		if (root.empty() || !SameHostPath(root, best_root)) {
-			continue;
-		}
-		if (!Common::IsArchivePath(mount.dir) && !mount.read_only) {
+		if (!Common::IsArchivePath(entry.mount->dir) && !entry.mount->read_only) {
 			return true;
 		}
 	}
@@ -3118,15 +3138,21 @@ static ReconcileGuestPathResult ReconcileRenameBackupsForGuestTarget(
 }
 
 // Enforce that a target path is not blocked by unresolved recovery evidence that would be
-// lost if the mutation removed or moved it. Returns false (and reports EIO) when blocked.
+// lost if the mutation removed or moved it. Returns false (and reports EIO) when blocked or
+// when the recovery scan itself failed, since hidden evidence may exist.
 static bool CheckUnresolvedRecoveryForMutation(
-    const std::vector<UnresolvedRenameRecovery>& unresolved,
-    const std::filesystem::path&                 directory,
-    const std::filesystem::path&                 host_target) {
+    const ReconcileRenameBackupsResult& scan,
+    const std::filesystem::path&        directory,
+    const std::filesystem::path&        host_target) {
+	if (scan.scan_failed) {
+		LOGF("\tRenameRecovery: refusing mutation of %s because recovery scan failed\n",
+		     Common::PathToString(host_target).c_str());
+		return false;
+	}
 	if (host_target.empty()) {
 		return true;
 	}
-	if (UnresolvedRecoveryAffectsTarget(unresolved, directory, host_target)) {
+	if (UnresolvedRecoveryAffectsTarget(scan.unresolved, directory, host_target)) {
 		LOGF("\tRenameRecovery: refusing mutation of %s while recovery evidence remains\n",
 		     Common::PathToString(host_target).c_str());
 		return false;
@@ -3405,8 +3431,8 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 	// Reconcile first, then refuse to remove a target whose unresolved recovery record would
 	// lose its completion evidence (e.g. a lingering Installing record whose destination
 	// would otherwise stay absent instead of being restored).
-	const auto unresolved = ReconcileRenameBackupsCollect(real_file_name.parent_path());
-	if (!CheckUnresolvedRecoveryForMutation(unresolved, real_file_name.parent_path(),
+	const auto recovery_scan = ReconcileRenameBackupsCollect(real_file_name.parent_path());
+	if (!CheckUnresolvedRecoveryForMutation(recovery_scan, real_file_name.parent_path(),
 	                                        real_file_name)) {
 		return KERNEL_ERROR_EIO;
 	}
@@ -3482,11 +3508,11 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	// Reconcile both parent directories and refuse to move or overwrite a target whose
 	// unresolved recovery record could not reach a terminal state: renaming the destination
 	// away or another entry onto it would destroy the only completion evidence.
-	const auto unresolved_from = ReconcileRenameBackupsCollect(real_from.parent_path());
-	const auto unresolved_to   = ReconcileRenameBackupsCollect(real_to.parent_path());
-	if (!CheckUnresolvedRecoveryForMutation(unresolved_from, real_from.parent_path(),
+	const auto recovery_scan_from = ReconcileRenameBackupsCollect(real_from.parent_path());
+	const auto recovery_scan_to   = ReconcileRenameBackupsCollect(real_to.parent_path());
+	if (!CheckUnresolvedRecoveryForMutation(recovery_scan_from, real_from.parent_path(),
 	                                        real_from) ||
-	    !CheckUnresolvedRecoveryForMutation(unresolved_to, real_to.parent_path(), real_to)) {
+	    !CheckUnresolvedRecoveryForMutation(recovery_scan_to, real_to.parent_path(), real_to)) {
 		return KERNEL_ERROR_EIO;
 	}
 

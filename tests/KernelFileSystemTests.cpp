@@ -1240,15 +1240,19 @@ void TestUtimes() {
                                std::filesystem::perm_options::replace, no_read_error);
   if (!no_read_error) {
     Check(FileSystem::KernelRename("/savedata0/utimes-no-read-rename/source",
-                                   "/savedata0/utimes-no-read-rename/destination") == OK &&
+                                   "/savedata0/utimes-no-read-rename/destination") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+              std::filesystem::is_regular_file(no_read_dir / "source") &&
               std::filesystem::is_regular_file(no_read_dir / "destination") &&
               !std::filesystem::exists(no_read_dir / ".kyty-rename-0") &&
               !std::filesystem::exists(no_read_dir / ".kyty-rename-0.meta"),
-          "rename replaces a destination in a directory without read permission");
+          "rename refuses a destination in a directory whose recovery scan fails");
     Check(FileSystem::KernelRename("/savedata0/utimes-no-read-rename/destination",
-                                   "/savedata0/utimes-no-read-rename/moved") == OK &&
-              std::filesystem::is_regular_file(no_read_dir / "moved"),
-          "rename moves to a vacant destination without directory read permission");
+                                   "/savedata0/utimes-no-read-rename/moved") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+              std::filesystem::is_regular_file(no_read_dir / "destination") &&
+              !std::filesystem::exists(no_read_dir / "moved"),
+          "rename refuses a vacant destination without directory read permission");
   }
   std::filesystem::permissions(no_read_dir, std::filesystem::perms::owner_all,
                                std::filesystem::perm_options::replace, no_read_error);
@@ -1453,6 +1457,61 @@ void TestUtimes() {
     std::filesystem::remove_all(unreadable_scan_dir);
     Check(unreadable_scan_created && unreadable_scan_denied,
           "artifact scans report failure instead of false when the directory is unreadable");
+  }
+#endif
+#if defined(__linux__)
+  if (geteuid() != 0) {
+    const auto unreadable_mutation_dir = mount_root / "utimes-unreadable-mutation";
+    Check(create_interrupted_rename_fixture(unreadable_mutation_dir, "blocked",
+                                            "installing"),
+          "create unreadable mutation recovery fixture");
+    const auto unreadable_mutation_target = unreadable_mutation_dir / "target.dat";
+    const auto unreadable_mutation_renamed = unreadable_mutation_dir / "renamed.dat";
+    const auto unreadable_mutation_outside =
+        mount_root / "utimes-unreadable-mutation-outside.dat";
+    Common::File unreadable_mutation_file;
+    Check(unreadable_mutation_file.Create(unreadable_mutation_target),
+          "create unreadable mutation target fixture");
+    unreadable_mutation_file.Close();
+    Common::File unreadable_mutation_outside_file;
+    Check(unreadable_mutation_outside_file.Create(unreadable_mutation_outside),
+          "create unreadable mutation outside fixture");
+    unreadable_mutation_outside_file.Close();
+    std::error_code unreadable_mutation_error;
+    std::filesystem::permissions(unreadable_mutation_dir, std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::replace,
+                                 unreadable_mutation_error);
+    const bool unreadable_mutation_ready = !unreadable_mutation_error;
+    const bool unreadable_unlink_blocked =
+        unreadable_mutation_ready &&
+        FileSystem::KernelUnlink("/savedata0/utimes-unreadable-mutation/target.dat") ==
+            Libs::LibKernel::KERNEL_ERROR_EIO;
+    const bool unreadable_rename_source_blocked =
+        unreadable_mutation_ready &&
+        FileSystem::KernelRename("/savedata0/utimes-unreadable-mutation/target.dat",
+                                 "/savedata0/utimes-unreadable-mutation/renamed.dat") ==
+            Libs::LibKernel::KERNEL_ERROR_EIO;
+    const bool unreadable_rename_destination_blocked =
+        unreadable_mutation_ready &&
+        FileSystem::KernelRename(
+            "/savedata0/utimes-unreadable-mutation-outside.dat",
+            "/savedata0/utimes-unreadable-mutation/renamed.dat") ==
+            Libs::LibKernel::KERNEL_ERROR_EIO;
+    std::filesystem::permissions(unreadable_mutation_dir,
+                                 std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace,
+                                 unreadable_mutation_error);
+    Check(unreadable_mutation_ready && unreadable_unlink_blocked &&
+              unreadable_rename_source_blocked &&
+              unreadable_rename_destination_blocked &&
+              std::filesystem::is_regular_file(unreadable_mutation_target) &&
+              !std::filesystem::exists(unreadable_mutation_renamed) &&
+              std::filesystem::is_regular_file(unreadable_mutation_outside) &&
+              std::filesystem::is_regular_file(unreadable_mutation_dir / ".kyty-rename-0") &&
+              std::filesystem::exists(unreadable_mutation_dir / ".kyty-rename-0.meta"),
+          "unlink and rename refuse mutation when the recovery directory scan fails");
+    std::filesystem::remove_all(unreadable_mutation_dir);
+    std::filesystem::remove(unreadable_mutation_outside);
   }
 #endif
   const auto open_recovery_dir = mount_root / "utimes-open-recovery";
