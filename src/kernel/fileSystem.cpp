@@ -75,6 +75,12 @@ enum class SpecialFile {
 	Random,
 };
 
+enum class RecoveryPathAuthorization {
+	Denied,
+	Allowed,
+	Unknown,
+};
+
 class MountPoints {
 public:
 	struct MountPair {
@@ -98,9 +104,11 @@ public:
 	    bool allow_missing_directory = false, std::filesystem::path* mount_root = nullptr,
 	    bool follow_final_symlink = true, uint64_t* mount_id = nullptr,
 	    std::shared_ptr<Common::ArchiveReader>* archive_reader = nullptr);
-	// True only when the most specific (longest canonical mount root) mount containing path,
-	// across every mount including read-only and archive mounts, is writable and non-archive.
-	[[nodiscard]] bool IsRecoveryPathWritable(const std::filesystem::path& path);
+	// Allowed only when the most specific (longest canonical mount root) mount containing
+	// path, across every mount including read-only and archive mounts, is writable and
+	// non-archive. Unknown when path or a mount root cannot be canonicalized.
+	[[nodiscard]] RecoveryPathAuthorization IsRecoveryPathWritable(
+	    const std::filesystem::path& path);
 	// Most specific (longest mount.dir) writable non-archive mount root lexically containing
 	// path, or empty when the governing mount is read-only, archive-backed or absent.
 	[[nodiscard]] std::filesystem::path FindWritableMountRoot(
@@ -1016,7 +1024,9 @@ static void ReconcileRenameRecoveryFileInternal(
     int                                    depth,
     std::vector<UnresolvedRenameRecovery>& unresolved) {
 	const auto directory = meta_path.parent_path();
-	if (g_mount_points == nullptr || !g_mount_points->IsRecoveryPathWritable(directory)) {
+	if (g_mount_points == nullptr ||
+	    g_mount_points->IsRecoveryPathWritable(directory) !=
+	        RecoveryPathAuthorization::Allowed) {
 		if (const auto record = [&]() -> std::optional<RenameRecoveryRecord> {
 			    std::string ignored;
 			    if (!ReadRenameRecoveryFile(meta_path, ignored)) {
@@ -1030,7 +1040,7 @@ static void ReconcileRenameRecoveryFileInternal(
 	}
 	std::string contents;
 	if (!ReadRenameRecoveryFile(meta_path, contents)) {
-		if (PathEntryExists(meta_path)) {
+		if (QueryPathEntry(meta_path) != PathEntryState::Absent) {
 			// An unreadable or malformed record may still hide the only evidence for its
 			// destination; report it without destination specificity.
 			unresolved.push_back({meta_path, {}, {}});
@@ -1040,6 +1050,7 @@ static void ReconcileRenameRecoveryFileInternal(
 	if (const auto pointer = ParseRenamePointer(contents)) {
 		const auto pointer_name = Common::PathToString(pointer->target_meta.filename());
 		bool       pointer_removed = false;
+		bool       pointer_reported = false;
 		if (depth < 2 && IsRenameMetaName(pointer_name) &&
 		    IsRenameRecoveryName(pointer_name) && pointer->target_meta != meta_path) {
 			std::string target_contents;
@@ -1053,24 +1064,47 @@ static void ReconcileRenameRecoveryFileInternal(
 			if (transaction_matches) {
 				ReconcileRenameRecoveryFileInternal(pointer->target_meta, depth + 1,
 				                                    unresolved);
-				if (!PathEntryExists(pointer->target_meta)) {
+				const auto target_state = QueryPathEntry(pointer->target_meta);
+				if (target_state == PathEntryState::Absent) {
 					std::error_code remove_error;
 					pointer_removed = std::filesystem::remove(meta_path, remove_error);
+				} else if (target_state == PathEntryState::Unknown) {
+					// A failed lookup of the target record must not drop this pointer:
+					// retain it and block mutations of the directory it still affects.
+					unresolved.push_back({meta_path, {}, {}});
+					pointer_reported = true;
 				}
-			} else if (!PathEntryExists(pointer->target_meta)) {
-				std::error_code remove_error;
-				pointer_removed = std::filesystem::remove(meta_path, remove_error);
+			} else {
+				const auto target_state = QueryPathEntry(pointer->target_meta);
+				if (target_state == PathEntryState::Absent) {
+					std::error_code remove_error;
+					pointer_removed = std::filesystem::remove(meta_path, remove_error);
+				} else if (target_state == PathEntryState::Unknown) {
+					// Keep the pointer and report it explicitly: the final fallback below
+					// parses pointer format as recovery metadata, which rejects it.
+					unresolved.push_back({meta_path, {}, {}});
+					pointer_reported = true;
+				}
 			}
 		} else {
 			std::error_code remove_error;
 			pointer_removed = std::filesystem::remove(meta_path, remove_error);
 		}
-		if (!pointer_removed && PathEntryExists(meta_path)) {
-			// Keep reporting a pointer whose target record could not be completed so
-			// mutations cannot hide the destination it still affects.
-			if (const auto unresolved_record = ParseRenameRecoveryMetadata(contents)) {
-				unresolved.push_back({meta_path, unresolved_record->destination_name,
-				                      unresolved_record->source_path});
+		if (!pointer_removed) {
+			const auto meta_state = QueryPathEntry(meta_path);
+			if (!pointer_reported &&
+			    (meta_state == PathEntryState::Unknown ||
+			     meta_state == PathEntryState::Present)) {
+				// Keep reporting a pointer whose target record could not be completed so
+				// mutations cannot hide the destination it still affects.
+				if (const auto unresolved_record = ParseRenameRecoveryMetadata(contents)) {
+					unresolved.push_back({meta_path, unresolved_record->destination_name,
+					                      unresolved_record->source_path});
+				} else if (meta_state == PathEntryState::Unknown) {
+					// A pointer whose own status cannot be confirmed must still block
+					// mutations; its format cannot be parsed as a recovery record.
+					unresolved.push_back({meta_path, {}, {}});
+				}
 			}
 		}
 		return;
@@ -1095,7 +1129,9 @@ static void ReconcileRenameRecoveryFileInternal(
 		       (!cross_directory || SyncRenameDirectory(source_directory));
 	};
 	const auto forward_cleanup_allowed = [&]() {
-		return !cross_directory || g_mount_points->IsRecoveryPathWritable(source_directory);
+		return !cross_directory ||
+		       g_mount_points->IsRecoveryPathWritable(source_directory) ==
+		           RecoveryPathAuthorization::Allowed;
 	};
 	const auto destination_matches_source = [&]() {
 		if (!record->source_identity_known) {
@@ -1120,6 +1156,23 @@ static void ReconcileRenameRecoveryFileInternal(
 		       backup_identity.device == record->backup_identity.device &&
 		       backup_identity.inode == record->backup_identity.inode;
 	};
+	const auto report_unresolved = [&]() {
+		if (QueryPathEntry(meta_path) != PathEntryState::Absent) {
+			unresolved.push_back(
+			    {meta_path, record->destination_name, record->source_path});
+		}
+	};
+	const auto backup_lookup = QueryPathEntry(backup_path);
+	const auto claim_lookup =
+	    claim_path.empty() ? PathEntryState::Absent : QueryPathEntry(claim_path);
+	if (backup_lookup == PathEntryState::Unknown ||
+	    claim_lookup == PathEntryState::Unknown) {
+		// A failed lookup of either backup location must not be mistaken for a confirmed
+		// absent backup: removing the metadata would leave the original contents under a
+		// hidden claim with no recovery record. Retain the metadata and report unresolved.
+		report_unresolved();
+		return;
+	}
 	std::filesystem::path effective_backup_path = backup_path;
 	if (entry_matches_record(backup_path)) {
 		effective_backup_path = backup_path;
@@ -1127,18 +1180,12 @@ static void ReconcileRenameRecoveryFileInternal(
 		// The recorded claim holds the owned backup even if a foreign entry now occupies the
 		// canonical backup name; act on the claim and leave the canonical entry unchanged.
 		effective_backup_path = claim_path;
-	} else if (!PathEntryExists(backup_path) && !claim_path.empty() &&
-	           PathEntryExists(claim_path)) {
+	} else if (backup_lookup == PathEntryState::Absent && !claim_path.empty() &&
+	           claim_lookup == PathEntryState::Present) {
 		effective_backup_path = claim_path;
 	}
 	const auto backup_matches_record = [&]() {
 		return entry_matches_record(effective_backup_path);
-	};
-	const auto report_unresolved = [&]() {
-		if (PathEntryExists(meta_path)) {
-			unresolved.push_back(
-			    {meta_path, record->destination_name, record->source_path});
-		}
 	};
 	if (effective_backup_path != backup_path && !backup_matches_record()) {
 		// The entry recorded at the hidden claim name does not hold the recorded backup
@@ -1276,7 +1323,8 @@ static void ReconcileRenameRecoveryFileInternal(
 			report_unresolved();
 			return;
 		}
-		if (!g_mount_points->IsRecoveryPathWritable(source_directory)) {
+		if (g_mount_points->IsRecoveryPathWritable(source_directory) !=
+		    RecoveryPathAuthorization::Allowed) {
 			// Rollback replay must not create an entry in a source directory that is no longer
 			// writable through an authorized mount; retain the backup and metadata for a later
 			// authorized replay.
@@ -1395,7 +1443,12 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
 		result.scan_failed = true;
 		return result;
 	}
-	if (!g_mount_points->IsRecoveryPathWritable(directory)) {
+	const auto authorization = g_mount_points->IsRecoveryPathWritable(directory);
+	if (authorization == RecoveryPathAuthorization::Unknown) {
+		result.scan_failed = true;
+		return result;
+	}
+	if (authorization == RecoveryPathAuthorization::Denied) {
 		return result;
 	}
 	const auto directory_state = QueryPathEntry(directory);
@@ -1626,11 +1679,9 @@ static bool IsHostPathLexicallyWithin(const std::filesystem::path& path,
 	return true;
 }
 
-// Reject host symlinks whose targets escape the mounted directory.
-static bool IsHostPathWithinMount(const std::filesystem::path& path,
-                                  const std::filesystem::path& mount) {
-	const auto canonical_mount  = StripTrailingSeparators(ResolveCanonicalHostPath(mount));
-	const auto canonical_target = StripTrailingSeparators(ResolveCanonicalHostPath(path));
+// Compare two already-canonicalized (trailing-separator-stripped) host paths.
+static bool IsCanonicalHostPathWithinMount(const std::filesystem::path& canonical_target,
+                                           const std::filesystem::path& canonical_mount) {
 	if (canonical_mount.empty() || canonical_target.empty()) {
 		return false;
 	}
@@ -1652,6 +1703,14 @@ static bool IsHostPathWithinMount(const std::filesystem::path& path,
 #endif
 	}
 	return true;
+}
+
+// Reject host symlinks whose targets escape the mounted directory.
+static bool IsHostPathWithinMount(const std::filesystem::path& path,
+                                  const std::filesystem::path& mount) {
+	const auto canonical_mount  = StripTrailingSeparators(ResolveCanonicalHostPath(mount));
+	const auto canonical_target = StripTrailingSeparators(ResolveCanonicalHostPath(path));
+	return IsCanonicalHostPathWithinMount(canonical_target, canonical_mount);
 }
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
@@ -2217,25 +2276,39 @@ bool MountPoints::FindWritableMountForGuestPath(std::string_view mounted_name,
 	return true;
 }
 
-bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
+RecoveryPathAuthorization MountPoints::IsRecoveryPathWritable(
+    const std::filesystem::path& path) {
 	Common::LockGuard lock(m_mutex);
-	// Rank and compare mounts by their canonical root: IsHostPathWithinMount canonicalizes both
-	// sides, so the raw mount spelling (for example a longer symlink alias to the same backing
+	// Rank and compare mounts by their canonical root: both sides are canonicalized once, so
+	// the raw mount spelling (for example a longer symlink alias to the same backing
 	// directory) must not decide which mount governs path. Snapshot each containing mount's
 	// canonical root and containment once so a host writer retargeting a mount symlink cannot
 	// make the ranking pass and the governance pass observe different filesystem states.
+	if (path.empty()) {
+		// An empty path names no directory (for example the parent of an unmapped host
+		// path); it cannot be governed by a mount, matching the pre-tri-state answer.
+		return RecoveryPathAuthorization::Denied;
+	}
+	const auto canonical_path = StripTrailingSeparators(ResolveCanonicalHostPath(path));
+	if (canonical_path.empty()) {
+		return RecoveryPathAuthorization::Unknown;
+	}
 	struct ContainingMount {
 		const MountPair*      mount;
 		std::filesystem::path canonical_root;
 	};
 	std::vector<ContainingMount> containing;
 	std::filesystem::path        best_root;
+	bool                         mount_lookup_unknown = false;
 	for (const auto& mount: m_mount_pairs) {
-		if (!IsHostPathWithinMount(path, mount.dir)) {
-			continue;
-		}
 		const auto root = StripTrailingSeparators(ResolveCanonicalHostPath(mount.dir));
 		if (root.empty()) {
+			// A mount root that cannot be canonicalized could still be the governing mount
+			// for path; report unknown authorization instead of silently skipping it.
+			mount_lookup_unknown = true;
+			continue;
+		}
+		if (!IsCanonicalHostPathWithinMount(canonical_path, root)) {
 			continue;
 		}
 		if (best_root.empty() || root.native().size() > best_root.native().size()) {
@@ -2243,8 +2316,11 @@ bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
 		}
 		containing.push_back({&mount, root});
 	}
+	if (mount_lookup_unknown) {
+		return RecoveryPathAuthorization::Unknown;
+	}
 	if (best_root.empty()) {
-		return false;
+		return RecoveryPathAuthorization::Denied;
 	}
 	// Only the governing (most specific) mount decides: a writable outer mount never
 	// authorizes recovery beneath a read-only or archive-backed nested mount. Mounts that
@@ -2256,10 +2332,10 @@ bool MountPoints::IsRecoveryPathWritable(const std::filesystem::path& path) {
 			continue;
 		}
 		if (!Common::IsArchivePath(entry.mount->dir) && !entry.mount->read_only) {
-			return true;
+			return RecoveryPathAuthorization::Allowed;
 		}
 	}
-	return false;
+	return RecoveryPathAuthorization::Denied;
 }
 
 void Initialize() {
