@@ -1033,6 +1033,61 @@ struct UnresolvedRenameRecovery {
 	std::filesystem::path source_path;
 };
 
+// Inspect one recovery metadata file without modifying, deleting or synchronizing anything.
+// Used when the directory's governing mount is denied (read-only or archive-backed): a
+// writable alias may still expose the directory, so pending recovery evidence must block
+// affected mutations even though this path cannot replay it.
+static void InspectRenameRecoveryFileReadOnly(
+    const std::filesystem::path&           meta_path,
+    int                                    depth,
+    std::vector<UnresolvedRenameRecovery>& unresolved) {
+	if (QueryPathEntry(meta_path) == PathEntryState::Absent) {
+		return;
+	}
+	std::string contents;
+	if (!ReadRenameRecoveryFile(meta_path, contents)) {
+		unresolved.push_back({meta_path, {}, {}});
+		return;
+	}
+	if (const auto record = ParseRenameRecoveryMetadata(contents)) {
+		unresolved.push_back({meta_path, record->destination_name, record->source_path});
+		return;
+	}
+	if (const auto pointer = ParseRenamePointer(contents)) {
+		const auto pointer_name = Common::PathToString(pointer->target_meta.filename());
+		if (depth < 2 && IsRenameMetaName(pointer_name) &&
+		    IsRenameRecoveryName(pointer_name) && pointer->target_meta != meta_path) {
+			std::string target_contents;
+			const bool  target_readable =
+			    ReadRenameRecoveryFile(pointer->target_meta, target_contents);
+			bool transaction_matches = false;
+			if (target_readable) {
+				const auto target_record = ParseRenameRecoveryMetadata(target_contents);
+				transaction_matches =
+				    target_record && target_record->has_transaction &&
+				    target_record->transaction_id == pointer->transaction_id;
+			}
+			if (transaction_matches) {
+				InspectRenameRecoveryFileReadOnly(pointer->target_meta, depth + 1, unresolved);
+				if (QueryPathEntry(pointer->target_meta) == PathEntryState::Unknown) {
+					unresolved.push_back({meta_path, {}, {}});
+				}
+			} else {
+				const auto target_state = QueryPathEntry(pointer->target_meta);
+				if (target_readable) {
+					if (target_state == PathEntryState::Unknown) {
+						unresolved.push_back({meta_path, {}, {}});
+					}
+				} else if (target_state != PathEntryState::Absent) {
+					unresolved.push_back({meta_path, {}, {}});
+				}
+			}
+		}
+		return;
+	}
+	unresolved.push_back({meta_path, {}, {}});
+}
+
 // Reconcile one recovery metadata file and append any record that could not reach a terminal
 // state (metadata removed) to unresolved with the destination and source it still affects.
 static void ReconcileRenameRecoveryFileInternal(
@@ -1277,12 +1332,20 @@ static void ReconcileRenameRecoveryFileInternal(
 	if (backup_state == PathEntryState::Absent) {
 		const bool rolling_back          = record->state == RenameRecoveryState::RollingBack;
 		const bool check_forward_source  = cross_directory && forward_state;
+		const bool restored_state        = record->state == RenameRecoveryState::Staged ||
+		                                   record->state == RenameRecoveryState::Installing;
 		if (rolling_back || check_forward_source) {
 			if ((check_forward_source && !forward_cleanup_allowed()) ||
 			    !sync_recovery_directories()) {
 				report_unresolved();
 				return;
 			}
+		} else if (restored_state && !sync_recovery_directories()) {
+			// A previous pass restored the destination backup but could not confirm its
+			// directory sync before retaining this record. Retry the sync instead of
+			// retiring the record with the restoration durability still unconfirmed.
+			report_unresolved();
+			return;
 		}
 		std::error_code remove_error;
 		std::filesystem::remove(meta_path, remove_error);
@@ -1472,9 +1535,6 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
 		result.scan_failed = true;
 		return result;
 	}
-	if (authorization == RecoveryPathAuthorization::Denied) {
-		return result;
-	}
 	const auto directory_state = QueryPathEntry(directory);
 	if (directory_state == PathEntryState::Unknown) {
 		result.scan_failed = true;
@@ -1507,7 +1567,11 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
 		if (!IsRenameRecoveryName(name) || !IsRenameMetaName(name)) {
 			continue;
 		}
-		ReconcileRenameRecoveryFileInternal(iterator->path(), 0, result.unresolved);
+		if (authorization == RecoveryPathAuthorization::Denied) {
+			InspectRenameRecoveryFileReadOnly(iterator->path(), 0, result.unresolved);
+		} else {
+			ReconcileRenameRecoveryFileInternal(iterator->path(), 0, result.unresolved);
+		}
 	}
 	if (iterator_error) {
 		result.scan_failed = true;

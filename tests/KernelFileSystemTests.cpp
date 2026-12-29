@@ -2344,6 +2344,48 @@ void TestUtimes() {
         "synchronized");
   std::filesystem::remove_all(rolling_back_missing_backup_unsynced_dir);
 
+  // A restored backup whose directory sync failed keeps its metadata on later passes and blocks
+  // destination mutations until the retried sync succeeds.
+  for (const auto* restored_state: {"staged", "installing"}) {
+    const std::string restored_state_name(restored_state);
+    const auto restored_sync_dir =
+        mount_root / ("utimes-restored-sync-" + restored_state_name);
+    const auto restored_sync_source_dir =
+        mount_root / ("utimes-restored-sync-missing-" + restored_state_name);
+    const auto restored_sync_source = restored_sync_source_dir / "source";
+    const auto restored_sync_name =
+        "restored-unsynced-" + restored_state_name + ".dat";
+    Check(create_interrupted_rename_fixture(restored_sync_dir, restored_sync_name,
+                                            restored_state_name, {}, restored_sync_source),
+          "create restored backup-absent recovery fixture");
+    std::error_code restored_sync_error;
+    std::filesystem::rename(restored_sync_dir / ".kyty-rename-0",
+                            restored_sync_dir / restored_sync_name, restored_sync_error);
+    const bool restored_backup_moved = !restored_sync_error;
+    Check(restored_backup_moved && !restored_sync_error,
+          "move restored backup to destination before reconciliation");
+    const auto restored_guest = "/savedata0/" + restored_sync_dir.filename().string() +
+                                "/" + restored_sync_name;
+    Check(FileSystem::KernelStat(restored_guest.c_str(), &recovered_stat) == OK &&
+              std::filesystem::is_regular_file(restored_sync_dir / restored_sync_name) &&
+              std::filesystem::exists(restored_sync_dir / ".kyty-rename-0.meta") &&
+              !std::filesystem::exists(restored_sync_dir / ".kyty-rename-0"),
+          "restored recovery retains metadata when the retried directory sync fails");
+    Check(FileSystem::KernelUnlink(restored_guest.c_str()) ==
+              Libs::LibKernel::KERNEL_ERROR_EIO &&
+              std::filesystem::is_regular_file(restored_sync_dir / restored_sync_name) &&
+              std::filesystem::exists(restored_sync_dir / ".kyty-rename-0.meta"),
+          "restored recovery with a pending sync blocks destination mutation");
+    Check(std::filesystem::create_directories(restored_sync_source_dir),
+          "create missing cross-directory source parent for sync retry");
+    Check(FileSystem::KernelUnlink(restored_guest.c_str()) == OK &&
+              !std::filesystem::exists(restored_sync_dir / restored_sync_name) &&
+              !std::filesystem::exists(restored_sync_dir / ".kyty-rename-0.meta"),
+          "restored recovery retires metadata after the directory sync succeeds");
+    std::filesystem::remove_all(restored_sync_dir);
+    std::filesystem::remove_all(restored_sync_source_dir);
+  }
+
   const auto unauthorized_rolling_back_dir =
       mount_root / "utimes-unauthorized-rolling-back";
   const auto unauthorized_rolling_back_source_dir =
@@ -2996,6 +3038,63 @@ void TestUtimes() {
     FileSystem::Umount("/utimesouter/nested");
     FileSystem::Umount("/utimesouter");
     std::filesystem::remove_all(nested_outer);
+  }
+
+  // A writable outer alias must scan a nested read-only directory read-only and block mutations
+  // that would destroy pending recovery evidence there.
+  {
+    const auto denied_outer = mount_root / "utimes-f1-outer";
+    const auto denied_inner = denied_outer / "sub";
+    const std::string denied_destination_name = "denied-destination.dat";
+    Check(std::filesystem::create_directories(denied_inner) &&
+              create_interrupted_rename_fixture(denied_inner, denied_destination_name,
+                                                "installing"),
+          "create writable-outer read-only-inner recovery fixture");
+    std::error_code denied_error;
+    std::filesystem::rename(denied_inner / "source",
+                            denied_inner / denied_destination_name, denied_error);
+    const bool denied_installed = !denied_error;
+    Check(denied_installed && !denied_error,
+          "install source at destination for denied recovery fixture");
+    Common::File denied_unrelated_file;
+    Check(denied_unrelated_file.Create(denied_inner / "unrelated.dat"),
+          "create unrelated file for denied recovery fixture");
+    denied_unrelated_file.Close();
+    const auto denied_guest =
+        std::string("/utimes-f1-outer/sub/") + denied_destination_name;
+    const auto denied_rename_guest = std::string("/utimes-f1-outer/sub/moved.dat");
+    FileSystem::Mount(denied_outer, "/utimes-f1-outer");
+    FileSystem::Mount(denied_inner, "/utimes-f1-inner", true);
+    const int denied_read_fd =
+        FileSystem::KernelOpen("/utimes-f1-outer/sub/unrelated.dat", 0, 0);
+    const bool denied_read_ok =
+        denied_read_fd >= 3 && FileSystem::KernelClose(denied_read_fd) == OK;
+    Check(denied_read_ok &&
+              FileSystem::KernelUnlink(denied_guest.c_str()) ==
+                  Libs::LibKernel::KERNEL_ERROR_EIO &&
+              FileSystem::KernelRename(denied_guest.c_str(),
+                                       denied_rename_guest.c_str()) ==
+                  Libs::LibKernel::KERNEL_ERROR_EIO &&
+              std::filesystem::is_regular_file(denied_inner / denied_destination_name) &&
+              !std::filesystem::exists(denied_inner / "moved.dat") &&
+              std::filesystem::is_regular_file(denied_inner / ".kyty-rename-0") &&
+              std::filesystem::exists(denied_inner / ".kyty-rename-0.meta"),
+          "denied recovery scan leaves pending installing evidence and blocks affected "
+          "mutations through a writable alias");
+    Check(FileSystem::KernelUnlink("/utimes-f1-outer/sub/unrelated.dat") == OK &&
+              !std::filesystem::exists(denied_inner / "unrelated.dat") &&
+              std::filesystem::is_regular_file(denied_inner / ".kyty-rename-0") &&
+              std::filesystem::exists(denied_inner / ".kyty-rename-0.meta"),
+          "denied recovery scanning still allows unrelated mutations");
+    FileSystem::Umount("/utimes-f1-inner");
+    Check(FileSystem::KernelStat(denied_guest.c_str(), &recovered_stat) == OK &&
+              std::filesystem::is_regular_file(denied_inner / denied_destination_name) &&
+              !std::filesystem::exists(denied_inner / ".kyty-rename-0") &&
+              !std::filesystem::exists(denied_inner / ".kyty-rename-0.meta"),
+          "writable reconciliation retires the installing record after the read-only nested "
+          "mount is removed");
+    FileSystem::Umount("/utimes-f1-outer");
+    std::filesystem::remove_all(denied_outer);
   }
 
   // A longer symlink spelling of the same backing directory must not decide mount
@@ -4425,7 +4524,7 @@ void CheckArchiveMount(const std::filesystem::path &root) {
                 std::filesystem::is_regular_file(native_outside_file) &&
                 !std::filesystem::exists(native_archive_root / "renamed-from-archive.bin"),
             "native archive-spelled rename source rejects outside symlink target");
-      Check(FileSystem::KernelRename(native_native_source.c_str(),
+      Check(FileSystem::KernelRename("/native/native-rename-source.bin",
                                      "/native/inside.zar!/assets/renamed-from-native.bin") ==
                 Libs::LibKernel::KERNEL_ERROR_EROFS &&
                 std::filesystem::is_regular_file(native_native_source) &&
