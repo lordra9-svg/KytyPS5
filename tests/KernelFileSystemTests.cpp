@@ -3647,6 +3647,14 @@ void TestUtimes() {
         "directory stat preserves access time across calls");
   update_current(DirPath, "sceKernelUtimes without times updates directories");
   Check(FileSystem::KernelRmdir(DirPath) == OK, "remove utimes directory fixture");
+  Check(FileSystem::KernelRmdir("/missing/../savedata0") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            FileSystem::KernelRmdir("/savedata0") == Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+            FileSystem::KernelRmdir("/savedata0/") == Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+            FileSystem::KernelRmdir("/savedata0/.") == Libs::LibKernel::KERNEL_ERROR_EINVAL &&
+            FileSystem::KernelRmdir("/savedata0/..") == Libs::LibKernel::KERNEL_ERROR_EINVAL &&
+            std::filesystem::is_directory(mount_root),
+        "rmdir validates canceled components before the mount-point busy check");
 
 #ifndef _WIN32
   // Windows cannot remove an open directory; POSIX keeps the unlinked directory readable

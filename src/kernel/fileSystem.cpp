@@ -4736,16 +4736,22 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
+	// Resolve before the mount-point busy check so a canceled missing component (for example
+	// "/missing/../savedata0") reports ENOENT instead of EBUSY.
+	bool       read_only = false;
+	std::shared_ptr<Common::ArchiveReader> archive_reader;
+	const auto real_name = g_mount_points->ResolvePath(path, &read_only, false, nullptr, false,
+	                                                   nullptr, &archive_reader);
+	if (real_name.empty()) {
+		return KERNEL_ERROR_ENOENT;
+	}
+
 	const auto directory = Common::FixDirectorySlash(NormalizeGuestPath(path));
 
 	if (g_mount_points->IsMountPoint(directory)) {
 		return KERNEL_ERROR_EBUSY;
 	}
 
-	bool       read_only = false;
-	std::shared_ptr<Common::ArchiveReader> archive_reader;
-	const auto real_name = g_mount_points->ResolvePath(path, &read_only, false, nullptr, false,
-	                                                   nullptr, &archive_reader);
 	if (read_only || Common::IsArchivePath(real_name)) {
 		return KERNEL_ERROR_EROFS;
 	}
