@@ -2665,26 +2665,55 @@ void TestUtimes() {
   if (alias_pending_fd >= 3) {
     FileSystem::KernelClose(alias_pending_fd);
   }
-  Check(reset_alias_pending_fixture() &&
-            FileSystem::KernelCheckReachability(
-                "/savedata0/utimes-alias-pending-recovery/alias") == OK &&
-            FileSystem::KernelCheckReachability(
-                "/savedata0/utimes-alias-pending-recovery/alias/") == OK &&
-            FileSystem::KernelCheckReachability(
-                "/savedata0/utimes-alias-pending-recovery/alias/child") == OK &&
-            std::filesystem::is_symlink(alias_pending_dir / "alias") &&
-            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta"),
-        "check reachability reconciles a pending-ancestor staged directory symlink");
-  Check(reset_alias_pending_fixture() &&
-            FileSystem::KernelStat("/savedata0/utimes-alias-pending-recovery/alias",
-                                   &recovered_stat) == OK &&
-            FileSystem::KernelStat("/savedata0/utimes-alias-pending-recovery/alias/",
-                                   &recovered_stat) == OK &&
-            FileSystem::KernelStat("/savedata0/utimes-alias-pending-recovery/alias/child",
-                                   &recovered_stat) == OK &&
-            std::filesystem::is_symlink(alias_pending_dir / "alias") &&
-            !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta"),
-        "stat reconciles a pending-ancestor staged directory symlink");
+  const auto alias_pending_reconciled = [&]() {
+    return std::filesystem::is_symlink(alias_pending_dir / "alias") &&
+           std::filesystem::is_directory(alias_pending_target) &&
+           std::filesystem::is_regular_file(alias_pending_child) &&
+           std::filesystem::is_regular_file(alias_pending_dir / "source") &&
+           !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0") &&
+           !std::filesystem::exists(alias_pending_dir / ".kyty-rename-0.meta");
+  };
+  Check(reset_alias_pending_fixture(),
+        "reset pending-ancestor fixture for reachability of alias path");
+  Check(FileSystem::KernelCheckReachability(
+            "/savedata0/utimes-alias-pending-recovery/alias") == OK &&
+            alias_pending_reconciled(),
+        "check reachability reconciles a pending-ancestor staged directory symlink for the "
+        "alias path");
+  Check(reset_alias_pending_fixture(),
+        "reset pending-ancestor fixture for reachability of alias slash path");
+  Check(FileSystem::KernelCheckReachability(
+            "/savedata0/utimes-alias-pending-recovery/alias/") == OK &&
+            alias_pending_reconciled(),
+        "check reachability reconciles a pending-ancestor staged directory symlink for the "
+        "alias slash path");
+  Check(reset_alias_pending_fixture(),
+        "reset pending-ancestor fixture for reachability of alias child path");
+  Check(FileSystem::KernelCheckReachability(
+            "/savedata0/utimes-alias-pending-recovery/alias/child") == OK &&
+            alias_pending_reconciled(),
+        "check reachability reconciles a pending-ancestor staged directory symlink for the "
+        "alias child path");
+  Check(reset_alias_pending_fixture(),
+        "reset pending-ancestor fixture for stat of alias path");
+  Check(FileSystem::KernelStat("/savedata0/utimes-alias-pending-recovery/alias",
+                               &recovered_stat) == OK &&
+            alias_pending_reconciled(),
+        "stat reconciles a pending-ancestor staged directory symlink for the alias path");
+  Check(reset_alias_pending_fixture(),
+        "reset pending-ancestor fixture for stat of alias slash path");
+  Check(FileSystem::KernelStat("/savedata0/utimes-alias-pending-recovery/alias/",
+                               &recovered_stat) == OK &&
+            alias_pending_reconciled(),
+        "stat reconciles a pending-ancestor staged directory symlink for the alias slash "
+        "path");
+  Check(reset_alias_pending_fixture(),
+        "reset pending-ancestor fixture for stat of alias child path");
+  Check(FileSystem::KernelStat("/savedata0/utimes-alias-pending-recovery/alias/child",
+                               &recovered_stat) == OK &&
+            alias_pending_reconciled(),
+        "stat reconciles a pending-ancestor staged directory symlink for the alias child "
+        "path");
   Check(reset_alias_pending_fixture() &&
             FileSystem::KernelUtimes(
                 "/savedata0/utimes-alias-pending-recovery/alias/", nullptr) == OK &&
@@ -4772,6 +4801,12 @@ void CheckArchiveMount(const std::filesystem::path &root) {
                 Libs::LibKernel::KERNEL_ERROR_EROFS &&
                 !std::filesystem::exists(native_outside_assets / "created-outside"),
             "native archive-spelled mkdir rejects outside symlink target");
+      Check(FileSystem::KernelMkdir("/native/inside.zar!/assets", 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_EEXIST &&
+                FileSystem::KernelMkdir("/native/inside.zar!/missing-dir", 0777) ==
+                    Libs::LibKernel::KERNEL_ERROR_EROFS,
+            "native archive mkdir reports EEXIST for an existing member and EROFS for a "
+            "missing member");
       Check(FileSystem::KernelRmdir("/native/inside.zar!/assets/empty-dir") ==
                 Libs::LibKernel::KERNEL_ERROR_EROFS &&
                 std::filesystem::is_directory(native_outside_empty_dir),

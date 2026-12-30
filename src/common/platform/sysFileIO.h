@@ -15,6 +15,10 @@ struct sys_file_t; // NOLINT(readability-identifier-naming)
 struct sys_file_identity_t {
 	uint64_t device = 0;
 	uint64_t inode  = 0;
+	// False when the host filesystem may change the queried ID across a rename (for example
+	// FAT/exFAT on Windows). Live operations may accept a same-device mismatch only when
+	// explicitly allowed; recovery reconciliation stays strict.
+	bool stable = true;
 };
 
 // NOLINTNEXTLINE(readability-identifier-naming)

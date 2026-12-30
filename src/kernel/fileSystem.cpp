@@ -742,6 +742,18 @@ enum class RenameBackupClaimResult { Claimed, Mismatch, Failed };
 
 using RenameClaimRecorder = std::function<bool(std::string_view claim_name)>;
 
+// Compare two entry identities. An unstable host filesystem (for example FAT/exFAT on
+// Windows) may change the file ID across a rename, so a same-device mismatch is accepted only
+// when the caller explicitly allows it for an entry it just moved. Recovery reconciliation
+// always stays strict so a crash-replayed decision never acts on an unstable ID.
+static bool SameRenameIdentity(const sys_file_identity_t& a, const sys_file_identity_t& b,
+                               bool allow_unstable) {
+	if (a.device == b.device && a.inode == b.inode) {
+		return true;
+	}
+	return allow_unstable && a.device == b.device && (!a.stable || !b.stable);
+}
+
 // A pinned no-follow handle to an entry in the rename recovery namespace. Terminal operations
 // verify this handle still identifies the recorded entry before acting on any name.
 struct PinnedRenameEntry {
@@ -754,10 +766,11 @@ struct PinnedRenameEntry {
 			SysFileClose(handle);
 		}
 	}
-	[[nodiscard]] bool Matches(const sys_file_identity_t& expected) const {
+	[[nodiscard]] bool Matches(const sys_file_identity_t& expected,
+	                           bool                       allow_unstable_identity = false) const {
 		sys_file_identity_t pinned {};
 		return handle != nullptr && SysFileGetIdentity(*handle, pinned) &&
-		       pinned.device == expected.device && pinned.inode == expected.inode;
+		       SameRenameIdentity(pinned, expected, allow_unstable_identity);
 	}
 };
 
@@ -781,12 +794,13 @@ static std::string RenameRandomSuffix() {
 // Open a no-follow handle pinned to path and confirm it identifies expected_identity.
 static bool OpenPinnedRenameEntry(const std::filesystem::path& path,
                                   const sys_file_identity_t&  expected_identity,
-                                  PinnedRenameEntry&          pinned) {
+                                  PinnedRenameEntry&          pinned,
+                                  bool allow_unstable_identity = false) {
 	pinned.handle = SysFileOpenNoFollow(path);
 	if (pinned.handle == nullptr) {
 		return false;
 	}
-	if (!pinned.Matches(expected_identity)) {
+	if (!pinned.Matches(expected_identity, allow_unstable_identity)) {
 		SysFileClose(pinned.handle);
 		pinned.handle = nullptr;
 		return false;
@@ -798,14 +812,14 @@ static bool OpenPinnedRenameEntry(const std::filesystem::path& path,
 // to that same entry, immediately before a name-based terminal operation.
 static bool PinnedEntryStillAtPath(const PinnedRenameEntry&   pinned,
                                    const std::filesystem::path& path,
-                                   const sys_file_identity_t&   expected_identity) {
-	if (!pinned.Matches(expected_identity)) {
+                                   const sys_file_identity_t&   expected_identity,
+                                   bool allow_unstable_identity = false) {
+	if (!pinned.Matches(expected_identity, allow_unstable_identity)) {
 		return false;
 	}
 	sys_file_identity_t entry_identity {};
 	return SysFileGetEntryIdentity(path, entry_identity) &&
-	       entry_identity.device == expected_identity.device &&
-	       entry_identity.inode == expected_identity.inode;
+	       SameRenameIdentity(entry_identity, expected_identity, allow_unstable_identity);
 }
 
 // Move a backup entry to a fresh hidden name in the same directory without replacing any
@@ -821,7 +835,8 @@ static RenameBackupClaimResult ClaimRenameBackup(const std::filesystem::path& ba
                                                  const sys_file_identity_t&   expected_identity,
                                                  const RenameClaimRecorder&   record_claim,
                                                  std::filesystem::path&       claimed_path,
-                                                 PinnedRenameEntry&           pinned) {
+                                                 PinnedRenameEntry&           pinned,
+                                                 bool allow_unstable_identity = false) {
 	claimed_path.clear();
 	const auto directory = backup_path.parent_path();
 	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
@@ -856,10 +871,10 @@ static RenameBackupClaimResult ClaimRenameBackup(const std::filesystem::path& ba
 	const bool          moved_known = SysFileGetEntryIdentity(claimed_path, moved_identity);
 	const bool          identity_matches =
 	    backup_identity_known && moved_known &&
-	    moved_identity.device == expected_identity.device &&
-	    moved_identity.inode == expected_identity.inode;
+	    SameRenameIdentity(moved_identity, expected_identity, allow_unstable_identity);
 	if (identity_matches) {
-		if (OpenPinnedRenameEntry(claimed_path, expected_identity, pinned)) {
+		if (OpenPinnedRenameEntry(claimed_path, expected_identity, pinned,
+		                          allow_unstable_identity)) {
 			return RenameBackupClaimResult::Claimed;
 		}
 		// The moved entry matched by name but a no-follow handle could not confirm the same
@@ -896,8 +911,10 @@ static RenameBackupClaimResult ClaimRenameBackup(const std::filesystem::path& ba
 static void RestoreClaimedBackupName(const std::filesystem::path& claimed_path,
                                      const std::filesystem::path& backup_path,
                                      const PinnedRenameEntry&     pinned,
-                                     const sys_file_identity_t&   expected_identity) {
-	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
+                                     const sys_file_identity_t&   expected_identity,
+                                     bool allow_unstable_identity = false) {
+	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity,
+	                            allow_unstable_identity)) {
 		LOGF("\tRenameRecovery: claimed backup %s changed; retaining it hidden\n",
 		     Common::PathToString(claimed_path).c_str());
 		return;
@@ -917,8 +934,10 @@ static void RestoreClaimedBackupName(const std::filesystem::path& claimed_path,
 static bool MovePinnedEntryNoReplace(const std::filesystem::path& claimed_path,
                                      const std::filesystem::path& destination,
                                      const sys_file_identity_t&   expected_identity,
-                                     const PinnedRenameEntry&     pinned) {
-	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
+                                     const PinnedRenameEntry&     pinned,
+                                     bool allow_unstable_identity = false) {
+	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity,
+	                            allow_unstable_identity)) {
 		LOGF("\tRenameRecovery: claimed backup %s changed before restore\n",
 		     Common::PathToString(claimed_path).c_str());
 		return false;
@@ -948,8 +967,7 @@ static bool MovePinnedEntryNoReplace(const std::filesystem::path& claimed_path,
 		}
 		return false;
 	}
-	if (destination_identity.device == expected_identity.device &&
-	    destination_identity.inode == expected_identity.inode) {
+	if (SameRenameIdentity(destination_identity, expected_identity, allow_unstable_identity)) {
 		return true;
 	}
 	// The destination holds a different entry: another writer's legitimate successor. Leave
@@ -966,14 +984,16 @@ static bool MovePinnedEntryNoReplace(const std::filesystem::path& claimed_path,
 // restored to backup_path and preserved.
 static bool RetireOwnedBackup(const std::filesystem::path& backup_path,
                               const sys_file_identity_t&   expected_identity,
-                              const RenameBackupIsolator&  isolate_backup) {
+                              const RenameBackupIsolator&  isolate_backup,
+                              bool allow_unstable_identity = false) {
 	std::filesystem::path claimed_path;
 	PinnedRenameEntry     pinned;
 	if (isolate_backup(claimed_path, pinned) != RenameBackupClaimResult::Claimed) {
 		return false;
 	}
 	const auto base_name = Common::PathToString(backup_path.filename());
-	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
+	if (!PinnedEntryStillAtPath(pinned, claimed_path, expected_identity,
+	                            allow_unstable_identity)) {
 		LOGF("\tRenameRecovery: claimed backup %s changed before retirement\n",
 		     Common::PathToString(claimed_path).c_str());
 		return false;
@@ -992,7 +1012,8 @@ static bool RetireOwnedBackup(const std::filesystem::path& backup_path,
 	if (!removed) {
 		LOGF("\tRenameRecovery: failed to remove retired backup %s\n",
 		     Common::PathToString(claimed_path).c_str());
-		RestoreClaimedBackupName(claimed_path, backup_path, pinned, expected_identity);
+		RestoreClaimedBackupName(claimed_path, backup_path, pinned, expected_identity,
+		                         allow_unstable_identity);
 		return false;
 	}
 	if (PathEntryExists(claimed_path)) {
@@ -1012,15 +1033,19 @@ static bool RetireOwnedBackup(const std::filesystem::path& backup_path,
 static bool RestoreOwnedBackup(const std::filesystem::path& backup_path,
                                const std::filesystem::path& destination,
                                const sys_file_identity_t&   expected_identity,
-                               const RenameBackupIsolator&  isolate_backup) {
+                               const RenameBackupIsolator&  isolate_backup,
+                               bool allow_unstable_identity = false) {
 	std::filesystem::path claimed_path;
 	PinnedRenameEntry     pinned;
 	if (isolate_backup(claimed_path, pinned) != RenameBackupClaimResult::Claimed) {
 		return false;
 	}
-	if (!MovePinnedEntryNoReplace(claimed_path, destination, expected_identity, pinned)) {
-		if (PinnedEntryStillAtPath(pinned, claimed_path, expected_identity)) {
-			RestoreClaimedBackupName(claimed_path, backup_path, pinned, expected_identity);
+	if (!MovePinnedEntryNoReplace(claimed_path, destination, expected_identity, pinned,
+	                              allow_unstable_identity)) {
+		if (PinnedEntryStillAtPath(pinned, claimed_path, expected_identity,
+		                           allow_unstable_identity)) {
+			RestoreClaimedBackupName(claimed_path, backup_path, pinned, expected_identity,
+			                         allow_unstable_identity);
 		}
 		return false;
 	}
@@ -4066,8 +4091,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		}
 		sys_file_identity_t backup_identity {};
 		if (!SysFileGetEntryIdentity(backup, backup_identity) ||
-		    backup_identity.device != destination_identity.device ||
-		    backup_identity.inode != destination_identity.inode) {
+		    !SameRenameIdentity(backup_identity, destination_identity,
+		                        /*allow_unstable_identity=*/true)) {
 			if (Common::File::RenameFileNoReplace(backup, real_to) &&
 			    SysFileSyncDir(*dir_sync.to)) {
 				Common::File::DeleteFile(backup_meta);
@@ -4161,8 +4186,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	if (backup_created) {
 		sys_file_identity_t moved_identity {};
 		if (!SysFileGetEntryIdentity(real_to, moved_identity) ||
-		    moved_identity.device != source_identity.device ||
-		    moved_identity.inode != source_identity.inode) {
+		    !SameRenameIdentity(moved_identity, source_identity,
+		                        /*allow_unstable_identity=*/true)) {
 			// The destination identity is unconfirmed or occupied by another entry (for
 			// example a successor written by another authorized writer). Never move the
 			// current destination back to the source here; retain the destination, backup
@@ -4210,8 +4235,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				sys_file_identity_t destination_identity {};
 				destination_matches_source =
 				    SysFileGetEntryIdentity(real_to, destination_identity) &&
-				    destination_identity.device == source_identity.device &&
-				    destination_identity.inode == source_identity.inode;
+				    SameRenameIdentity(destination_identity, source_identity,
+				                       /*allow_unstable_identity=*/true);
 			}
 			bool rollback_ready = destination_matches_source;
 			if (rollback_ready && backup_created) {
@@ -4254,19 +4279,24 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 						if (ClaimRenameBackup(backup, claim_base_name,
 						                      destination_identity_known, destination_identity,
 						                      record_claim, claimed_backup,
-						                      pinned_backup) == RenameBackupClaimResult::Claimed) {
+						                      pinned_backup,
+						                      /*allow_unstable_identity=*/true) ==
+						    RenameBackupClaimResult::Claimed) {
 							if (MovePinnedEntryNoReplace(claimed_backup, real_to,
 							                             destination_identity,
-							                             pinned_backup)) {
+							                             pinned_backup,
+							                             /*allow_unstable_identity=*/true)) {
 								restored = true;
 							} else {
 								// A concurrent successor took the destination; leave the
 								// owned backup for replay instead of replacing it.
 								if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
-								                           destination_identity)) {
+								                           destination_identity,
+								                           /*allow_unstable_identity=*/true)) {
 									RestoreClaimedBackupName(claimed_backup, backup,
 									                         pinned_backup,
-									                         destination_identity);
+									                         destination_identity,
+									                         /*allow_unstable_identity=*/true);
 								}
 							}
 						} else {
@@ -4299,8 +4329,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				sys_file_identity_t destination_identity {};
 				source_at_destination =
 				    SysFileGetEntryIdentity(real_to, destination_identity) &&
-				    destination_identity.device == source_identity.device &&
-				    destination_identity.inode == source_identity.inode;
+				    SameRenameIdentity(destination_identity, source_identity,
+				                       /*allow_unstable_identity=*/true);
 			}
 			if (source_at_destination) {
 				LOGF("\tKernelRename: rollback failed after sync error; rename remains applied but "
@@ -4332,9 +4362,10 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			                                PinnedRenameEntry& pinned) {
 				return ClaimRenameBackup(backup, claim_base_name, destination_identity_known,
 				                         destination_identity, record_claim, claimed_path,
-				                         pinned);
+				                         pinned, /*allow_unstable_identity=*/true);
 			};
-			if (RetireOwnedBackup(backup, destination_identity, isolate_backup)) {
+			if (RetireOwnedBackup(backup, destination_identity, isolate_backup,
+			                      /*allow_unstable_identity=*/true)) {
 				std::error_code remove_error;
 				std::filesystem::remove(backup_meta, remove_error);
 				if (pointer_created) {
@@ -4680,7 +4711,7 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 		return KERNEL_ERROR_ENOENT;
 	}
 	if (Common::IsArchivePath(real_name)) {
-		if (read_only && GetResolvedInfo(real_name, archive_reader)) {
+		if (GetResolvedInfo(real_name, archive_reader)) {
 			return KERNEL_ERROR_EEXIST;
 		}
 		return KERNEL_ERROR_EROFS;

@@ -192,6 +192,7 @@ bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& 
 	}
 	out.device = static_cast<uint64_t>(s.st_dev);
 	out.inode  = static_cast<uint64_t>(s.st_ino);
+	out.stable = true;
 	return true;
 }
 
@@ -203,6 +204,7 @@ bool SysFileGetEntryIdentity(const std::filesystem::path& path, sys_file_identit
 	}
 	out.device = static_cast<uint64_t>(s.st_dev);
 	out.inode  = static_cast<uint64_t>(s.st_ino);
+	out.stable = true;
 	return true;
 }
 
@@ -217,6 +219,7 @@ bool SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out) {
 	}
 	out.device = static_cast<uint64_t>(s.st_dev);
 	out.inode  = static_cast<uint64_t>(s.st_ino);
+	out.stable = true;
 	return true;
 }
 
@@ -568,18 +571,99 @@ bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesyste
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
 
+static bool IsRenameNoReplaceUnsupportedError(int error) {
+	if (error == EINVAL || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP) {
+		return true;
+	}
+#ifdef ENOTSUPP
+	if (error == ENOTSUPP) {
+		return true;
+	}
+#endif
+	return false;
+}
+
+// Fallback used when the host filesystem does not support an atomic no-replace rename
+// primitive. It still preserves the no-overwrite guarantee.
+static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
+                                    const std::filesystem::path& real_dst) {
+	struct stat src_info {};
+	if (lstat(real_src.c_str(), &src_info) != 0) {
+		return false;
+	}
+	if (S_ISDIR(src_info.st_mode)) {
+		// A destination lexically inside the source directory can never be a valid
+		// no-replace target; rename would fail and the placeholder would only add noise.
+		const auto src_norm = real_src.lexically_normal();
+		const auto dst_norm = real_dst.lexically_normal();
+		auto       s_it     = src_norm.begin();
+		auto       d_it     = dst_norm.begin();
+		while (s_it != src_norm.end() && d_it != dst_norm.end() && *s_it == *d_it) {
+			++s_it;
+			++d_it;
+		}
+		if (s_it == src_norm.end() && d_it != dst_norm.end()) {
+			return false;
+		}
+		// Create an exclusive empty placeholder at dst. If dst is occupied mkdir fails
+		// EEXIST and nothing is replaced. Rename then atomically replaces only our empty
+		// placeholder: over a non-empty directory it fails ENOTEMPTY and over a
+		// non-directory it fails ENOTDIR, so no other entry's data can be clobbered.
+		if (mkdir(real_dst.c_str(), 0) != 0) {
+			return false;
+		}
+		struct stat placeholder {};
+		if (lstat(real_dst.c_str(), &placeholder) != 0) {
+			return false;
+		}
+		if (rename(real_src.c_str(), real_dst.c_str()) == 0) {
+			return true;
+		}
+		// Only remove the placeholder we created, never a substituted entry.
+		struct stat current {};
+		if (lstat(real_dst.c_str(), &current) == 0 &&
+		    current.st_dev == placeholder.st_dev && current.st_ino == placeholder.st_ino) {
+			rmdir(real_dst.c_str());
+		}
+		return false;
+	}
+	// Non-directory (regular file or symlink): linkat with flags 0 creates the destination
+	// atomically and fails EEXIST if occupied; it does not dereference a source symlink.
+	// If the filesystem does not support hard links (linkat fails) there is no atomic
+	// no-replace primitive available and the rename fails without clobbering anything.
+	if (linkat(AT_FDCWD, real_src.c_str(), AT_FDCWD, real_dst.c_str(), 0) != 0) {
+		return false;
+	}
+	if (unlink(real_src.c_str()) != 0) {
+		// Roll back the link so the source remains the only name.
+		unlink(real_dst.c_str());
+		return false;
+	}
+	return true;
+}
+
 bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
 	auto real_src = get_internal_name(src);
 	auto real_dst = get_internal_name(dst);
 #if defined(__APPLE__)
-	return 0 == renamex_np(real_src.string().c_str(), real_dst.string().c_str(), RENAME_EXCL);
+	if (renamex_np(real_src.string().c_str(), real_dst.string().c_str(), RENAME_EXCL) == 0) {
+		return true;
+	}
+	if (!IsRenameNoReplaceUnsupportedError(errno)) {
+		return false;
+	}
+	return RenameNoReplaceFallback(real_src, real_dst);
 #elif defined(SYS_renameat2)
-	return 0 == syscall(SYS_renameat2, AT_FDCWD, real_src.string().c_str(), AT_FDCWD,
-	                    real_dst.string().c_str(), 1u);
+	if (syscall(SYS_renameat2, AT_FDCWD, real_src.string().c_str(), AT_FDCWD,
+	            real_dst.string().c_str(), 1u) == 0) {
+		return true;
+	}
+	if (!IsRenameNoReplaceUnsupportedError(errno)) {
+		return false;
+	}
+	return RenameNoReplaceFallback(real_src, real_dst);
 #else
-	(void)real_src;
-	(void)real_dst;
-	return false;
+	return RenameNoReplaceFallback(real_src, real_dst);
 #endif
 }
 

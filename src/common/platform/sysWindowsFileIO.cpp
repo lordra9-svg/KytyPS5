@@ -147,6 +147,22 @@ uint64_t SysFileSize(sys_file_t& f) {
 	return s.QuadPart;
 }
 
+// FAT/exFAT may change the file index reported by GetFileInformationByHandle across a
+// rename, so identity comparisons on those filesystems cannot be strict. If the volume
+// query fails, keep the conservative stable=true behavior.
+static bool HandleHasStableIdentity(HANDLE handle) {
+	WCHAR fs_name[64] {};
+	if (GetVolumeInformationByHandleW(handle, nullptr, 0, nullptr, nullptr, nullptr, fs_name,
+	                                  64) == 0) {
+		return true;
+	}
+	if (lstrcmpiW(fs_name, L"FAT") == 0 || lstrcmpiW(fs_name, L"FAT32") == 0 ||
+	    lstrcmpiW(fs_name, L"EXFAT") == 0) {
+		return false;
+	}
+	return true;
+}
+
 bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& out) {
 	HANDLE handle = CreateFileW(path.c_str(), 0, FILE_SHARE_POSIX, nullptr, OPEN_EXISTING,
 	                            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -155,12 +171,14 @@ bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& 
 	}
 	BY_HANDLE_FILE_INFORMATION info {};
 	const bool ok = GetFileInformationByHandle(handle, &info) != 0;
+	const bool stable = HandleHasStableIdentity(handle);
 	CloseHandle(handle);
 	if (!ok) {
 		return false;
 	}
 	out.device = info.dwVolumeSerialNumber;
 	out.inode  = (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+	out.stable = stable;
 	return true;
 }
 
@@ -173,12 +191,14 @@ bool SysFileGetEntryIdentity(const std::filesystem::path& path, sys_file_identit
 	}
 	BY_HANDLE_FILE_INFORMATION info {};
 	const bool ok = GetFileInformationByHandle(handle, &info) != 0;
+	const bool stable = HandleHasStableIdentity(handle);
 	CloseHandle(handle);
 	if (!ok) {
 		return false;
 	}
 	out.device = info.dwVolumeSerialNumber;
 	out.inode  = (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+	out.stable = stable;
 	return true;
 }
 
@@ -189,6 +209,7 @@ bool SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out) {
 	}
 	out.device = info.dwVolumeSerialNumber;
 	out.inode  = (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+	out.stable = HandleHasStableIdentity(f.handle);
 	return true;
 }
 
