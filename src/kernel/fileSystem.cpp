@@ -1414,6 +1414,30 @@ static void ReconcileRenameRecoveryFileInternal(
 		std::filesystem::remove(meta_path, remove_error);
 		report_unresolved();
 	};
+	const auto cancel_duplicate_old_destination = [&](bool sync_source_directories) {
+		if (!backup_matches_record()) {
+			report_unresolved();
+			return;
+		}
+		if (sync_source_directories) {
+			if (!forward_cleanup_allowed() || !sync_recovery_directories()) {
+				report_unresolved();
+				return;
+			}
+		} else if (!SyncRenameDirectory(directory)) {
+			report_unresolved();
+			return;
+		}
+		if (!RetireOwnedBackup(effective_backup_path, record->backup_identity,
+		                       isolate_backup) ||
+		    !SyncRenameDirectory(directory)) {
+			report_unresolved();
+			return;
+		}
+		std::error_code remove_error;
+		std::filesystem::remove(meta_path, remove_error);
+		report_unresolved();
+	};
 	if (record->state == RenameRecoveryState::Committed ||
 	    record->state == RenameRecoveryState::Installed) {
 		// Once the source move was attempted and installed, the old destination must never be
@@ -1437,6 +1461,14 @@ static void ReconcileRenameRecoveryFileInternal(
 			return;
 		}
 		if (!destination_matches_source()) {
+			if (backup_matches_record() && entry_matches_record(destination)) {
+				// An interrupted no-replace rollback restore can leave the destination name
+				// and the owned backup name both pointing at the recorded old destination
+				// inode after the source was returned. Retire only the owned duplicate backup
+				// link; the destination and source stay untouched.
+				cancel_duplicate_old_destination(true);
+				return;
+			}
 			// A different entry now occupies the destination; leave the backup and recovery
 			// metadata in place instead of overwriting it.
 			report_unresolved();
@@ -1505,6 +1537,12 @@ static void ReconcileRenameRecoveryFileInternal(
 		if (dest_exists) {
 			if (destination_matches_source()) {
 				remove_backup_and_meta();
+			} else if (entry_matches_record(destination)) {
+				// An interrupted no-replace install restore can leave the destination name
+				// and the owned backup name both pointing at the recorded old destination
+				// inode. Retire only the owned duplicate backup link; the destination and
+				// source stay untouched.
+				cancel_duplicate_old_destination(false);
 			} else {
 				report_unresolved();
 			}
@@ -1529,17 +1567,7 @@ static void ReconcileRenameRecoveryFileInternal(
 			// A no-replace staging move that fell back to link-then-unlink can stop between
 			// the two calls, leaving the destination name and the owned backup name both
 			// pointing at the recorded old destination inode while the source never moved.
-			// Cancel that interrupted move by retiring only the owned backup link; the
-			// destination and source stay untouched.
-			if (!SyncRenameDirectory(directory) ||
-			    !RetireOwnedBackup(effective_backup_path, record->backup_identity,
-			                       isolate_backup) ||
-			    !SyncRenameDirectory(directory)) {
-				report_unresolved();
-				return;
-			}
-			std::error_code remove_error;
-			std::filesystem::remove(meta_path, remove_error);
+			cancel_duplicate_old_destination(false);
 		} else {
 			report_unresolved();
 		}

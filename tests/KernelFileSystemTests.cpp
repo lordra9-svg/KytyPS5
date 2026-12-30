@@ -1858,6 +1858,88 @@ void TestUtimes() {
         "destination and source");
   std::filesystem::remove_all(hard_link_claimed_dir);
 
+  const auto hard_link_installing_dir =
+      mount_root / "utimes-installing-hard-link-fallback";
+  Check(create_interrupted_rename_fixture(hard_link_installing_dir, "destination.dat",
+                                          "installing"),
+        "create interrupted hard-link installing fixture");
+  std::error_code hard_link_installing_error;
+  std::filesystem::create_hard_link(hard_link_installing_dir / ".kyty-rename-0",
+                                    hard_link_installing_dir / "destination.dat",
+                                    hard_link_installing_error);
+  sys_file_identity_t hard_link_installing_identity {};
+  const bool hard_link_installing_identity_known =
+      !hard_link_installing_error &&
+      SysFileGetEntryIdentity(hard_link_installing_dir / "destination.dat",
+                              hard_link_installing_identity);
+  {
+    Common::File mutation_target;
+    Check(!hard_link_installing_error &&
+              mutation_target.Create(hard_link_installing_dir / "unrelated.dat"),
+          "link destination to the recorded backup inode and create mutation target");
+    mutation_target.Close();
+  }
+  sys_file_identity_t hard_link_installing_after {};
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-installing-hard-link-fallback/unrelated.dat",
+            "/savedata0/utimes-installing-hard-link-fallback/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(
+                hard_link_installing_dir / "destination.dat") &&
+            std::filesystem::file_size(hard_link_installing_dir / "destination.dat") == 1 &&
+            SysFileGetEntryIdentity(hard_link_installing_dir / "destination.dat",
+                                    hard_link_installing_after) &&
+            hard_link_installing_identity_known &&
+            hard_link_installing_after.device == hard_link_installing_identity.device &&
+            hard_link_installing_after.inode == hard_link_installing_identity.inode &&
+            std::filesystem::is_regular_file(hard_link_installing_dir / "source") &&
+            std::filesystem::file_size(hard_link_installing_dir / "source") == 0 &&
+            std::filesystem::is_regular_file(hard_link_installing_dir / "renamed.dat") &&
+            !std::filesystem::exists(hard_link_installing_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(hard_link_installing_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(hard_link_installing_dir) == false,
+        "installing recovery cancels an interrupted hard-link restore and preserves "
+        "destination and source");
+  std::filesystem::remove_all(hard_link_installing_dir);
+
+  const auto hard_link_installing_claimed_dir =
+      mount_root / "utimes-installing-hard-link-claimed";
+  const std::string hard_link_installing_claimed_name =
+      ".kyty-rename-0.meta.tmp-retire-10";
+  Check(create_interrupted_rename_fixture(hard_link_installing_claimed_dir,
+                                          "destination.dat", "installing", {}, {}, true,
+                                          hard_link_installing_claimed_name),
+        "create interrupted claimed hard-link installing fixture");
+  std::error_code hard_link_installing_claimed_error;
+  std::filesystem::create_hard_link(hard_link_installing_claimed_dir /
+                                        hard_link_installing_claimed_name,
+                                    hard_link_installing_claimed_dir / "destination.dat",
+                                    hard_link_installing_claimed_error);
+  {
+    Common::File mutation_target;
+    Check(!hard_link_installing_claimed_error &&
+              mutation_target.Create(hard_link_installing_claimed_dir / "unrelated.dat"),
+          "link destination to the recorded claimed backup inode and create mutation "
+          "target");
+    mutation_target.Close();
+  }
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-installing-hard-link-claimed/unrelated.dat",
+            "/savedata0/utimes-installing-hard-link-claimed/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(
+                hard_link_installing_claimed_dir / "destination.dat") &&
+            std::filesystem::file_size(
+                hard_link_installing_claimed_dir / "destination.dat") == 1 &&
+            std::filesystem::is_regular_file(hard_link_installing_claimed_dir / "source") &&
+            !std::filesystem::exists(hard_link_installing_claimed_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(hard_link_installing_claimed_dir /
+                                     hard_link_installing_claimed_name) &&
+            !std::filesystem::exists(hard_link_installing_claimed_dir /
+                                     ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(hard_link_installing_claimed_dir) == false,
+        "installing recovery cancels an interrupted claimed hard-link restore and preserves "
+        "destination and source");
+  std::filesystem::remove_all(hard_link_installing_claimed_dir);
+
   const auto foreign_staged_dir = mount_root / "utimes-staged-foreign-destination";
   Check(create_interrupted_rename_fixture(foreign_staged_dir, "destination.dat", "staged"),
         "create staged foreign-destination fixture");
@@ -2321,6 +2403,89 @@ void TestUtimes() {
             !std::filesystem::exists(rolling_back_recovery_dir / ".kyty-rename-0.meta"),
         "rolling-back recovery resumes rollback and restores the old destination");
   std::filesystem::remove_all(rolling_back_recovery_dir);
+
+  const auto hard_link_rolling_back_dir =
+      mount_root / "utimes-rolling-back-hard-link-fallback";
+  Check(create_interrupted_rename_fixture(hard_link_rolling_back_dir, "destination.dat",
+                                          "rolling_back"),
+        "create interrupted hard-link rolling-back fixture");
+  std::error_code hard_link_rolling_back_error;
+  std::filesystem::create_hard_link(hard_link_rolling_back_dir / ".kyty-rename-0",
+                                    hard_link_rolling_back_dir / "destination.dat",
+                                    hard_link_rolling_back_error);
+  sys_file_identity_t hard_link_rolling_back_identity {};
+  const bool hard_link_rolling_back_identity_known =
+      !hard_link_rolling_back_error &&
+      SysFileGetEntryIdentity(hard_link_rolling_back_dir / "destination.dat",
+                              hard_link_rolling_back_identity);
+  {
+    Common::File mutation_target;
+    Check(!hard_link_rolling_back_error &&
+              mutation_target.Create(hard_link_rolling_back_dir / "unrelated.dat"),
+          "link destination to the recorded backup inode and create mutation target");
+    mutation_target.Close();
+  }
+  sys_file_identity_t hard_link_rolling_back_after {};
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-rolling-back-hard-link-fallback/unrelated.dat",
+            "/savedata0/utimes-rolling-back-hard-link-fallback/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(
+                hard_link_rolling_back_dir / "destination.dat") &&
+            std::filesystem::file_size(
+                hard_link_rolling_back_dir / "destination.dat") == 1 &&
+            SysFileGetEntryIdentity(hard_link_rolling_back_dir / "destination.dat",
+                                    hard_link_rolling_back_after) &&
+            hard_link_rolling_back_identity_known &&
+            hard_link_rolling_back_after.device ==
+                hard_link_rolling_back_identity.device &&
+            hard_link_rolling_back_after.inode == hard_link_rolling_back_identity.inode &&
+            std::filesystem::is_regular_file(hard_link_rolling_back_dir / "source") &&
+            std::filesystem::file_size(hard_link_rolling_back_dir / "source") == 0 &&
+            std::filesystem::is_regular_file(hard_link_rolling_back_dir / "renamed.dat") &&
+            !std::filesystem::exists(hard_link_rolling_back_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(hard_link_rolling_back_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(hard_link_rolling_back_dir) == false,
+        "rolling-back recovery cancels an interrupted hard-link restore and preserves "
+        "destination and source");
+  std::filesystem::remove_all(hard_link_rolling_back_dir);
+
+  const auto foreign_rolling_back_dir =
+      mount_root / "utimes-rolling-back-foreign-destination";
+  Check(create_interrupted_rename_fixture(foreign_rolling_back_dir, "destination.dat",
+                                          "rolling_back"),
+        "create rolling-back foreign-destination fixture");
+  {
+    Common::File foreign_destination;
+    Check(foreign_destination.Create(foreign_rolling_back_dir / "destination.dat"),
+          "create rolling-back foreign destination entry");
+    uint32_t written = 0;
+    foreign_destination.Write("foreign", 7, &written);
+    foreign_destination.Close();
+  }
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-rolling-back-foreign-destination/destination.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                foreign_rolling_back_dir / "destination.dat") &&
+            std::filesystem::file_size(foreign_rolling_back_dir / "destination.dat") == 7 &&
+            std::filesystem::is_regular_file(foreign_rolling_back_dir / ".kyty-rename-0") &&
+            std::filesystem::is_regular_file(foreign_rolling_back_dir / "source") &&
+            std::filesystem::exists(foreign_rolling_back_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(foreign_rolling_back_dir) == true,
+        "rolling-back recovery leaves a foreign destination unresolved and preserves backup "
+        "and metadata");
+  Check(FileSystem::KernelUnlink(
+            "/savedata0/utimes-rolling-back-foreign-destination/destination.dat") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            std::filesystem::is_regular_file(
+                foreign_rolling_back_dir / "destination.dat") &&
+            std::filesystem::file_size(foreign_rolling_back_dir / "destination.dat") == 7 &&
+            std::filesystem::is_regular_file(foreign_rolling_back_dir / ".kyty-rename-0") &&
+            std::filesystem::is_regular_file(foreign_rolling_back_dir / "source") &&
+            std::filesystem::exists(foreign_rolling_back_dir / ".kyty-rename-0.meta"),
+        "mutation returns EIO while a rolling-back record with a foreign destination stays "
+        "unresolved");
+  std::filesystem::remove_all(foreign_rolling_back_dir);
 
   const auto rolling_back_missing_backup_dir =
       mount_root / "utimes-rolling-back-missing-backup";
