@@ -379,8 +379,16 @@ bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 		return false;
 	}
 
-	errno = 0;
-	for (const dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
+	bool ok = true;
+	for (;;) {
+		errno = 0;
+		const dirent* entry = readdir(dir);
+		if (entry == nullptr) {
+			// Only the readdir that ends the stream decides the status; a failed
+			// metadata lookup for a single entry must not fail the listing.
+			ok = errno == 0;
+			break;
+		}
 		sys_dir_entry_t r {};
 
 		r.name = entry->d_name;
@@ -395,7 +403,6 @@ bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 
 		out.push_back(r);
 	}
-	const bool ok = errno == 0;
 
 	closedir(dir);
 	return ok;
@@ -417,8 +424,16 @@ bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
 		close(fd);
 		return false;
 	}
-	errno = 0;
-	for (const dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
+	bool ok = true;
+	for (;;) {
+		errno = 0;
+		const dirent* entry = readdir(dir);
+		if (entry == nullptr) {
+			// Only the readdir that ends the stream decides the status; a failed
+			// metadata lookup for a single entry must not fail the listing.
+			ok = errno == 0;
+			break;
+		}
 		sys_dir_entry_t r {};
 		r.name = entry->d_name;
 		if (entry->d_type == DT_UNKNOWN) {
@@ -429,7 +444,6 @@ bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
 		}
 		out.push_back(r);
 	}
-	const bool ok = errno == 0;
 	closedir(dir);
 	return ok;
 }
