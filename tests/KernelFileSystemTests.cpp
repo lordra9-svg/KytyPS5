@@ -999,6 +999,24 @@ void TestUtimes() {
   const auto utimes = reinterpret_cast<int (KYTY_SYSV_ABI *)(
       const char*, const Kernel::KernelTimeval *)>(symbol->vaddr);
 
+  // nullopt distinguishes a failed scan from a successful scan with no artifact: callers
+  // compare against false so an unreadable directory cannot make an assertion pass.
+  const auto has_rename_recovery_artifact = [](const std::filesystem::path& directory) {
+    std::optional<bool> result  = false;
+    std::error_code     error;
+    for (std::filesystem::directory_iterator entry(directory, error), end;
+         !error && entry != end; entry.increment(error)) {
+      if (Common::IsRenameRecoveryName(Common::PathToString(entry->path().filename()))) {
+        result = true;
+        break;
+      }
+    }
+    if (error) {
+      return std::optional<bool> {};
+    }
+    return result;
+  };
+
   constexpr char Path[] = "/savedata0/utimes-save.dat";
   const int fd = FileSystem::KernelOpen(Path, 0x602, 0777);
   Check(fd >= 3 && FileSystem::KernelClose(fd) == OK, "create utimes fixture");
@@ -1180,7 +1198,7 @@ void TestUtimes() {
             std::filesystem::symlink_status(replace_source).type() ==
                 std::filesystem::file_type::not_found &&
             std::filesystem::is_regular_file(replace_destination) &&
-            !std::filesystem::exists(replace_destination.string() + ".kyty-rename-0"),
+            has_rename_recovery_artifact(mount_root) == false,
         "rename replaces an existing destination and removes its backup");
   Check(Common::File::DeleteFile(replace_destination), "remove rename replacement fixture");
   const auto stale_unlink_old = mount_root / "utimes-stale-unlink-old";
@@ -1196,7 +1214,8 @@ void TestUtimes() {
       FileSystem::KernelOpen("/savedata0/utimes-stale-unlink-old", 0x602, 0777);
   Check(stale_unlink_fd >= 3 &&
             FileSystem::KernelRename("/savedata0/utimes-stale-unlink-source",
-                                     "/savedata0/utimes-stale-unlink-old") == OK,
+                                     "/savedata0/utimes-stale-unlink-old") == OK &&
+            has_rename_recovery_artifact(mount_root) == false,
         "rename replaces a destination with a retained descriptor");
   Check(FileSystem::KernelUnlink("/savedata0/utimes-stale-unlink-old") == OK &&
             !std::filesystem::exists(stale_unlink_old) &&
@@ -1220,7 +1239,7 @@ void TestUtimes() {
             std::filesystem::symlink_status(long_source).type() ==
                 std::filesystem::file_type::not_found &&
             std::filesystem::is_regular_file(long_destination) &&
-            !std::filesystem::exists(mount_root / ".kyty-rename-0"),
+            has_rename_recovery_artifact(mount_root) == false,
         "rename replaces a maximum-length destination using a short backup name");
   Check(Common::File::DeleteFile(long_destination), "remove long-name rename fixture");
   const auto missing_parent_dir = mount_root / "utimes-rename-missing-parent";
@@ -1233,7 +1252,9 @@ void TestUtimes() {
                                  "/savedata0/utimes-rename-missing-parent/newdir/dest") ==
                 OK &&
             !std::filesystem::exists(missing_parent_dir / "source") &&
-            std::filesystem::is_regular_file(missing_parent_dir / "newdir" / "dest"),
+            std::filesystem::is_regular_file(missing_parent_dir / "newdir" / "dest") &&
+            has_rename_recovery_artifact(missing_parent_dir) == false &&
+            has_rename_recovery_artifact(missing_parent_dir / "newdir") == false,
         "rename creates a missing destination parent directory");
   std::filesystem::remove_all(missing_parent_dir);
 #ifndef _WIN32
@@ -1397,23 +1418,6 @@ void TestUtimes() {
         meta_file.Close();
         return true;
       };
-  // nullopt distinguishes a failed scan from a successful scan with no artifact: callers
-  // compare against false so an unreadable directory cannot make an assertion pass.
-  const auto has_rename_recovery_artifact = [](const std::filesystem::path& directory) {
-    std::optional<bool> result  = false;
-    std::error_code     error;
-    for (std::filesystem::directory_iterator entry(directory, error), end;
-         !error && entry != end; entry.increment(error)) {
-      if (Common::IsRenameRecoveryName(Common::PathToString(entry->path().filename()))) {
-        result = true;
-        break;
-      }
-    }
-    if (error) {
-      return std::optional<bool> {};
-    }
-    return result;
-  };
   const auto has_quarantine_artifact = [](const std::filesystem::path& directory) {
     std::optional<bool> result  = false;
     std::error_code     error;
