@@ -1085,6 +1085,13 @@ static void InspectRenameRecoveryFileReadOnly(
 		}
 		return;
 	}
+	if (!contents.starts_with(Common::kRenameBackupMagic) &&
+	    !contents.starts_with(Common::kRenamePointerMagic)) {
+		// Ordinary file contents at a recovery-looking name are not evidence: writable
+		// replay ignores them too. Only corrupt contents carrying a recovery-format header
+		// retain the conservative directory-wide blocker.
+		return;
+	}
 	unresolved.push_back({meta_path, {}, {}});
 }
 

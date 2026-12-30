@@ -3101,6 +3101,90 @@ void TestUtimes() {
     std::filesystem::remove_all(denied_outer);
   }
 
+  // Ordinary file contents at a recovery-looking name inside a denied directory must not act
+  // as recovery evidence: unrelated mutations still work through a writable outer alias and
+  // the ordinary file itself remains guest-visible and deletable. Corrupt contents that do
+  // carry a recovery-format header keep the conservative directory-wide blocker.
+  {
+    const auto ordinary_outer = mount_root / "utimes-f1-ordinary-outer";
+    const auto ordinary_inner = ordinary_outer / "sub";
+    std::filesystem::create_directories(ordinary_inner);
+    const auto ordinary_meta = ordinary_inner / ".kyty-rename-notes.meta";
+    {
+      Common::File meta_file;
+      Check(meta_file.Create(ordinary_meta),
+            "create ordinary recovery-named file fixture");
+      uint32_t written = 0;
+      meta_file.Write("notes", 5, &written);
+      meta_file.Close();
+    }
+    Common::File ordinary_unrelated_file;
+    Check(ordinary_unrelated_file.Create(ordinary_inner / "unrelated.dat"),
+          "create unrelated file beside ordinary recovery-named file");
+    ordinary_unrelated_file.Close();
+    Common::File ordinary_rename_file;
+    Check(ordinary_rename_file.Create(ordinary_inner / "rename-source.dat"),
+          "create rename source beside ordinary recovery-named file");
+    ordinary_rename_file.Close();
+    FileSystem::Mount(ordinary_outer, "/utimes-f1-ordinary-outer");
+    FileSystem::Mount(ordinary_inner, "/utimes-f1-ordinary-inner", true);
+    const int ordinary_fd =
+        FileSystem::KernelOpen("/utimes-f1-ordinary-outer/sub/unrelated.dat", 0, 0);
+    Check(ordinary_fd >= 3 && FileSystem::KernelClose(ordinary_fd) == OK,
+          "ordinary recovery-named file does not block reading unrelated files through a "
+          "writable alias");
+    Check(FileSystem::KernelUnlink("/utimes-f1-ordinary-outer/sub/unrelated.dat") == OK &&
+              !std::filesystem::exists(ordinary_inner / "unrelated.dat") &&
+              std::filesystem::exists(ordinary_meta),
+          "ordinary recovery-named file does not block unrelated unlink through a writable "
+          "alias");
+    Check(FileSystem::KernelRename("/utimes-f1-ordinary-outer/sub/rename-source.dat",
+                                   "/utimes-f1-ordinary-outer/sub/renamed.dat") == OK &&
+              !std::filesystem::exists(ordinary_inner / "rename-source.dat") &&
+              std::filesystem::is_regular_file(ordinary_inner / "renamed.dat") &&
+              std::filesystem::exists(ordinary_meta),
+          "ordinary recovery-named file does not block rename through a writable alias");
+    Check(FileSystem::KernelUnlink(
+              "/utimes-f1-ordinary-outer/sub/.kyty-rename-notes.meta") == OK &&
+              !std::filesystem::exists(ordinary_meta),
+          "ordinary recovery-named file is guest-visible and deletable through a writable "
+          "alias");
+    FileSystem::Umount("/utimes-f1-ordinary-inner");
+    FileSystem::Umount("/utimes-f1-ordinary-outer");
+    std::filesystem::remove_all(ordinary_outer);
+  }
+  {
+    const auto corrupt_outer = mount_root / "utimes-f1-corrupt-outer";
+    const auto corrupt_inner = corrupt_outer / "sub";
+    std::filesystem::create_directories(corrupt_inner);
+    const auto corrupt_meta = corrupt_inner / ".kyty-rename-notes.meta";
+    {
+      Common::File meta_file;
+      Check(meta_file.Create(corrupt_meta),
+            "create corrupt recovery-format file fixture");
+      const std::string corrupt_contents = "kyty-rename-v2\nstate=staged\n";
+      uint32_t written = 0;
+      meta_file.Write(corrupt_contents.data(),
+                      static_cast<uint32_t>(corrupt_contents.size()), &written);
+      meta_file.Close();
+    }
+    Common::File corrupt_unrelated_file;
+    Check(corrupt_unrelated_file.Create(corrupt_inner / "unrelated.dat"),
+          "create unrelated file beside corrupt recovery-format file");
+    corrupt_unrelated_file.Close();
+    FileSystem::Mount(corrupt_outer, "/utimes-f1-corrupt-outer");
+    FileSystem::Mount(corrupt_inner, "/utimes-f1-corrupt-inner", true);
+    Check(FileSystem::KernelUnlink("/utimes-f1-corrupt-outer/sub/unrelated.dat") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+              std::filesystem::is_regular_file(corrupt_inner / "unrelated.dat") &&
+              std::filesystem::exists(corrupt_meta),
+          "corrupt recovery-format header keeps blocking mutations through a writable "
+          "alias");
+    FileSystem::Umount("/utimes-f1-corrupt-inner");
+    FileSystem::Umount("/utimes-f1-corrupt-outer");
+    std::filesystem::remove_all(corrupt_outer);
+  }
+
   // A staged directory symlink recorded in an ancestor directory that is denied by a nested
   // read-only mount must block mutations beneath its unresolved destination through the
   // writable outer mount, while unrelated entries still work and the record is replayed once
