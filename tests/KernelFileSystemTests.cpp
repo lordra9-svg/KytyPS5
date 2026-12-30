@@ -1797,6 +1797,103 @@ void TestUtimes() {
         "recovery leaves a backup with unknown identity and its metadata untouched");
   std::filesystem::remove_all(unknown_identity_recovery_dir);
 
+  const auto hard_link_staging_dir = mount_root / "utimes-staged-hard-link-fallback";
+  Check(create_interrupted_rename_fixture(hard_link_staging_dir, "destination.dat",
+                                          "staged"),
+        "create interrupted hard-link staging fixture");
+  std::error_code hard_link_staging_error;
+  std::filesystem::create_hard_link(hard_link_staging_dir / ".kyty-rename-0",
+                                    hard_link_staging_dir / "destination.dat",
+                                    hard_link_staging_error);
+  {
+    Common::File mutation_target;
+    Check(!hard_link_staging_error &&
+              mutation_target.Create(hard_link_staging_dir / "unrelated.dat"),
+          "link destination to the recorded backup inode and create mutation target");
+    mutation_target.Close();
+  }
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-staged-hard-link-fallback/unrelated.dat",
+            "/savedata0/utimes-staged-hard-link-fallback/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(hard_link_staging_dir / "destination.dat") &&
+            std::filesystem::file_size(hard_link_staging_dir / "destination.dat") == 1 &&
+            std::filesystem::is_regular_file(hard_link_staging_dir / "source") &&
+            std::filesystem::file_size(hard_link_staging_dir / "source") == 0 &&
+            std::filesystem::is_regular_file(hard_link_staging_dir / "renamed.dat") &&
+            !std::filesystem::exists(hard_link_staging_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(hard_link_staging_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(hard_link_staging_dir) == false,
+        "staged recovery cancels an interrupted hard-link staging move and preserves "
+        "destination and source");
+  std::filesystem::remove_all(hard_link_staging_dir);
+
+  const auto hard_link_claimed_dir = mount_root / "utimes-staged-hard-link-claimed";
+  const std::string hard_link_claimed_name = ".kyty-rename-0.meta.tmp-retire-9";
+  Check(create_interrupted_rename_fixture(hard_link_claimed_dir, "destination.dat",
+                                          "staged", {}, {}, true,
+                                          hard_link_claimed_name),
+        "create interrupted claimed hard-link staging fixture");
+  std::error_code hard_link_claimed_error;
+  std::filesystem::create_hard_link(hard_link_claimed_dir / hard_link_claimed_name,
+                                    hard_link_claimed_dir / "destination.dat",
+                                    hard_link_claimed_error);
+  {
+    Common::File mutation_target;
+    Check(!hard_link_claimed_error &&
+              mutation_target.Create(hard_link_claimed_dir / "unrelated.dat"),
+          "link destination to the recorded claimed backup inode and create mutation target");
+    mutation_target.Close();
+  }
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-staged-hard-link-claimed/unrelated.dat",
+            "/savedata0/utimes-staged-hard-link-claimed/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(hard_link_claimed_dir / "destination.dat") &&
+            std::filesystem::file_size(hard_link_claimed_dir / "destination.dat") == 1 &&
+            std::filesystem::is_regular_file(hard_link_claimed_dir / "source") &&
+            !std::filesystem::exists(hard_link_claimed_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(hard_link_claimed_dir / hard_link_claimed_name) &&
+            !std::filesystem::exists(hard_link_claimed_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(hard_link_claimed_dir) == false,
+        "staged recovery cancels an interrupted claimed hard-link staging move and preserves "
+        "destination and source");
+  std::filesystem::remove_all(hard_link_claimed_dir);
+
+  const auto foreign_staged_dir = mount_root / "utimes-staged-foreign-destination";
+  Check(create_interrupted_rename_fixture(foreign_staged_dir, "destination.dat", "staged"),
+        "create staged foreign-destination fixture");
+  {
+    Common::File foreign_destination;
+    Check(foreign_destination.Create(foreign_staged_dir / "destination.dat"),
+          "create foreign destination entry");
+    uint32_t written = 0;
+    foreign_destination.Write("foreign", 7, &written);
+    foreign_destination.Close();
+  }
+  Check(FileSystem::KernelStat(
+            "/savedata0/utimes-staged-foreign-destination/destination.dat",
+            &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(foreign_staged_dir / "destination.dat") &&
+            std::filesystem::file_size(foreign_staged_dir / "destination.dat") == 7 &&
+            std::filesystem::is_regular_file(foreign_staged_dir / ".kyty-rename-0") &&
+            std::filesystem::file_size(foreign_staged_dir / ".kyty-rename-0") == 1 &&
+            std::filesystem::is_regular_file(foreign_staged_dir / "source") &&
+            std::filesystem::exists(foreign_staged_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(foreign_staged_dir) == true,
+        "staged recovery leaves a foreign destination unresolved and preserves backup and "
+        "metadata");
+  Check(FileSystem::KernelUnlink(
+            "/savedata0/utimes-staged-foreign-destination/destination.dat") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            std::filesystem::is_regular_file(foreign_staged_dir / "destination.dat") &&
+            std::filesystem::file_size(foreign_staged_dir / "destination.dat") == 7 &&
+            std::filesystem::is_regular_file(foreign_staged_dir / ".kyty-rename-0") &&
+            std::filesystem::file_size(foreign_staged_dir / ".kyty-rename-0") == 1 &&
+            std::filesystem::is_regular_file(foreign_staged_dir / "source") &&
+            std::filesystem::exists(foreign_staged_dir / ".kyty-rename-0.meta"),
+        "mutation returns EIO while a staged record with a foreign destination stays "
+        "unresolved");
+  std::filesystem::remove_all(foreign_staged_dir);
+
   const auto claimed_recovery_dir = mount_root / "utimes-claimed-recovery";
   const std::string claimed_backup_name = ".kyty-rename-0.meta.tmp-retire-7";
   Check(create_interrupted_rename_fixture(claimed_recovery_dir, "restored-from-claim.dat",

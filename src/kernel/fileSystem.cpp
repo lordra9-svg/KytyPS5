@@ -1525,6 +1525,21 @@ static void ReconcileRenameRecoveryFileInternal(
 	if (dest_exists) {
 		if (destination_matches_source()) {
 			remove_backup_and_meta();
+		} else if (backup_matches_record() && entry_matches_record(destination)) {
+			// A no-replace staging move that fell back to link-then-unlink can stop between
+			// the two calls, leaving the destination name and the owned backup name both
+			// pointing at the recorded old destination inode while the source never moved.
+			// Cancel that interrupted move by retiring only the owned backup link; the
+			// destination and source stay untouched.
+			if (!SyncRenameDirectory(directory) ||
+			    !RetireOwnedBackup(effective_backup_path, record->backup_identity,
+			                       isolate_backup) ||
+			    !SyncRenameDirectory(directory)) {
+				report_unresolved();
+				return;
+			}
+			std::error_code remove_error;
+			std::filesystem::remove(meta_path, remove_error);
 		} else {
 			report_unresolved();
 		}
@@ -4004,17 +4019,25 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			return KERNEL_ERROR_EIO;
 		}
 	}
+	sys_file_identity_t source_identity {};
+	const bool          source_identity_known = SysFileGetEntryIdentity(real_from, source_identity);
+	// A host filesystem may change a file ID across a rename (for example FAT/exFAT on
+	// Windows). Staging records the pre-rename identities and replay checks them strictly, so
+	// an unstable identity can never be recorded safely; bypass staging and replace the
+	// destination atomically instead. Unknown stable identities still fail closed below.
+	const bool unstable_source_identity = source_identity_known && !source_identity.stable;
+	const bool unstable_destination_identity =
+	    destination_identity_known && !destination_identity.stable;
 	// Staging requires both parents to be enumerable and opened with the required sync handle
 	// so a restart can find and reconcile the recovery record. When they are not, replace the
 	// destination atomically instead of creating a hidden intermediate state that cannot be
 	// recovered.
 	const bool can_stage = needs_staging && staging_sync_required &&
+	                       !unstable_source_identity && !unstable_destination_identity &&
 	                       SysFileDirSyncEnumerable(*dir_sync.to) &&
 	                       SysFileDirSyncEnumerable(*dir_sync.from);
 	const bool replace_without_staging = needs_staging && !can_stage;
 
-	sys_file_identity_t source_identity {};
-	const bool          source_identity_known = SysFileGetEntryIdentity(real_from, source_identity);
 	if (can_stage && !source_identity_known) {
 		return KERNEL_ERROR_EIO;
 	}
