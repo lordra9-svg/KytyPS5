@@ -342,12 +342,16 @@ bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 
 bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
 	std::vector<std::uint8_t> buffer(64 * 1024);
+	// Restart on the first request so repeated calls on the same handle begin at the start
+	// of the directory; subsequent buffers continue the enumeration.
+	FILE_INFO_BY_HANDLE_CLASS info_class = FileIdBothDirectoryRestartInfo;
 	for (;;) {
-		if (GetFileInformationByHandleEx(f.handle, FileIdBothDirectoryInfo, buffer.data(),
+		if (GetFileInformationByHandleEx(f.handle, info_class, buffer.data(),
 		                                 static_cast<DWORD>(buffer.size())) == 0) {
 			const DWORD error = GetLastError();
 			return error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND;
 		}
+		info_class = FileIdBothDirectoryInfo;
 		for (std::size_t offset = 0;;) {
 			const auto* info = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer.data() + offset);
 			sys_dir_entry_t r {};
