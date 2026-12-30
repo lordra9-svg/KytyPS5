@@ -1118,10 +1118,16 @@ void TestUtimes() {
   const auto inside_link = mount_root / "utimes-inside-link";
   std::filesystem::create_symlink(mount_root / "utimes-save.dat", inside_link, link_error);
   if (!link_error) {
-    Check(utimes("/savedata0/utimes-inside-link", precise) == OK &&
+    const Kernel::KernelTimeval link_times[2] {{1610000000, 111111}, {1710000000, 222222}};
+    Check(utimes("/savedata0/utimes-inside-link", link_times) == OK &&
               FileSystem::KernelStat(Path, &stat) == OK &&
-              stat.st_atim.tv_nsec == 123456000 && stat.st_mtim.tv_nsec == 654321000,
+              stat.st_atim.tv_sec == 1610000000 && stat.st_atim.tv_nsec == 111111000 &&
+              stat.st_mtim.tv_sec == 1710000000 && stat.st_mtim.tv_nsec == 222222000,
           "sceKernelUtimes follows symlinks inside the mount");
+    Check(utimes(Path, precise) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
+              stat.st_atim.tv_sec == 1600000000 && stat.st_atim.tv_nsec == 123456000 &&
+              stat.st_mtim.tv_sec == 1700000000 && stat.st_mtim.tv_nsec == 654321000,
+          "restore utimes fixture timestamps after symlink update");
     std::filesystem::remove(inside_link, link_error);
   }
   const auto link_target_root = mount_root / "utimes-link-target";
