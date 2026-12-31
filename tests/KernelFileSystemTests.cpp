@@ -1826,6 +1826,60 @@ void TestUtimes() {
         "recovery retires a duplicate no-replace fallback temp and preserves its other link");
   std::filesystem::remove_all(no_replace_temp_duplicate_dir);
 
+  const auto no_replace_temp_cross_a_dir =
+      mount_root / "utimes-noreplace-temp-crossdir-a";
+  const auto no_replace_temp_cross_b_dir =
+      mount_root / "utimes-noreplace-temp-crossdir-b";
+  std::filesystem::create_directories(no_replace_temp_cross_a_dir);
+  std::filesystem::create_directories(no_replace_temp_cross_b_dir);
+  const std::string no_replace_temp_cross_name =
+      ".kyty-rename-noreplace-00112233445566778899aabbccddeeff.meta.tmp-fallback";
+  const auto no_replace_temp_cross_a = no_replace_temp_cross_a_dir / no_replace_temp_cross_name;
+  const auto no_replace_temp_cross_b = no_replace_temp_cross_b_dir / "destination.dat";
+  Common::File no_replace_temp_cross_file;
+  Check(no_replace_temp_cross_file.Create(no_replace_temp_cross_a),
+        "create cross-directory duplicate no-replace temp fixture");
+  uint32_t no_replace_temp_cross_written = 0;
+  no_replace_temp_cross_file.Write("cross", 5, &no_replace_temp_cross_written);
+  no_replace_temp_cross_file.Close();
+  std::error_code no_replace_temp_cross_link_error;
+  std::filesystem::create_hard_link(no_replace_temp_cross_a, no_replace_temp_cross_b,
+                                    no_replace_temp_cross_link_error);
+  sys_file_identity_t no_replace_temp_cross_identity {};
+  const bool          no_replace_temp_cross_identity_known =
+      !no_replace_temp_cross_link_error &&
+      SysFileGetEntryIdentity(no_replace_temp_cross_a, no_replace_temp_cross_identity);
+  Check(no_replace_temp_cross_identity_known &&
+            FileSystem::KernelStat(
+                "/savedata0/utimes-noreplace-temp-crossdir-a", &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(no_replace_temp_cross_a) &&
+            std::filesystem::file_size(no_replace_temp_cross_a) == 5 &&
+            std::filesystem::is_regular_file(no_replace_temp_cross_b) &&
+            std::filesystem::file_size(no_replace_temp_cross_b) == 5 &&
+            FileSystem::KernelOpen(
+                "/savedata0/utimes-noreplace-temp-crossdir-a/created.dat", 0x202,
+                0666) == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(no_replace_temp_cross_a_dir / "created.dat"),
+        "recovery preserves a no-replace temp whose only duplicate link is in another "
+        "directory and blocks mutation of the temp directory");
+  sys_file_identity_t no_replace_temp_cross_after {};
+  sys_file_identity_t no_replace_temp_cross_b_after {};
+  Check(SysFileGetEntryIdentity(no_replace_temp_cross_a, no_replace_temp_cross_after) &&
+            no_replace_temp_cross_after.device ==
+                no_replace_temp_cross_identity.device &&
+            no_replace_temp_cross_after.inode == no_replace_temp_cross_identity.inode &&
+            SysFileGetEntryIdentity(no_replace_temp_cross_b, no_replace_temp_cross_b_after) &&
+            no_replace_temp_cross_b_after.device ==
+                no_replace_temp_cross_identity.device &&
+            no_replace_temp_cross_b_after.inode == no_replace_temp_cross_identity.inode &&
+            std::filesystem::file_size(no_replace_temp_cross_a) == 5 &&
+            std::filesystem::file_size(no_replace_temp_cross_b) == 5 &&
+            !std::filesystem::exists(no_replace_temp_cross_a_dir / ".kyty-rename-0.meta"),
+        "cross-directory duplicate no-replace temp and its other-directory link keep their "
+        "identities and content after blocked mutation");
+  std::filesystem::remove_all(no_replace_temp_cross_a_dir);
+  std::filesystem::remove_all(no_replace_temp_cross_b_dir);
+
   const auto no_replace_temp_sole_dir = mount_root / "utimes-noreplace-temp-sole";
   std::filesystem::create_directories(no_replace_temp_sole_dir);
   const std::string no_replace_temp_sole_name =

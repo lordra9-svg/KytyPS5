@@ -592,6 +592,27 @@ static bool RenameFallbackSameIdentity(const sys_file_identity_t& a, const sys_f
 	return a.device == b.device && a.inode == b.inode;
 }
 
+// Distinguish a confirmed absent source name (ENOENT/ENOTDIR) from an unreadable or otherwise
+// unknown state. A failed lookup (for example EACCES after search permission is revoked) must
+// never be mistaken for "the source is gone or different", which would report success while
+// leaving both names behind.
+enum class RenameFallbackPathState { Absent, Present, Unknown };
+
+static RenameFallbackPathState QueryRenameFallbackPathState(const std::filesystem::path& path,
+                                                            sys_file_identity_t&         identity) {
+	struct stat info {};
+	if (lstat(path.c_str(), &info) == 0) {
+		identity.device = static_cast<uint64_t>(info.st_dev);
+		identity.inode  = static_cast<uint64_t>(info.st_ino);
+		identity.stable = true;
+		return RenameFallbackPathState::Present;
+	}
+	if (errno == ENOENT || errno == ENOTDIR) {
+		return RenameFallbackPathState::Absent;
+	}
+	return RenameFallbackPathState::Unknown;
+}
+
 static std::string RenameFallbackRandomHex() {
 	// 128 bits of host entropy so no other writer can guess the private temp name.
 	std::random_device random;
@@ -677,23 +698,30 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		if (dst_handle != nullptr) {
 			SysFileClose(dst_handle);
 		}
-		struct stat src_after {};
-		struct stat dst_after {};
-		const bool  src_known = lstat(real_src.c_str(), &src_after) == 0;
-		const bool  dst_known = lstat(real_dst.c_str(), &dst_after) == 0;
-		if (src_known && dst_known && src_after.st_dev == dst_after.st_dev &&
-		    src_after.st_ino == dst_after.st_ino) {
+		sys_file_identity_t src_after {};
+		sys_file_identity_t dst_after {};
+		const auto          src_state = QueryRenameFallbackPathState(real_src, src_after);
+		const auto          dst_state = QueryRenameFallbackPathState(real_dst, dst_after);
+		if (src_state == RenameFallbackPathState::Unknown) {
+			// The source state cannot be confirmed (for example EACCES): remove nothing,
+			// leave both names in place and report failure for recovery to classify.
+			return false;
+		}
+		if (dst_state == RenameFallbackPathState::Present &&
+		    src_state == RenameFallbackPathState::Present &&
+		    RenameFallbackSameIdentity(src_after, dst_after)) {
 			// Both names still identify the same inode: the destination link is our duplicate,
 			// so remove it to leave the source as the only name and report failure. Never
 			// remove the source name here.
 			unlink(real_dst.c_str());
 			return false;
 		}
-		if (dst_known && (!src_known || src_after.st_dev != dst_after.st_dev ||
-		                  src_after.st_ino != dst_after.st_ino)) {
-			// The pin failed but the source name is gone or now names a different entry: the
-			// original content is at the destination and any replacement stays at the source,
-			// so both files remain reachable by name and the move succeeded.
+		if (dst_state == RenameFallbackPathState::Present &&
+		    (src_state == RenameFallbackPathState::Absent ||
+		     !RenameFallbackSameIdentity(src_after, dst_after))) {
+			// The pin failed but the source name is confirmed gone or now names a different
+			// entry: the original content is at the destination and any replacement stays at
+			// the source, so both files remain reachable by name and the move succeeded.
 			return true;
 		}
 		// The destination identity cannot be confirmed at all (for example the destination
@@ -710,7 +738,15 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 	// The source name already names a different entry (or is gone): the original is safe at
 	// the destination and nothing else needs to be detached.
 	sys_file_identity_t current_source {};
-	if (!SysFileGetEntryIdentity(real_src, current_source) ||
+	const auto          current_source_state =
+	    QueryRenameFallbackPathState(real_src, current_source);
+	if (current_source_state == RenameFallbackPathState::Unknown) {
+		// An unreadable source is not a confirmed absence or replacement: report failure so
+		// recovery can classify it instead of reporting a successful move.
+		close_dst();
+		return false;
+	}
+	if (current_source_state == RenameFallbackPathState::Absent ||
 	    !RenameFallbackSameIdentity(current_source, dst_identity)) {
 		close_dst();
 		return true;
@@ -744,7 +780,14 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		// names now: if it is gone or names a different entry, the original is still reachable
 		// at the destination and the replacement (if any) stays at the source name.
 		sys_file_identity_t source_after {};
-		if (!SysFileGetEntryIdentity(real_src, source_after) ||
+		const auto          source_after_state =
+		    QueryRenameFallbackPathState(real_src, source_after);
+		if (source_after_state == RenameFallbackPathState::Unknown) {
+			// The source state cannot be confirmed: unlink nothing and report failure.
+			close_dst();
+			return false;
+		}
+		if (source_after_state == RenameFallbackPathState::Absent ||
 		    !RenameFallbackSameIdentity(source_after, dst_identity)) {
 			close_dst();
 			return true;

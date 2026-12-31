@@ -860,6 +860,60 @@ static bool RemovePinnedOwnedEntry(const std::filesystem::path& path,
 	return true;
 }
 
+// Unpredictable 128-bit hex suffix for detaching an interrupted source name. The temp name
+// has the fixed no-replace fallback shape so a crash artifact is reconciled by recovery.
+static std::string RenameSourceDetachRandomHex() {
+	std::random_device random;
+	const auto         high_a = static_cast<uint64_t>(random());
+	const auto         high_b = static_cast<uint64_t>(random());
+	const auto         low_a  = static_cast<uint64_t>(random());
+	const auto         low_b  = static_cast<uint64_t>(random());
+	const uint64_t     high   = (high_a << 32u) ^ high_b;
+	const uint64_t     low    = (low_a << 32u) ^ low_b;
+	char               buffer[33] {};
+	std::snprintf(buffer, sizeof(buffer), "%016" PRIx64 "%016" PRIx64, high, low);
+	return buffer;
+}
+
+// Atomically move an interrupted source name to a fresh unguessable private temp name in the
+// same directory, so a concurrent writer that replaces the source name can never redirect a
+// later removal onto its entry. The candidate is confirmed missing before the move and the
+// move never replaces an existing entry: POSIX rename() is only used for a random name that
+// lstat reported absent, and Windows uses its no-replace MoveFileEx path.
+static bool DetachRenameSourceEntry(const std::filesystem::path& source_path,
+                                    std::filesystem::path&       detached_path) {
+	detached_path.clear();
+	const auto directory = source_path.parent_path();
+	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
+		const auto candidate =
+		    directory /
+		    (std::string(Common::kRenameNoReplaceTempPrefix) + RenameSourceDetachRandomHex() +
+		     std::string(Common::kRenameNoReplaceTempSuffix));
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (QueryPathEntry(candidate) != PathEntryState::Absent) {
+			continue;
+		}
+		if (!SysFileRenameNoReplace(source_path, candidate)) {
+			return false;
+		}
+#else
+		struct stat existing {};
+		if (lstat(candidate.c_str(), &existing) == 0) {
+			continue;
+		}
+		if (errno != ENOENT) {
+			return false;
+		}
+		if (::rename(source_path.c_str(), candidate.c_str()) != 0) {
+			return false;
+		}
+#endif
+		detached_path = candidate;
+		return true;
+	}
+	return false;
+}
+
 // Move a backup entry to a fresh hidden name in the same directory without replacing any
 // existing entry, then verify that the moved entry still owns the recorded backup identity.
 // The chosen hidden name is durably recorded in the recovery metadata before the move so a
@@ -1661,15 +1715,52 @@ static void ReconcileRenameRecoveryFileInternal(
 						report_unresolved();
 						return;
 					}
-					PinnedRenameEntry pinned_source;
-					const bool        source_removed =
-					    OpenPinnedRenameEntry(record->source_path, record->source_identity,
-					                          pinned_source) &&
-					    RemovePinnedOwnedEntry(record->source_path, record->source_identity,
-					                           pinned_source);
-					if (!source_removed || !SyncRenameDirectory(source_directory)) {
+					// Detach the source name to a private temp name before checking or
+					// deleting it: a check-then-pathname-remove pair would delete a foreign
+					// entry that a concurrent writer renamed onto the source name.
+					std::filesystem::path detached_source;
+					if (!DetachRenameSourceEntry(record->source_path, detached_source)) {
 						report_unresolved();
 						return;
+					}
+					sys_file_identity_t detached_identity {};
+					if (!SysFileGetEntryIdentity(detached_source, detached_identity)) {
+						// The detached entry cannot be classified; never delete it and leave
+						// it at the private temp name for a later replay.
+						report_unresolved();
+						return;
+					}
+					if (SameRenameIdentity(detached_identity, record->source_identity,
+					                       false)) {
+						// The detached entry is the duplicate source link. Confirm the
+						// destination directory first: POSIX directory sync does not order
+						// across directories, so the destination entry must be durable
+						// before the source name is removed.
+						if (!SyncRenameDirectory(directory)) {
+							report_unresolved();
+							return;
+						}
+						PinnedRenameEntry pinned_source;
+						if (!OpenPinnedRenameEntry(detached_source, record->source_identity,
+						                           pinned_source) ||
+						    !RemovePinnedOwnedEntry(detached_source,
+						                            record->source_identity,
+						                            pinned_source) ||
+						    !SyncRenameDirectory(source_directory)) {
+							report_unresolved();
+							return;
+						}
+					} else {
+						// A different entry replaced the source name and was detached. Never
+						// delete it: restore it to the source name with an atomic no-replace
+						// move. If the source name was recreated concurrently, keep the
+						// replacement at the private temp name and retain the record.
+						if (!Common::File::RenameFileNoReplace(detached_source,
+						                                       record->source_path) ||
+						    !SyncRenameDirectory(source_directory)) {
+							report_unresolved();
+							return;
+						}
 					}
 				}
 				remove_backup_and_meta();
@@ -1757,6 +1848,37 @@ static bool RenameRecoveryEntryLinkCount(const std::filesystem::path& path, uint
 #endif
 }
 
+// True when directory holds another entry (excluding path itself) that still shares the
+// identity of the private temp name. A temp name does not record where its other hard link
+// lives, so only a link found in the same directory guarantees that one directory sync after
+// unlinking the temp covers both names. A failed scan is reported as no match so nothing is
+// deleted.
+static bool RenameRecoveryHasSameDirectoryLink(const std::filesystem::path& directory,
+                                               const std::filesystem::path& path,
+                                               const sys_file_identity_t&   expected_identity) {
+	std::error_code                iterator_error;
+	std::filesystem::directory_iterator iterator(directory, iterator_error);
+	if (iterator_error) {
+		return false;
+	}
+	const auto temp_name = path.filename();
+	for (; iterator != std::filesystem::directory_iterator();
+	     iterator.increment(iterator_error)) {
+		if (iterator_error) {
+			return false;
+		}
+		if (iterator->path().filename() == temp_name) {
+			continue;
+		}
+		sys_file_identity_t entry_identity {};
+		if (SysFileGetEntryIdentity(iterator->path(), entry_identity) &&
+		    SameRenameIdentity(entry_identity, expected_identity, false)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Reconcile a private temp entry left by the link-then-rename no-replace fallback. A crash can
 // leave the entry the fallback detached from the source name. When the entry still has another
 // hard link (typically the destination names the same contents) the hidden duplicate can be
@@ -1799,6 +1921,13 @@ static void ReconcileRenameNoReplaceTempEntry(
 	    verified_directory || verified_link_count < 2) {
 		// Re-check the link count under the pinned identity so a concurrent unlink of the
 		// other name cannot make this the last remaining link before removal.
+		unresolved.push_back({path, {}, {}});
+		return;
+	}
+	if (!RenameRecoveryHasSameDirectoryLink(path.parent_path(), path, identity)) {
+		// The other hard link is outside this directory (or cannot be confirmed in it), so a
+		// single directory sync here would not make the other name durable. Preserve the temp
+		// entry and block mutations instead of deleting it.
 		unresolved.push_back({path, {}, {}});
 		return;
 	}
