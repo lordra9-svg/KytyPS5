@@ -1462,6 +1462,19 @@ void TestUtimes() {
             !parse_recovery_with_claim("backup_claim=other.meta.tmp-0\n"),
         "rename recovery metadata parses legacy and valid backup claims and rejects unsafe "
         "claim names");
+  Check(Common::IsRenameNoReplaceTempName(
+            ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta.tmp-fallback") &&
+            !Common::IsRenameNoReplaceTempName(
+                ".kyty-rename-0.meta.tmp-fallback") &&
+            !Common::IsRenameNoReplaceTempName(
+                ".kyty-rename-noreplace-short.meta.tmp-fallback") &&
+            !Common::IsRenameNoReplaceTempName(
+                ".kyty-rename-noreplace-0123456789abcdef0123456789abcdeg.meta.tmp-fallback") &&
+            !Common::IsRenameNoReplaceTempName(
+                ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta"),
+        "only the fixed-width hex no-replace fallback temp name is recognized for "
+        "recovery");
+
 #if defined(__linux__)
   if (geteuid() != 0) {
     const auto unreadable_scan_dir = mount_root / "utimes-unreadable-scan";
@@ -1667,6 +1680,230 @@ void TestUtimes() {
                 installing_destination_recovery_dir / ".kyty-rename-0.meta"),
         "installing recovery cleans up the backup when the destination matches source");
   std::filesystem::remove_all(installing_destination_recovery_dir);
+
+  const auto installing_duplicate_source_dir =
+      mount_root / "utimes-installing-duplicate-source";
+  Check(create_interrupted_rename_fixture(installing_duplicate_source_dir,
+                                          "destination.dat", "installing"),
+        "create installing duplicate-source fixture");
+  std::error_code installing_duplicate_link_error;
+  std::filesystem::create_hard_link(installing_duplicate_source_dir / "source",
+                                    installing_duplicate_source_dir / "destination.dat",
+                                    installing_duplicate_link_error);
+  sys_file_identity_t installing_duplicate_source_identity {};
+  sys_file_identity_t installing_duplicate_destination_identity {};
+  const bool          installing_duplicate_ready =
+      !installing_duplicate_link_error &&
+      SysFileGetEntryIdentity(installing_duplicate_source_dir / "source",
+                              installing_duplicate_source_identity) &&
+      SysFileGetEntryIdentity(installing_duplicate_source_dir / "destination.dat",
+                              installing_duplicate_destination_identity) &&
+      installing_duplicate_source_identity.device ==
+          installing_duplicate_destination_identity.device &&
+      installing_duplicate_source_identity.inode ==
+          installing_duplicate_destination_identity.inode;
+  {
+    Common::File unrelated;
+    Check(installing_duplicate_ready &&
+              unrelated.Create(installing_duplicate_source_dir / "unrelated.dat"),
+          "create installing duplicate-source mutation target");
+    unrelated.Close();
+  }
+  sys_file_identity_t installing_duplicate_destination_after {};
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-installing-duplicate-source/unrelated.dat",
+            "/savedata0/utimes-installing-duplicate-source/renamed.dat") == OK &&
+            !std::filesystem::exists(installing_duplicate_source_dir / "source") &&
+            std::filesystem::is_regular_file(
+                installing_duplicate_source_dir / "destination.dat") &&
+            std::filesystem::file_size(
+                installing_duplicate_source_dir / "destination.dat") == 0 &&
+            SysFileGetEntryIdentity(installing_duplicate_source_dir / "destination.dat",
+                                    installing_duplicate_destination_after) &&
+            installing_duplicate_destination_after.device ==
+                installing_duplicate_source_identity.device &&
+            installing_duplicate_destination_after.inode ==
+                installing_duplicate_source_identity.inode &&
+            !std::filesystem::exists(installing_duplicate_source_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(installing_duplicate_source_dir /
+                                     ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(installing_duplicate_source_dir) == false,
+        "installing recovery finishes an interrupted duplicate source link and preserves the "
+        "destination");
+  std::filesystem::remove_all(installing_duplicate_source_dir);
+
+  const auto installing_foreign_source_dir =
+      mount_root / "utimes-installing-foreign-source";
+  Check(create_interrupted_rename_fixture(installing_foreign_source_dir,
+                                          "destination.dat", "installing"),
+        "create installing foreign-source fixture");
+  std::error_code installing_foreign_link_error;
+  std::filesystem::create_hard_link(installing_foreign_source_dir / "source",
+                                    installing_foreign_source_dir / "destination.dat",
+                                    installing_foreign_link_error);
+  std::filesystem::remove(installing_foreign_source_dir / "source");
+  {
+    Common::File foreign_source;
+    Check(!installing_foreign_link_error &&
+              foreign_source.Create(installing_foreign_source_dir / "source"),
+          "replace source with a foreign entry for installing fixture");
+    uint32_t written = 0;
+    foreign_source.Write("foreign", 7, &written);
+    foreign_source.Close();
+  }
+  sys_file_identity_t installing_foreign_source_identity {};
+  sys_file_identity_t installing_foreign_destination_identity {};
+  const bool          installing_foreign_ready =
+      SysFileGetEntryIdentity(installing_foreign_source_dir / "source",
+                              installing_foreign_source_identity) &&
+      SysFileGetEntryIdentity(installing_foreign_source_dir / "destination.dat",
+                              installing_foreign_destination_identity);
+  Check(installing_foreign_ready &&
+            FileSystem::KernelStat(
+                "/savedata0/utimes-installing-foreign-source/destination.dat",
+                &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                installing_foreign_source_dir / "destination.dat") &&
+            std::filesystem::file_size(
+                installing_foreign_source_dir / "destination.dat") == 0 &&
+            std::filesystem::is_regular_file(installing_foreign_source_dir / "source") &&
+            std::filesystem::file_size(installing_foreign_source_dir / "source") == 7 &&
+            !std::filesystem::exists(installing_foreign_source_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(installing_foreign_source_dir /
+                                     ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(installing_foreign_source_dir) == false,
+        "installing recovery with a foreign source preserves the foreign entry and retires "
+        "the backup");
+  sys_file_identity_t installing_foreign_source_after {};
+  sys_file_identity_t installing_foreign_destination_after {};
+  Check(SysFileGetEntryIdentity(installing_foreign_source_dir / "source",
+                                installing_foreign_source_after) &&
+            installing_foreign_source_after.device ==
+                installing_foreign_source_identity.device &&
+            installing_foreign_source_after.inode ==
+                installing_foreign_source_identity.inode &&
+            SysFileGetEntryIdentity(installing_foreign_source_dir / "destination.dat",
+                                    installing_foreign_destination_after) &&
+            installing_foreign_destination_after.device ==
+                installing_foreign_destination_identity.device &&
+            installing_foreign_destination_after.inode ==
+                installing_foreign_destination_identity.inode,
+        "installing recovery leaves foreign source and destination identities untouched");
+  std::filesystem::remove_all(installing_foreign_source_dir);
+
+  const auto no_replace_temp_duplicate_dir =
+      mount_root / "utimes-noreplace-temp-duplicate";
+  std::filesystem::create_directories(no_replace_temp_duplicate_dir);
+  const std::string no_replace_temp_duplicate_name =
+      ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta.tmp-fallback";
+  const auto no_replace_temp_duplicate =
+      no_replace_temp_duplicate_dir / no_replace_temp_duplicate_name;
+  Common::File no_replace_temp_duplicate_file;
+  Check(no_replace_temp_duplicate_file.Create(no_replace_temp_duplicate),
+        "create duplicate no-replace temp fixture");
+  uint32_t no_replace_temp_written = 0;
+  no_replace_temp_duplicate_file.Write("dup", 3, &no_replace_temp_written);
+  no_replace_temp_duplicate_file.Close();
+  std::error_code no_replace_temp_link_error;
+  std::filesystem::create_hard_link(no_replace_temp_duplicate,
+                                    no_replace_temp_duplicate_dir / "destination.dat",
+                                    no_replace_temp_link_error);
+  {
+    Common::File unrelated;
+    Check(!no_replace_temp_link_error &&
+              unrelated.Create(no_replace_temp_duplicate_dir / "unrelated.dat"),
+          "link duplicate no-replace temp fixture and create mutation target");
+    unrelated.Close();
+  }
+  Check(FileSystem::KernelStat("/savedata0/utimes-noreplace-temp-duplicate/destination.dat",
+                               &recovered_stat) == OK &&
+            !std::filesystem::exists(no_replace_temp_duplicate) &&
+            std::filesystem::is_regular_file(
+                no_replace_temp_duplicate_dir / "destination.dat") &&
+            std::filesystem::file_size(
+                no_replace_temp_duplicate_dir / "destination.dat") == 3 &&
+            has_rename_recovery_artifact(no_replace_temp_duplicate_dir) == false,
+        "recovery retires a duplicate no-replace fallback temp and preserves its other link");
+  std::filesystem::remove_all(no_replace_temp_duplicate_dir);
+
+  const auto no_replace_temp_sole_dir = mount_root / "utimes-noreplace-temp-sole";
+  std::filesystem::create_directories(no_replace_temp_sole_dir);
+  const std::string no_replace_temp_sole_name =
+      ".kyty-rename-noreplace-fedcba9876543210fedcba9876543210.meta.tmp-fallback";
+  const auto no_replace_temp_sole = no_replace_temp_sole_dir / no_replace_temp_sole_name;
+  Common::File no_replace_temp_sole_file;
+  Check(no_replace_temp_sole_file.Create(no_replace_temp_sole),
+        "create sole-link no-replace temp fixture");
+  no_replace_temp_sole_file.Write("sole", 4, &no_replace_temp_written);
+  no_replace_temp_sole_file.Close();
+  sys_file_identity_t no_replace_temp_sole_identity {};
+  const bool          no_replace_temp_sole_identity_known =
+      SysFileGetEntryIdentity(no_replace_temp_sole, no_replace_temp_sole_identity);
+  Check(no_replace_temp_sole_identity_known &&
+            FileSystem::KernelStat("/savedata0/utimes-noreplace-temp-sole", &recovered_stat) ==
+                OK &&
+            std::filesystem::is_regular_file(no_replace_temp_sole) &&
+            std::filesystem::file_size(no_replace_temp_sole) == 4 &&
+            FileSystem::KernelOpen("/savedata0/utimes-noreplace-temp-sole/created.dat",
+                                   0x202, 0666) == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            FileSystem::KernelRmdir("/savedata0/utimes-noreplace-temp-sole") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            std::filesystem::is_regular_file(no_replace_temp_sole) &&
+            std::filesystem::file_size(no_replace_temp_sole) == 4 &&
+            !std::filesystem::exists(no_replace_temp_sole_dir / "created.dat"),
+        "recovery preserves a sole-link no-replace temp and blocks mutation of its directory");
+  sys_file_identity_t no_replace_temp_sole_after {};
+  Check(SysFileGetEntryIdentity(no_replace_temp_sole, no_replace_temp_sole_after) &&
+            no_replace_temp_sole_after.device == no_replace_temp_sole_identity.device &&
+            no_replace_temp_sole_after.inode == no_replace_temp_sole_identity.inode &&
+            std::filesystem::file_size(no_replace_temp_sole) == 4,
+        "sole-link no-replace temp keeps its content and identity after blocked mutation");
+  std::filesystem::remove_all(no_replace_temp_sole_dir);
+
+  const auto rmdir_unresolved_parent_dir =
+      mount_root / "utimes-rmdir-unresolved-parent";
+  const auto rmdir_unresolved_target = rmdir_unresolved_parent_dir / "destination.dat";
+  Check(create_interrupted_rename_fixture(rmdir_unresolved_parent_dir, "destination.dat",
+                                          "installing"),
+        "create rmdir unresolved-parent recovery fixture");
+  std::filesystem::create_directories(rmdir_unresolved_target);
+  std::filesystem::remove(rmdir_unresolved_parent_dir / "source");
+  Check(FileSystem::KernelRmdir("/savedata0/utimes-rmdir-unresolved-parent/destination.dat") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            std::filesystem::is_directory(rmdir_unresolved_target) &&
+            std::filesystem::is_regular_file(rmdir_unresolved_parent_dir /
+                                             ".kyty-rename-0") &&
+            std::filesystem::exists(rmdir_unresolved_parent_dir /
+                                    ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(rmdir_unresolved_parent_dir) == true,
+        "rmdir refuses an empty directory at an unresolved installing destination and keeps "
+        "it intact");
+  std::filesystem::remove_all(rmdir_unresolved_parent_dir);
+
+  const auto rmdir_sole_temp_child_dir = mount_root / "utimes-rmdir-sole-temp-child";
+  const auto rmdir_sole_temp_target = rmdir_sole_temp_child_dir / "child";
+  std::filesystem::create_directories(rmdir_sole_temp_target);
+  const std::string rmdir_sole_temp_name =
+      ".kyty-rename-noreplace-00112233445566778899aabbccddeeff.meta.tmp-fallback";
+  const auto rmdir_sole_temp_path = rmdir_sole_temp_target / rmdir_sole_temp_name;
+  Common::File rmdir_sole_temp_file;
+  Check(rmdir_sole_temp_file.Create(rmdir_sole_temp_path),
+        "create sole-link no-replace temp inside rmdir target");
+  rmdir_sole_temp_file.Close();
+  Check(FileSystem::KernelRmdir("/savedata0/utimes-rmdir-sole-temp-child/child") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            std::filesystem::is_directory(rmdir_sole_temp_target) &&
+            std::filesystem::is_regular_file(rmdir_sole_temp_path),
+        "rmdir refuses a directory containing an unresolved sole-link no-replace temp");
+  std::filesystem::remove_all(rmdir_sole_temp_child_dir);
+
+  const auto rmdir_clean_dir = mount_root / "utimes-rmdir-clean";
+  std::filesystem::create_directories(rmdir_clean_dir / "child");
+  Check(FileSystem::KernelRmdir("/savedata0/utimes-rmdir-clean/child") == OK &&
+            !std::filesystem::exists(rmdir_clean_dir / "child") &&
+            std::filesystem::is_directory(rmdir_clean_dir),
+        "rmdir still removes a clean directory with no unresolved recovery evidence");
+  std::filesystem::remove_all(rmdir_clean_dir);
 
   const auto installing_successor_recovery_dir =
       mount_root / "utimes-installing-successor-recovery";

@@ -39,6 +39,38 @@ inline bool IsRenameTempName(std::string_view name) {
 	return lower.find(".meta.tmp-") != std::string::npos;
 }
 
+inline constexpr std::string_view kRenameNoReplaceTempPrefix =
+    ".kyty-rename-noreplace-";
+inline constexpr std::string_view kRenameNoReplaceTempSuffix = ".meta.tmp-fallback";
+
+// Private temp name used by the link-then-rename no-replace fallback while it detaches the
+// source name: ".kyty-rename-noreplace-<32 hex>.meta.tmp-fallback". It is also a regular
+// recovery temp name (hidden from guests and skipped by artifact rules) and is only matched
+// here so recovery can reconcile a crash artifact created by the fallback itself.
+inline bool IsRenameNoReplaceTempName(std::string_view name) {
+	if (!IsRenameTempName(name)) {
+		return false;
+	}
+	const auto lower = ToLower(name);
+	if (!lower.starts_with(kRenameNoReplaceTempPrefix) ||
+	    !lower.ends_with(kRenameNoReplaceTempSuffix)) {
+		return false;
+	}
+	const auto hex_size =
+	    lower.size() - kRenameNoReplaceTempPrefix.size() - kRenameNoReplaceTempSuffix.size();
+	if (hex_size != 32) {
+		return false;
+	}
+	for (size_t i = kRenameNoReplaceTempPrefix.size();
+	     i < kRenameNoReplaceTempPrefix.size() + hex_size; ++i) {
+		const auto c = lower[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
 inline bool IsRenameMetaName(std::string_view name) {
 	return ToLower(name).ends_with(".meta");
 }

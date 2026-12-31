@@ -5,11 +5,15 @@
 #else
 
 #include "common/platform/sysFileIO.h"
+#include "common/renameRecovery.h"
 
 #include <cerrno>
+#include <cinttypes>
+#include <cstdio>
 #include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <random>
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <stdio.h>
@@ -583,8 +587,68 @@ static bool IsRenameNoReplaceUnsupportedError(int error) {
 	return false;
 }
 
+// Compare two entry identities strictly. The fallback never accepts an unstable host ID.
+static bool RenameFallbackSameIdentity(const sys_file_identity_t& a, const sys_file_identity_t& b) {
+	return a.device == b.device && a.inode == b.inode;
+}
+
+static std::string RenameFallbackRandomHex() {
+	// 128 bits of host entropy so no other writer can guess the private temp name.
+	std::random_device random;
+	const auto         high_a = static_cast<uint64_t>(random());
+	const auto         high_b = static_cast<uint64_t>(random());
+	const auto         low_a  = static_cast<uint64_t>(random());
+	const auto         low_b  = static_cast<uint64_t>(random());
+	const uint64_t     high   = (high_a << 32u) ^ high_b;
+	const uint64_t     low    = (low_a << 32u) ^ low_b;
+	char               buffer[33] {};
+	std::snprintf(buffer, sizeof(buffer), "%016" PRIx64 "%016" PRIx64, high, low);
+	return buffer;
+}
+
+// Open a no-follow handle at path and confirm it identifies expected identity.
+static sys_file_t* OpenRenameFallbackPinned(const std::filesystem::path& path,
+                                            const sys_file_identity_t&  expected) {
+	sys_file_t* handle = SysFileOpenNoFollow(path);
+	if (handle == nullptr) {
+		return nullptr;
+	}
+	sys_file_identity_t pinned {};
+	if (!SysFileGetIdentity(*handle, pinned) || !RenameFallbackSameIdentity(pinned, expected)) {
+		SysFileClose(handle);
+		return nullptr;
+	}
+	return handle;
+}
+
+// Remove the private fallback temp name only after both the pinned handle and the pathname
+// identify expected immediately before the unlink, so a foreign substitute is never deleted.
+static bool RemoveRenameFallbackTemp(const std::filesystem::path& temp_path,
+                                     const sys_file_identity_t&  expected) {
+	sys_file_t* handle = OpenRenameFallbackPinned(temp_path, expected);
+	if (handle == nullptr) {
+		return false;
+	}
+	sys_file_identity_t entry {};
+	const bool          still_ours =
+	    SysFileGetEntryIdentity(temp_path, entry) && RenameFallbackSameIdentity(entry, expected);
+	const bool          removed = still_ours && unlink(temp_path.c_str()) == 0;
+	SysFileClose(handle);
+	return removed;
+}
+
 // Fallback used when the host filesystem does not support an atomic no-replace rename
 // primitive. It still preserves the no-overwrite guarantee.
+//
+// There is no unlink-by-fd or conditional unlink on POSIX, so the source name is never
+// removed by a check-then-unlink pair. Instead the source name is atomically renamed to an
+// unguessable private recovery temp name in the same directory, then the moved entry is
+// compared with the pinned destination identity: a match removes only the verified duplicate
+// temp name, while a mismatch (the source name was replaced after linkat) restores the
+// replacement to the source name with an atomic no-replace link and leaves the original at
+// the destination. On crash the recovery scan finds the temp name: a duplicate link (the
+// destination still names the content) is retired, while a sole-link temp entry is preserved
+// and reported unresolved so it is never silently lost.
 static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
                                     const std::filesystem::path& real_dst) {
 	struct stat src_info {};
@@ -605,11 +669,150 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 	if (linkat(AT_FDCWD, real_src.c_str(), AT_FDCWD, real_dst.c_str(), 0) != 0) {
 		return false;
 	}
-	if (unlink(real_src.c_str()) != 0) {
-		// Roll back the link so the source remains the only name.
-		unlink(real_dst.c_str());
+	// Pin the destination entry created by linkat. Without a pinned identity the destination
+	// link cannot be classified safely, so fall back to comparing the two names by lstat.
+	sys_file_t* dst_handle = SysFileOpenNoFollow(real_dst);
+	sys_file_identity_t dst_identity {};
+	if (dst_handle == nullptr || !SysFileGetIdentity(*dst_handle, dst_identity)) {
+		if (dst_handle != nullptr) {
+			SysFileClose(dst_handle);
+		}
+		struct stat src_after {};
+		struct stat dst_after {};
+		const bool  src_known = lstat(real_src.c_str(), &src_after) == 0;
+		const bool  dst_known = lstat(real_dst.c_str(), &dst_after) == 0;
+		if (src_known && dst_known && src_after.st_dev == dst_after.st_dev &&
+		    src_after.st_ino == dst_after.st_ino) {
+			// Both names still identify the same inode: the destination link is our duplicate,
+			// so remove it to leave the source as the only name and report failure. Never
+			// remove the source name here.
+			unlink(real_dst.c_str());
+			return false;
+		}
+		if (dst_known && (!src_known || src_after.st_dev != dst_after.st_dev ||
+		                  src_after.st_ino != dst_after.st_ino)) {
+			// The pin failed but the source name is gone or now names a different entry: the
+			// original content is at the destination and any replacement stays at the source,
+			// so both files remain reachable by name and the move succeeded.
+			return true;
+		}
+		// The destination identity cannot be confirmed at all (for example the destination
+		// name changed after linkat): remove nothing so no foreign entry is deleted, leave
+		// both names in place and report failure for recovery to classify.
 		return false;
 	}
+	const auto close_dst = [&]() {
+		if (dst_handle != nullptr) {
+			SysFileClose(dst_handle);
+			dst_handle = nullptr;
+		}
+	};
+	// The source name already names a different entry (or is gone): the original is safe at
+	// the destination and nothing else needs to be detached.
+	sys_file_identity_t current_source {};
+	if (!SysFileGetEntryIdentity(real_src, current_source) ||
+	    !RenameFallbackSameIdentity(current_source, dst_identity)) {
+		close_dst();
+		return true;
+	}
+	// Atomically detach the source name into an unguessable private temp name in the same
+	// directory. rename() is replace-capable, but the freshly chosen random name does not
+	// exist and cannot be guessed; never create a placeholder that could clobber an entry.
+	std::filesystem::path temp_path;
+	bool                  moved_to_temp = false;
+	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
+		const auto candidate =
+		    real_src.parent_path() /
+		    (std::string(Common::kRenameNoReplaceTempPrefix) + RenameFallbackRandomHex() +
+		     std::string(Common::kRenameNoReplaceTempSuffix));
+		struct stat existing {};
+		if (lstat(candidate.c_str(), &existing) == 0) {
+			continue;
+		}
+		if (errno != ENOENT) {
+			break;
+		}
+		if (rename(real_src.c_str(), candidate.c_str()) == 0) {
+			temp_path     = candidate;
+			moved_to_temp = true;
+			break;
+		}
+		break;
+	}
+	if (!moved_to_temp) {
+		// The source name could not be moved to a private temp name. Re-check what the source
+		// names now: if it is gone or names a different entry, the original is still reachable
+		// at the destination and the replacement (if any) stays at the source name.
+		sys_file_identity_t source_after {};
+		if (!SysFileGetEntryIdentity(real_src, source_after) ||
+		    !RenameFallbackSameIdentity(source_after, dst_identity)) {
+			close_dst();
+			return true;
+		}
+		// The source still names the inode linked at the destination, so our destination link
+		// is a duplicate. Roll it back only after the pinned handle and the pathname both still
+		// identify our linked inode; a foreign substitute at the destination is left untouched.
+		sys_file_identity_t pinned_now {};
+		sys_file_identity_t entry_now {};
+		const bool          dst_still_ours =
+		    SysFileGetIdentity(*dst_handle, pinned_now) &&
+		    RenameFallbackSameIdentity(pinned_now, dst_identity) &&
+		    SysFileGetEntryIdentity(real_dst, entry_now) &&
+		    RenameFallbackSameIdentity(entry_now, dst_identity);
+		if (dst_still_ours) {
+			if (unlink(real_dst.c_str()) != 0) {
+				printf("rename fallback: failed to remove duplicate destination %s\n",
+				       real_dst.string().c_str());
+			}
+		}
+		close_dst();
+		return false;
+	}
+	// Classify what the source name actually held when it was detached.
+	sys_file_identity_t temp_identity {};
+	const bool          temp_identity_known =
+	    SysFileGetEntryIdentity(temp_path, temp_identity);
+	if (!temp_identity_known) {
+		// The moved entry cannot be classified. Never delete it; the original remains at the
+		// destination and the private temp name is left for recovery.
+		close_dst();
+		return false;
+	}
+	if (RenameFallbackSameIdentity(temp_identity, dst_identity)) {
+		// The original moved to the destination; the private temp name is its duplicate.
+		// Remove it only after verifying it still identifies the same inode. If that fails,
+		// the original is still safely at the destination and recovery retires the duplicate.
+		if (!RemoveRenameFallbackTemp(temp_path, dst_identity)) {
+			printf("rename fallback: left duplicate temp %s for recovery\n",
+			       temp_path.string().c_str());
+		}
+		close_dst();
+		return true;
+	}
+	// Mismatch: the source name was replaced after linkat, so the replacement was moved to the
+	// private temp name while the original stays at the destination. Never delete the
+	// destination; restore the replacement to the source name with an atomic no-replace link.
+	sys_file_identity_t source_check {};
+	const bool          temp_still_matches =
+	    SysFileGetEntryIdentity(temp_path, source_check) &&
+	    RenameFallbackSameIdentity(source_check, temp_identity);
+	if (temp_still_matches &&
+	    linkat(AT_FDCWD, temp_path.c_str(), AT_FDCWD, real_src.c_str(), 0) == 0) {
+		// The replacement is reachable at the source name again; retire the private temp
+		// duplicate only when it still identifies the replacement inode.
+		if (!RemoveRenameFallbackTemp(temp_path, temp_identity)) {
+			printf("rename fallback: left replacement temp %s for recovery\n",
+			       temp_path.string().c_str());
+		}
+	} else {
+		// The source name was recreated concurrently or the replacement cannot be linked back
+		// (for example it is a directory). Preserve the replacement at the private temp name
+		// and the original at the destination: both files stay reachable by name.
+		printf("rename fallback: replacement left at %s\n", temp_path.string().c_str());
+	}
+	close_dst();
+	// The original source inode is at the destination and its source name is detached; the
+	// concurrent replacement is preserved at the source name or at the private temp name.
 	return true;
 }
 

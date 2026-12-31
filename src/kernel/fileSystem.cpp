@@ -58,6 +58,7 @@ LIB_NAME("libkernel", "libkernel");
 
 using Descriptors::DESCRIPTOR_MIN;
 using Common::IsRenameMetaName;
+using Common::IsRenameNoReplaceTempName;
 using Common::IsRenameRecoveryName;
 using Common::IsRenameTempName;
 using Common::kRenameBackupMagic;
@@ -1638,6 +1639,39 @@ static void ReconcileRenameRecoveryFileInternal(
 		}
 		if (dest_exists) {
 			if (destination_matches_source()) {
+				// A no-replace install on the link-then-unlink fallback can stop after the
+				// destination link exists while source_path still names the recorded source
+				// inode. Finish that interrupted source move before retiring the record so the
+				// duplicate source name is removed only when it still holds the recorded source
+				// identity; a foreign or absent source name is left untouched.
+				sys_file_identity_t source_entry_identity {};
+				const bool          source_holds_recorded_identity =
+				    record->source_identity_known &&
+				    StripTrailingSeparators(record->source_path) !=
+				        StripTrailingSeparators(destination) &&
+				    SysFileGetEntryIdentity(record->source_path, source_entry_identity) &&
+				    source_entry_identity.device == record->source_identity.device &&
+				    source_entry_identity.inode == record->source_identity.inode;
+				if (source_holds_recorded_identity) {
+					if (g_mount_points->IsRecoveryPathWritable(source_directory) !=
+					    RecoveryPathAuthorization::Allowed) {
+						// Source replay must not remove an entry from a directory that is no
+						// longer writable through an authorized mount; retain the recovery
+						// record for a later authorized replay.
+						report_unresolved();
+						return;
+					}
+					PinnedRenameEntry pinned_source;
+					const bool        source_removed =
+					    OpenPinnedRenameEntry(record->source_path, record->source_identity,
+					                          pinned_source) &&
+					    RemovePinnedOwnedEntry(record->source_path, record->source_identity,
+					                           pinned_source);
+					if (!source_removed || !SyncRenameDirectory(source_directory)) {
+						report_unresolved();
+						return;
+					}
+				}
 				remove_backup_and_meta();
 			} else if (entry_matches_record(destination)) {
 				// An interrupted no-replace install restore can leave the destination name
@@ -1696,6 +1730,83 @@ struct ReconcileRenameBackupsResult {
 	bool                                  scan_failed = false;
 };
 
+// Read the link count and type of a host entry without following a final symbolic link.
+static bool RenameRecoveryEntryLinkCount(const std::filesystem::path& path, uint64_t& link_count,
+                                         bool& is_directory) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	std::error_code error;
+	const auto      status = std::filesystem::symlink_status(path, error);
+	if (error) {
+		return false;
+	}
+	is_directory = std::filesystem::is_directory(status);
+	const auto count = std::filesystem::hard_link_count(path, error);
+	if (error) {
+		return false;
+	}
+	link_count = count;
+	return true;
+#else
+	struct stat info {};
+	if (lstat(path.c_str(), &info) != 0) {
+		return false;
+	}
+	is_directory = S_ISDIR(info.st_mode);
+	link_count   = static_cast<uint64_t>(info.st_nlink);
+	return true;
+#endif
+}
+
+// Reconcile a private temp entry left by the link-then-rename no-replace fallback. A crash can
+// leave the entry the fallback detached from the source name. When the entry still has another
+// hard link (typically the destination names the same contents) the hidden duplicate can be
+// retired after identity verification. A sole-link entry may be the only remaining name for a
+// concurrent replacement or a pending artifact, so it is preserved and reported unresolved to
+// block mutations of the directory instead of silently losing it. Denied directories never
+// delete anything.
+static void ReconcileRenameNoReplaceTempEntry(
+    const std::filesystem::path& path, RecoveryPathAuthorization authorization,
+    std::vector<UnresolvedRenameRecovery>& unresolved) {
+	if (QueryPathEntry(path) == PathEntryState::Absent) {
+		return;
+	}
+	uint64_t link_count   = 0;
+	bool     is_directory = false;
+	if (!RenameRecoveryEntryLinkCount(path, link_count, is_directory)) {
+		unresolved.push_back({path, {}, {}});
+		return;
+	}
+	if (is_directory || link_count < 2 ||
+	    authorization != RecoveryPathAuthorization::Allowed) {
+		// A directory replacement, a sole remaining name, or a directory this path may not
+		// modify is never removed; block mutations until an authorized replay reconciles it.
+		unresolved.push_back({path, {}, {}});
+		return;
+	}
+	sys_file_identity_t identity {};
+	if (!SysFileGetEntryIdentity(path, identity)) {
+		unresolved.push_back({path, {}, {}});
+		return;
+	}
+	PinnedRenameEntry pinned;
+	if (!OpenPinnedRenameEntry(path, identity, pinned)) {
+		unresolved.push_back({path, {}, {}});
+		return;
+	}
+	uint64_t verified_link_count = 0;
+	bool     verified_directory  = false;
+	if (!RenameRecoveryEntryLinkCount(path, verified_link_count, verified_directory) ||
+	    verified_directory || verified_link_count < 2) {
+		// Re-check the link count under the pinned identity so a concurrent unlink of the
+		// other name cannot make this the last remaining link before removal.
+		unresolved.push_back({path, {}, {}});
+		return;
+	}
+	if (!RemovePinnedOwnedEntry(path, identity, pinned) || !SyncRenameDirectory(path.parent_path())) {
+		unresolved.push_back({path, {}, {}});
+	}
+}
+
 // Reconcile every recovery metadata file in directory (caller holds g_file_mutation_mutex or
 // is otherwise serialized) and return the records that could not reach a terminal state. A
 // failed directory scan must not look like an empty directory: scan_failed reports that the
@@ -1736,6 +1847,14 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
 			break;
 		}
 		const auto name = Common::PathToString(iterator->path().filename());
+		if (IsRenameNoReplaceTempName(name)) {
+			// Private fallback temp names are only created by the no-replace fallback, which
+			// never creates a replace-capable placeholder at this name. Reconcile the crash
+			// artifact: retire only a verified duplicate link, preserve a sole remaining link.
+			ReconcileRenameNoReplaceTempEntry(iterator->path(), authorization,
+			                                  result.unresolved);
+			continue;
+		}
 		if (IsRenameTempName(name)) {
 			// Temporary-looking names are hidden from guests, but their contents are not
 			// authenticated, so never delete pre-existing backing entries by name alone.
@@ -4951,7 +5070,13 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 	}
 
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
-	ReconcileRenameBackups(real_name.parent_path());
+	// Reconcile the parent first and refuse to remove a directory whose unresolved recovery
+	// record would lose its completion evidence (for example a foreign Installing destination
+	// or a sole-link no-replace fallback temp name inside it).
+	const auto recovery_scan = ReconcileRenameBackupsCollect(real_name.parent_path());
+	if (!CheckUnresolvedRecoveryForMutation(recovery_scan, real_name.parent_path(), real_name)) {
+		return KERNEL_ERROR_EIO;
+	}
 
 	std::error_code link_error;
 	if (std::filesystem::is_symlink(std::filesystem::symlink_status(real_name, link_error))) {
@@ -4967,7 +5092,10 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 		return KERNEL_ERROR_ENOTDIR;
 	}
 
-	ReconcileRenameBackups(real_name);
+	const auto inner_recovery_scan = ReconcileRenameBackupsCollect(real_name);
+	if (!CheckUnresolvedRecoveryForMutation(inner_recovery_scan, real_name, real_name)) {
+		return KERNEL_ERROR_EIO;
+	}
 
 	std::error_code error;
 	if (!std::filesystem::remove(real_name, error)) {
