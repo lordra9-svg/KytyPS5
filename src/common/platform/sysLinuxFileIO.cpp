@@ -592,39 +592,10 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		return false;
 	}
 	if (S_ISDIR(src_info.st_mode)) {
-		// A destination lexically inside the source directory can never be a valid
-		// no-replace target; rename would fail and the placeholder would only add noise.
-		const auto src_norm = real_src.lexically_normal();
-		const auto dst_norm = real_dst.lexically_normal();
-		auto       s_it     = src_norm.begin();
-		auto       d_it     = dst_norm.begin();
-		while (s_it != src_norm.end() && d_it != dst_norm.end() && *s_it == *d_it) {
-			++s_it;
-			++d_it;
-		}
-		if (s_it == src_norm.end() && d_it != dst_norm.end()) {
-			return false;
-		}
-		// Create an exclusive empty placeholder at dst. If dst is occupied mkdir fails
-		// EEXIST and nothing is replaced. Rename then atomically replaces only our empty
-		// placeholder: over a non-empty directory it fails ENOTEMPTY and over a
-		// non-directory it fails ENOTDIR, so no other entry's data can be clobbered.
-		if (mkdir(real_dst.c_str(), 0) != 0) {
-			return false;
-		}
-		struct stat placeholder {};
-		if (lstat(real_dst.c_str(), &placeholder) != 0) {
-			return false;
-		}
-		if (rename(real_src.c_str(), real_dst.c_str()) == 0) {
-			return true;
-		}
-		// Only remove the placeholder we created, never a substituted entry.
-		struct stat current {};
-		if (lstat(real_dst.c_str(), &current) == 0 &&
-		    current.st_dev == placeholder.st_dev && current.st_ino == placeholder.st_ino) {
-			rmdir(real_dst.c_str());
-		}
+		// No atomic no-replace directory rename is available here. Creating a placeholder
+		// and then calling replace-capable rename() would let another writer remove the
+		// placeholder and substitute its own empty directory that rename() then replaces.
+		// Refuse the directory move without creating anything.
 		return false;
 	}
 	// Non-directory (regular file or symlink): linkat with flags 0 creates the destination

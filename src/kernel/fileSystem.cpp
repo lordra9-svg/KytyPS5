@@ -822,6 +822,43 @@ static bool PinnedEntryStillAtPath(const PinnedRenameEntry&   pinned,
 	       SameRenameIdentity(entry_identity, expected_identity, allow_unstable_identity);
 }
 
+// Remove one verified owned link at path while leaving any other hard link to the same object
+// intact. The pinned no-follow handle and the pathname must both still identify
+// expected_identity immediately before removal so a foreign substitute is never deleted.
+static bool RemovePinnedOwnedEntry(const std::filesystem::path& path,
+                                   const sys_file_identity_t& expected_identity,
+                                   const PinnedRenameEntry&   pinned,
+                                   bool allow_unstable_identity = false) {
+	if (!PinnedEntryStillAtPath(pinned, path, expected_identity, allow_unstable_identity)) {
+		LOGF("\tRenameRecovery: owned entry %s changed before removal\n",
+		     Common::PathToString(path).c_str());
+		return false;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// Windows deletes through the pinned handle itself, so a name substitution after the
+	// check cannot redirect the deletion to another entry.
+	const bool removed = SysFileUnlinkHandle(*pinned.handle);
+#else
+	// Linux has no unlink-by-fd; the pinned no-follow handle identity is verified immediately
+	// before removing the name.
+	std::error_code remove_error;
+	const bool      removed = std::filesystem::remove(path, remove_error);
+#endif
+	if (!removed) {
+		LOGF("\tRenameRecovery: failed to remove owned entry %s\n",
+		     Common::PathToString(path).c_str());
+		return false;
+	}
+	if (PathEntryExists(path)) {
+		// A concurrent writer placed a new entry at the removed name; preserve it and report
+		// that cleanup was not confirmed.
+		LOGF("\tRenameRecovery: foreign entry occupies %s after removal\n",
+		     Common::PathToString(path).c_str());
+		return false;
+	}
+	return true;
+}
+
 // Move a backup entry to a fresh hidden name in the same directory without replacing any
 // existing entry, then verify that the moved entry still owns the recorded backup identity.
 // The chosen hidden name is durably recorded in the recovery metadata before the move so a
@@ -1285,7 +1322,21 @@ static void ReconcileRenameRecoveryFileInternal(
 		return;
 	}
 	std::filesystem::path effective_backup_path = backup_path;
-	if (entry_matches_record(backup_path)) {
+	if (!claim_path.empty() && entry_matches_record(backup_path) &&
+	    entry_matches_record(claim_path)) {
+		// An interrupted claim move on the link fallback can leave both the canonical backup
+		// name and its recorded claim name pointing at the same owned inode. Keep the recorded
+		// claim as the surviving backup location and retire only the verified duplicate
+		// canonical link, so recovery does not leave an unrecorded link orphaned.
+		PinnedRenameEntry pinned_duplicate;
+		if (!OpenPinnedRenameEntry(backup_path, record->backup_identity, pinned_duplicate) ||
+		    !RemovePinnedOwnedEntry(backup_path, record->backup_identity, pinned_duplicate) ||
+		    !SyncRenameDirectory(directory)) {
+			report_unresolved();
+			return;
+		}
+		effective_backup_path = claim_path;
+	} else if (entry_matches_record(backup_path)) {
 		effective_backup_path = backup_path;
 	} else if (!claim_path.empty() && entry_matches_record(claim_path)) {
 		// The recorded claim holds the owned backup even if a foreign entry now occupies the
@@ -1479,6 +1530,57 @@ static void ReconcileRenameRecoveryFileInternal(
 			// Rollback replay must not create an entry in a source directory that is no longer
 			// writable through an authorized mount; retain the backup and metadata for a later
 			// authorized replay.
+			report_unresolved();
+			return;
+		}
+		sys_file_identity_t source_entry_identity {};
+		const bool          source_holds_recorded_identity =
+		    record->source_identity_known &&
+		    StripTrailingSeparators(record->source_path) !=
+		        StripTrailingSeparators(destination) &&
+		    SysFileGetEntryIdentity(record->source_path, source_entry_identity) &&
+		    source_entry_identity.device == record->source_identity.device &&
+		    source_entry_identity.inode == record->source_identity.inode;
+		if (source_holds_recorded_identity) {
+			// A no-replace rollback move on the link fallback can stop after linking the
+			// destination name while source_path still holds the source inode. Remove only the
+			// verified duplicate destination link, then restore the old destination backup.
+			std::filesystem::path claimed_backup;
+			PinnedRenameEntry     pinned_backup;
+			if (isolate_backup(claimed_backup, pinned_backup) !=
+			    RenameBackupClaimResult::Claimed) {
+				report_unresolved();
+				return;
+			}
+			PinnedRenameEntry pinned_destination;
+			const bool        duplicate_removed =
+			    OpenPinnedRenameEntry(destination, record->source_identity,
+			                          pinned_destination) &&
+			    RemovePinnedOwnedEntry(destination, record->source_identity,
+			                           pinned_destination);
+			if (!duplicate_removed) {
+				if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
+				                           record->backup_identity)) {
+					RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
+					                         record->backup_identity);
+				}
+				report_unresolved();
+				return;
+			}
+			if (!MovePinnedEntryNoReplace(claimed_backup, destination,
+			                              record->backup_identity, pinned_backup)) {
+				if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
+				                           record->backup_identity)) {
+					RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
+					                         record->backup_identity);
+				}
+				report_unresolved();
+				return;
+			}
+			if (sync_recovery_directories()) {
+				std::error_code remove_error;
+				std::filesystem::remove(meta_path, remove_error);
+			}
 			report_unresolved();
 			return;
 		}
@@ -4015,7 +4117,16 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		if (dir_sync.to != nullptr) {
 			dir_sync.from = SysFileOpenDirSync(real_from.parent_path());
 		}
-		if (dir_sync.to == nullptr || dir_sync.from == nullptr) {
+		const bool required_handles_missing =
+		    dir_sync.to == nullptr || dir_sync.from == nullptr;
+		// Some host filesystems accept the write-access directory open but reject the
+		// required directory flush (for example FlushFileBuffers returning
+		// ERROR_INVALID_FUNCTION). Probe both required handles before deciding to stage so a
+		// recovery record is never created where its required synchronization cannot succeed.
+		const bool required_flush_failed =
+		    !required_handles_missing &&
+		    (!SysFileSyncDir(*dir_sync.to) || !SysFileSyncDir(*dir_sync.from));
+		if (required_handles_missing || required_flush_failed) {
 			if (dir_sync.to != nullptr) {
 				SysFileCloseDirSync(dir_sync.to);
 				dir_sync.to = nullptr;
@@ -4025,9 +4136,10 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				dir_sync.from = nullptr;
 			}
 			// A parent may deny write access (and therefore directory flushing) while still
-			// permitting file creation and renaming. Retry with optional sync handles, which
-			// cannot guarantee durability, and do not stage a recovery record that requires
-			// required synchronization.
+			// permitting file creation and renaming, or may accept a write handle but reject
+			// directory flushes. Retry with optional sync handles, which cannot guarantee
+			// durability, and do not stage a recovery record that requires required
+			// synchronization.
 			dir_sync.to = SysFileOpenDirSyncOptional(real_to.parent_path());
 			if (dir_sync.to != nullptr) {
 				dir_sync.from = SysFileOpenDirSyncOptional(real_from.parent_path());

@@ -2189,6 +2189,64 @@ void TestUtimes() {
         "entry untouched");
   std::filesystem::remove_all(claimed_canonical_preferred_dir);
 
+  const auto claimed_duplicate_link_dir =
+      mount_root / "utimes-claimed-duplicate-link-recovery";
+  const std::string claimed_duplicate_link_name = ".kyty-rename-0.meta.tmp-retire-11";
+  Check(create_interrupted_rename_fixture(claimed_duplicate_link_dir,
+                                          "restored-from-duplicate-claim.dat", "staged", {},
+                                          {}, true, claimed_duplicate_link_name),
+        "create duplicate claimed-backup link fixture");
+  std::error_code claimed_duplicate_link_error;
+  std::filesystem::create_hard_link(claimed_duplicate_link_dir / claimed_duplicate_link_name,
+                                    claimed_duplicate_link_dir / ".kyty-rename-0",
+                                    claimed_duplicate_link_error);
+  sys_file_identity_t claimed_duplicate_backup_identity {};
+  sys_file_identity_t claimed_duplicate_canonical_identity {};
+  const bool          claimed_duplicate_link_ready =
+      !claimed_duplicate_link_error &&
+      SysFileGetEntryIdentity(claimed_duplicate_link_dir / claimed_duplicate_link_name,
+                              claimed_duplicate_backup_identity) &&
+      SysFileGetEntryIdentity(claimed_duplicate_link_dir / ".kyty-rename-0",
+                              claimed_duplicate_canonical_identity) &&
+      claimed_duplicate_canonical_identity.device ==
+          claimed_duplicate_backup_identity.device &&
+      claimed_duplicate_canonical_identity.inode ==
+          claimed_duplicate_backup_identity.inode;
+  {
+    Common::File mutation_target;
+    Check(claimed_duplicate_link_ready &&
+              mutation_target.Create(claimed_duplicate_link_dir / "unrelated.dat"),
+          "link canonical backup to recorded claim inode and create mutation target");
+    mutation_target.Close();
+  }
+  sys_file_identity_t claimed_duplicate_destination_identity {};
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-claimed-duplicate-link-recovery/unrelated.dat",
+            "/savedata0/utimes-claimed-duplicate-link-recovery/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(
+                claimed_duplicate_link_dir / "restored-from-duplicate-claim.dat") &&
+            std::filesystem::file_size(
+                claimed_duplicate_link_dir / "restored-from-duplicate-claim.dat") == 1 &&
+            SysFileGetEntryIdentity(
+                claimed_duplicate_link_dir / "restored-from-duplicate-claim.dat",
+                claimed_duplicate_destination_identity) &&
+            claimed_duplicate_destination_identity.device ==
+                claimed_duplicate_backup_identity.device &&
+            claimed_duplicate_destination_identity.inode ==
+                claimed_duplicate_backup_identity.inode &&
+            std::filesystem::is_regular_file(claimed_duplicate_link_dir / "source") &&
+            std::filesystem::file_size(claimed_duplicate_link_dir / "source") == 0 &&
+            !std::filesystem::exists(claimed_duplicate_link_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(claimed_duplicate_link_dir /
+                                     claimed_duplicate_link_name) &&
+            !std::filesystem::exists(claimed_duplicate_link_dir /
+                                     ".kyty-rename-0.meta") &&
+            std::filesystem::is_regular_file(claimed_duplicate_link_dir / "renamed.dat") &&
+            has_rename_recovery_artifact(claimed_duplicate_link_dir) == false,
+        "recovery retires a duplicate canonical backup link and restores the recorded claim "
+        "without leaving an orphan");
+  std::filesystem::remove_all(claimed_duplicate_link_dir);
+
   const auto claim_write_failure_dir = mount_root / "utimes-claim-write-failure-recovery";
   Check(create_interrupted_rename_fixture(claim_write_failure_dir,
                                           "blocked-claim-write.dat", "staged"),
@@ -2403,6 +2461,147 @@ void TestUtimes() {
             !std::filesystem::exists(rolling_back_recovery_dir / ".kyty-rename-0.meta"),
         "rolling-back recovery resumes rollback and restores the old destination");
   std::filesystem::remove_all(rolling_back_recovery_dir);
+
+  const auto rolling_back_duplicate_source_dir =
+      mount_root / "utimes-rolling-back-duplicate-source";
+  Check(create_interrupted_rename_fixture(rolling_back_duplicate_source_dir,
+                                          "destination.dat", "rolling_back"),
+        "create rolling-back duplicate-source fixture");
+  std::error_code rolling_back_duplicate_error;
+  std::filesystem::create_hard_link(rolling_back_duplicate_source_dir / "source",
+                                    rolling_back_duplicate_source_dir / "destination.dat",
+                                    rolling_back_duplicate_error);
+  sys_file_identity_t rolling_back_duplicate_source_identity {};
+  sys_file_identity_t rolling_back_duplicate_backup_identity {};
+  sys_file_identity_t rolling_back_duplicate_destination_before {};
+  const bool          rolling_back_duplicate_ready =
+      !rolling_back_duplicate_error &&
+      SysFileGetEntryIdentity(rolling_back_duplicate_source_dir / "source",
+                              rolling_back_duplicate_source_identity) &&
+      SysFileGetEntryIdentity(rolling_back_duplicate_source_dir / ".kyty-rename-0",
+                              rolling_back_duplicate_backup_identity) &&
+      SysFileGetEntryIdentity(rolling_back_duplicate_source_dir / "destination.dat",
+                              rolling_back_duplicate_destination_before) &&
+      rolling_back_duplicate_source_identity.device ==
+          rolling_back_duplicate_destination_before.device &&
+      rolling_back_duplicate_source_identity.inode ==
+          rolling_back_duplicate_destination_before.inode;
+  {
+    Common::File mutation_target;
+    Check(rolling_back_duplicate_ready &&
+              mutation_target.Create(rolling_back_duplicate_source_dir / "unrelated.dat"),
+          "link destination to recorded source inode and create mutation target");
+    mutation_target.Close();
+  }
+  sys_file_identity_t rolling_back_duplicate_source_after {};
+  sys_file_identity_t rolling_back_duplicate_destination_after {};
+  Check(FileSystem::KernelRename(
+            "/savedata0/utimes-rolling-back-duplicate-source/unrelated.dat",
+            "/savedata0/utimes-rolling-back-duplicate-source/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(rolling_back_duplicate_source_dir /
+                                             "destination.dat") &&
+            std::filesystem::file_size(rolling_back_duplicate_source_dir /
+                                       "destination.dat") == 1 &&
+            SysFileGetEntryIdentity(rolling_back_duplicate_source_dir / "destination.dat",
+                                    rolling_back_duplicate_destination_after) &&
+            rolling_back_duplicate_destination_after.device ==
+                rolling_back_duplicate_backup_identity.device &&
+            rolling_back_duplicate_destination_after.inode ==
+                rolling_back_duplicate_backup_identity.inode &&
+            std::filesystem::is_regular_file(rolling_back_duplicate_source_dir / "source") &&
+            std::filesystem::file_size(rolling_back_duplicate_source_dir / "source") == 0 &&
+            SysFileGetEntryIdentity(rolling_back_duplicate_source_dir / "source",
+                                    rolling_back_duplicate_source_after) &&
+            rolling_back_duplicate_source_after.device ==
+                rolling_back_duplicate_source_identity.device &&
+            rolling_back_duplicate_source_after.inode ==
+                rolling_back_duplicate_source_identity.inode &&
+            std::filesystem::is_regular_file(rolling_back_duplicate_source_dir /
+                                             "renamed.dat") &&
+            !std::filesystem::exists(rolling_back_duplicate_source_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(
+                rolling_back_duplicate_source_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(rolling_back_duplicate_source_dir) == false,
+        "rolling-back recovery removes the duplicate source link at destination and restores "
+        "the backup while preserving the source");
+  std::filesystem::remove_all(rolling_back_duplicate_source_dir);
+
+  const auto rolling_back_foreign_source_dir =
+      mount_root / "utimes-rolling-back-foreign-source";
+  Check(create_interrupted_rename_fixture(rolling_back_foreign_source_dir,
+                                          "destination.dat", "rolling_back"),
+        "create rolling-back foreign-source fixture");
+  std::error_code rolling_back_foreign_error;
+  std::filesystem::create_hard_link(rolling_back_foreign_source_dir / "source",
+                                    rolling_back_foreign_source_dir / "destination.dat",
+                                    rolling_back_foreign_error);
+  std::filesystem::remove(rolling_back_foreign_source_dir / "source");
+  {
+    Common::File foreign_source;
+    Check(!rolling_back_foreign_error &&
+              foreign_source.Create(rolling_back_foreign_source_dir / "source"),
+          "replace source with a foreign entry for rolling-back fixture");
+    uint32_t written = 0;
+    foreign_source.Write("foreign", 7, &written);
+    foreign_source.Close();
+  }
+  sys_file_identity_t rolling_back_foreign_destination_identity {};
+  sys_file_identity_t rolling_back_foreign_source_identity {};
+  const bool          rolling_back_foreign_ready =
+      SysFileGetEntryIdentity(rolling_back_foreign_source_dir / "destination.dat",
+                              rolling_back_foreign_destination_identity) &&
+      SysFileGetEntryIdentity(rolling_back_foreign_source_dir / "source",
+                              rolling_back_foreign_source_identity);
+  Check(rolling_back_foreign_ready &&
+            FileSystem::KernelStat(
+                "/savedata0/utimes-rolling-back-foreign-source/destination.dat",
+                &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(
+                rolling_back_foreign_source_dir / "destination.dat") &&
+            std::filesystem::file_size(
+                rolling_back_foreign_source_dir / "destination.dat") == 0 &&
+            std::filesystem::is_regular_file(rolling_back_foreign_source_dir / "source") &&
+            std::filesystem::file_size(rolling_back_foreign_source_dir / "source") == 7 &&
+            std::filesystem::is_regular_file(rolling_back_foreign_source_dir /
+                                             ".kyty-rename-0") &&
+            std::filesystem::file_size(
+                rolling_back_foreign_source_dir / ".kyty-rename-0") == 1 &&
+            std::filesystem::exists(
+                rolling_back_foreign_source_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(rolling_back_foreign_source_dir) == true,
+        "rolling-back recovery leaves a duplicate source destination unresolved when the "
+        "source name holds a foreign entry");
+  sys_file_identity_t rolling_back_foreign_destination_after {};
+  sys_file_identity_t rolling_back_foreign_source_after {};
+  Check(FileSystem::KernelUnlink(
+            "/savedata0/utimes-rolling-back-foreign-source/destination.dat") ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            std::filesystem::is_regular_file(
+                rolling_back_foreign_source_dir / "destination.dat") &&
+            std::filesystem::file_size(
+                rolling_back_foreign_source_dir / "destination.dat") == 0 &&
+            SysFileGetEntryIdentity(rolling_back_foreign_source_dir / "destination.dat",
+                                    rolling_back_foreign_destination_after) &&
+            rolling_back_foreign_destination_after.device ==
+                rolling_back_foreign_destination_identity.device &&
+            rolling_back_foreign_destination_after.inode ==
+                rolling_back_foreign_destination_identity.inode &&
+            std::filesystem::is_regular_file(rolling_back_foreign_source_dir / "source") &&
+            std::filesystem::file_size(rolling_back_foreign_source_dir / "source") == 7 &&
+            SysFileGetEntryIdentity(rolling_back_foreign_source_dir / "source",
+                                    rolling_back_foreign_source_after) &&
+            rolling_back_foreign_source_after.device ==
+                rolling_back_foreign_source_identity.device &&
+            rolling_back_foreign_source_after.inode ==
+                rolling_back_foreign_source_identity.inode &&
+            std::filesystem::is_regular_file(rolling_back_foreign_source_dir /
+                                             ".kyty-rename-0") &&
+            std::filesystem::exists(
+                rolling_back_foreign_source_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(rolling_back_foreign_source_dir) == true,
+        "mutation returns EIO while the duplicate source destination with a foreign source "
+        "stays unresolved");
+  std::filesystem::remove_all(rolling_back_foreign_source_dir);
 
   const auto hard_link_rolling_back_dir =
       mount_root / "utimes-rolling-back-hard-link-fallback";
