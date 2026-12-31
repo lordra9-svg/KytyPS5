@@ -42,6 +42,10 @@ inline bool IsRenameTempName(std::string_view name) {
 inline constexpr std::string_view kRenameNoReplaceTempPrefix =
     ".kyty-rename-noreplace-";
 inline constexpr std::string_view kRenameNoReplaceTempSuffix = ".meta.tmp-fallback";
+// Sidecar binding file written next to a private no-replace fallback temp name. Its contents
+// are the absolute host path of the destination the temp entry was detached from, so a crash
+// can still locate and verify the destination link when it lives in another directory.
+inline constexpr std::string_view kRenameNoReplaceTempBindingSuffix = ".dest";
 
 // Private temp name used by the link-then-rename no-replace fallback while it detaches the
 // source name: ".kyty-rename-noreplace-<32 hex>.meta.tmp-fallback". It is also a regular
@@ -71,6 +75,39 @@ inline bool IsRenameNoReplaceTempName(std::string_view name) {
 	return true;
 }
 
+// True when name is exactly a valid no-replace fallback temp name followed by the binding
+// suffix. The binding file is also a regular recovery temp name (it contains ".meta.tmp-"),
+// so guests cannot see it and generic artifact rules skip it, but it is not a temp entry
+// itself and never matches IsRenameNoReplaceTempName.
+inline bool IsRenameNoReplaceTempBindingName(std::string_view name) {
+	if (!name.ends_with(kRenameNoReplaceTempBindingSuffix)) {
+		return false;
+	}
+	return IsRenameNoReplaceTempName(
+	    name.substr(0, name.size() - kRenameNoReplaceTempBindingSuffix.size()));
+}
+
+inline std::filesystem::path RenameNoReplaceTempBindingPath(
+    const std::filesystem::path& temp_path) {
+	return std::filesystem::path(temp_path.native() +
+	                             std::filesystem::path(kRenameNoReplaceTempBindingSuffix).native());
+}
+
+// A binding file stores the absolute host destination path as plain UTF-8 text (no trailing
+// NUL). Bound the size so a foreign oversized file is never read into memory unboundedly.
+inline constexpr uint64_t kRenameNoReplaceTempBindingMaxSize = 4096;
+
+inline bool IsValidRenameNoReplaceTempBindingDestination(std::string_view contents) {
+	if (contents.empty() || contents.size() > kRenameNoReplaceTempBindingMaxSize ||
+	    contents.find('\0') != std::string_view::npos) {
+		return false;
+	}
+	// PathFromUtf8 and lexically_normal are non-throwing for valid UTF-8 strings; an invalid
+	// binding is rejected by the absolute/normalized comparison rather than by exceptions.
+	const auto path = PathFromUtf8(contents);
+	return path.is_absolute() && PathToString(path) == PathToString(path.lexically_normal());
+}
+
 inline bool IsRenameMetaName(std::string_view name) {
 	return ToLower(name).ends_with(".meta");
 }
@@ -84,10 +121,16 @@ struct RenameRecoveryRecord {
 	RenameRecoveryState   state                 = RenameRecoveryState::Staged;
 	bool                  source_identity_known = false;
 	bool                  backup_identity_known = false;
-	bool                  has_transaction       = false;
-	uint64_t              transaction_id        = 0;
+	// Optional identity of the metadata directory that owns this record. When known, a replay
+	// can translate recorded device numbers that equal the recorded directory device to the
+	// current directory device (host st_dev may change across reboot or remount) while still
+	// requiring exact inode equality and rejecting entries from other filesystems.
+	bool                  dir_identity_known = false;
+	bool                  has_transaction    = false;
+	uint64_t              transaction_id     = 0;
 	sys_file_identity_t   source_identity {};
 	sys_file_identity_t   backup_identity {};
+	sys_file_identity_t   dir_identity {};
 };
 
 inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
@@ -106,6 +149,9 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 	size_t               source_length           = 0;
 	bool                 have_destination_length = false;
 	bool                 have_source_length      = false;
+	bool                 have_dir_identity       = false;
+	bool                 have_dir_device         = false;
+	bool                 have_dir_inode          = false;
 	size_t               pos = kRenameBackupMagic.size();
 	while (pos < contents.size()) {
 		const auto line_end = contents.find('\n', pos);
@@ -157,6 +203,23 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 			if (!parse_u64(line.substr(13), record.backup_identity.inode)) {
 				return {};
 			}
+		} else if (line.starts_with("dir_identity=")) {
+			const auto value = line.substr(13);
+			if (value != "0" && value != "1") {
+				return {};
+			}
+			record.dir_identity_known = value == "1";
+			have_dir_identity         = true;
+		} else if (line.starts_with("dir_device=")) {
+			if (!parse_u64(line.substr(11), record.dir_identity.device)) {
+				return {};
+			}
+			have_dir_device = true;
+		} else if (line.starts_with("dir_inode=")) {
+			if (!parse_u64(line.substr(10), record.dir_identity.inode)) {
+				return {};
+			}
+			have_dir_inode = true;
 		} else if (line.starts_with("backup_claim=")) {
 			const auto value = line.substr(13);
 			if (value.empty() || value == "." || value == ".." ||
@@ -181,6 +244,17 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 		if (have_destination_length && have_source_length) {
 			break;
 		}
+	}
+	const auto have_any_dir_identity = have_dir_identity || have_dir_device || have_dir_inode;
+	if (have_any_dir_identity && (!have_dir_identity || !have_dir_device || !have_dir_inode)) {
+		// The optional directory identity is emitted as one complete group. A partial group
+		// is malformed rather than silently ignored, so a truncated record cannot replay with
+		// unverified device translation.
+		return {};
+	}
+	if (!record.dir_identity_known) {
+		record.dir_identity.device = 0;
+		record.dir_identity.inode  = 0;
 	}
 	const auto remaining = contents.size() - pos;
 	if (!have_destination_length || !have_source_length || destination_length == 0 ||

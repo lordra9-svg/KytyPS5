@@ -609,7 +609,9 @@ static std::string SerializeRenameRecoveryMetadata(std::string_view destination_
                                                    bool backup_identity_known,
                                                    const sys_file_identity_t& backup_identity,
                                                    uint64_t transaction_id,
-                                                   std::string_view backup_claim = {}) {
+                                                   std::string_view backup_claim = {},
+                                                   bool dir_identity_known = false,
+                                                   const sys_file_identity_t& dir_identity = {}) {
 	std::string out(kRenameBackupMagic);
 	switch (state) {
 		case RenameRecoveryState::Staged: out += "state=staged\n"; break;
@@ -625,6 +627,13 @@ static std::string SerializeRenameRecoveryMetadata(std::string_view destination_
 	out += backup_identity_known ? "backup_identity=1\n" : "backup_identity=0\n";
 	out += "backup_device=" + std::to_string(backup_identity.device) + "\n";
 	out += "backup_inode=" + std::to_string(backup_identity.inode) + "\n";
+	// The metadata directory identity is optional: legacy records omit it, so a record whose
+	// directory identity could not be captured keeps the strict pre-existing device checks.
+	if (dir_identity_known) {
+		out += "dir_identity=1\n";
+		out += "dir_device=" + std::to_string(dir_identity.device) + "\n";
+		out += "dir_inode=" + std::to_string(dir_identity.inode) + "\n";
+	}
 	if (!backup_claim.empty()) {
 		out += "backup_claim=";
 		out.append(backup_claim);
@@ -720,6 +729,7 @@ static bool IsRenameRecoveryArtifactPath(const std::filesystem::path& path) {
 static std::filesystem::path StripTrailingSeparators(std::filesystem::path path);
 static bool IsHostPathLexicallyWithin(const std::filesystem::path& path,
                                       const std::filesystem::path& root);
+static bool SameHostPath(const std::filesystem::path& a, const std::filesystem::path& b);
 
 static bool SyncRenameDirectory(const std::filesystem::path& directory) {
 	auto* dir_sync = SysFileOpenDirSync(directory);
@@ -860,6 +870,108 @@ static bool RemovePinnedOwnedEntry(const std::filesystem::path& path,
 	return true;
 }
 
+// Create the destination binding sidecar for a private no-replace temp name. The binding
+// records the absolute host destination path so recovery can verify and sync the destination
+// link even when it lives in another directory. The name is created exclusively so a foreign
+// entry is never replaced; the created file's identity is returned for strict cleanup.
+static std::filesystem::path ResolveRenameTempBindingDestination(
+    const std::filesystem::path& destination) {
+	const auto stripped = StripTrailingSeparators(destination);
+	if (stripped.is_absolute()) {
+		return stripped;
+	}
+	std::error_code absolute_error;
+	auto            absolute_destination = std::filesystem::absolute(stripped, absolute_error);
+	if (absolute_error || absolute_destination.empty()) {
+		return {};
+	}
+	return StripTrailingSeparators(absolute_destination);
+}
+
+static bool WriteRenameTempBinding(const std::filesystem::path& binding_path,
+                                   const std::filesystem::path& destination,
+                                   sys_file_identity_t&         binding_identity) {
+	const auto resolved_destination = ResolveRenameTempBindingDestination(destination);
+	if (resolved_destination.empty()) {
+		return false;
+	}
+	const auto contents = Common::PathToString(resolved_destination);
+	if (!Common::IsValidRenameNoReplaceTempBindingDestination(contents)) {
+		return false;
+	}
+	auto* file = SysFileCreateExclusive(binding_path);
+	if (file == nullptr) {
+		return false;
+	}
+	bool     ok      = SysFileGetIdentity(*file, binding_identity);
+	uint32_t written = 0;
+	if (ok) {
+		SysFileWrite(contents.data(), static_cast<uint32_t>(contents.size()), *file, &written);
+		ok = written == contents.size() && SysFileFlush(*file);
+	}
+	SysFileClose(file);
+	if (!ok) {
+		PinnedRenameEntry pinned;
+		if (OpenPinnedRenameEntry(binding_path, binding_identity, pinned)) {
+			RemovePinnedOwnedEntry(binding_path, binding_identity, pinned);
+		}
+		return false;
+	}
+	return true;
+}
+
+// Remove the destination binding sidecar only when it still identifies the regular file this
+// process created, so a foreign replacement at the name is never deleted.
+static bool RemoveRenameTempBinding(const std::filesystem::path& binding_path,
+                                    const sys_file_identity_t&   binding_identity) {
+	if (binding_path.empty()) {
+		// The binding is optional when its destination could not be resolved to an absolute
+		// path; there is nothing to remove.
+		return true;
+	}
+	PinnedRenameEntry pinned;
+	return OpenPinnedRenameEntry(binding_path, binding_identity, pinned) &&
+	       RemovePinnedOwnedEntry(binding_path, binding_identity, pinned);
+}
+
+// Read a bounded destination binding sidecar only when the name is a regular file (never a
+// symbolic link). Returns false when missing, unreadable, oversized or not a regular file.
+static bool ReadRenameTempBinding(const std::filesystem::path& binding_path,
+                                  std::string&                 contents,
+                                  sys_file_identity_t&         binding_identity) {
+	contents.clear();
+	std::error_code status_error;
+	const auto      status = std::filesystem::symlink_status(binding_path, status_error);
+	if (status_error || !std::filesystem::is_regular_file(status) ||
+	    !SysFileGetEntryIdentity(binding_path, binding_identity)) {
+		return false;
+	}
+	Common::File file;
+	if (!file.Open(binding_path, Common::File::Mode::Read)) {
+		return false;
+	}
+	const auto size = file.Size();
+	if (size == 0 || size > Common::kRenameNoReplaceTempBindingMaxSize) {
+		file.Close();
+		return false;
+	}
+	contents.resize(static_cast<size_t>(size));
+	uint32_t bytes_read = 0;
+	file.Read(contents.data(), static_cast<uint32_t>(size), &bytes_read);
+	file.Close();
+	if (bytes_read != size) {
+		contents.clear();
+		return false;
+	}
+	sys_file_identity_t after {};
+	if (!SysFileGetEntryIdentity(binding_path, after) ||
+	    !SameRenameIdentity(after, binding_identity, false)) {
+		contents.clear();
+		return false;
+	}
+	return true;
+}
+
 // Unpredictable 128-bit hex suffix for detaching an interrupted source name. The temp name
 // has the fixed no-replace fallback shape so a crash artifact is reconciled by recovery.
 static std::string RenameSourceDetachRandomHex() {
@@ -879,36 +991,51 @@ static std::string RenameSourceDetachRandomHex() {
 // same directory, so a concurrent writer that replaces the source name can never redirect a
 // later removal onto its entry. The candidate is confirmed missing before the move and the
 // move never replaces an existing entry: POSIX rename() is only used for a random name that
-// lstat reported absent, and Windows uses its no-replace MoveFileEx path.
+// lstat reported absent, and Windows uses its no-replace MoveFileEx path. A destination
+// binding sidecar is created before the move so recovery can locate and verify the destination
+// link even when it lives in another directory; the sidecar is returned for cleanup.
 static bool DetachRenameSourceEntry(const std::filesystem::path& source_path,
-                                    std::filesystem::path&       detached_path) {
+                                    const std::filesystem::path& destination_path,
+                                    std::filesystem::path&       detached_path,
+                                    std::filesystem::path&       binding_path,
+                                    sys_file_identity_t&         binding_identity) {
 	detached_path.clear();
+	binding_path.clear();
+	binding_identity = {};
+	// A destination whose absolute conversion fails skips the optional binding without
+	// aborting the detach; absolute destination paths behave exactly as before.
+	const auto            binding_destination = ResolveRenameTempBindingDestination(destination_path);
+	const bool            binding_expected    = !binding_destination.empty();
 	const auto directory = source_path.parent_path();
 	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
 		const auto candidate =
 		    directory /
 		    (std::string(Common::kRenameNoReplaceTempPrefix) + RenameSourceDetachRandomHex() +
 		     std::string(Common::kRenameNoReplaceTempSuffix));
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		if (QueryPathEntry(candidate) != PathEntryState::Absent) {
+		const auto candidate_binding = Common::RenameNoReplaceTempBindingPath(candidate);
+		if (QueryPathEntry(candidate) != PathEntryState::Absent ||
+		    (binding_expected &&
+		     QueryPathEntry(candidate_binding) != PathEntryState::Absent)) {
 			continue;
 		}
+		if (binding_expected &&
+		    !WriteRenameTempBinding(candidate_binding, binding_destination, binding_identity)) {
+			// The binding could not be written; do not move the source without it.
+			return false;
+		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (!SysFileRenameNoReplace(source_path, candidate)) {
+			RemoveRenameTempBinding(candidate_binding, binding_identity);
 			return false;
 		}
 #else
-		struct stat existing {};
-		if (lstat(candidate.c_str(), &existing) == 0) {
-			continue;
-		}
-		if (errno != ENOENT) {
-			return false;
-		}
 		if (::rename(source_path.c_str(), candidate.c_str()) != 0) {
+			RemoveRenameTempBinding(candidate_binding, binding_identity);
 			return false;
 		}
 #endif
-		detached_path = candidate;
+		detached_path    = candidate;
+		binding_path     = candidate_binding;
 		return true;
 	}
 	return false;
@@ -1336,14 +1463,37 @@ static void ReconcileRenameRecoveryFileInternal(
 		       g_mount_points->IsRecoveryPathWritable(source_directory) ==
 		           RecoveryPathAuthorization::Allowed;
 	};
+	// The host st_dev values recorded in a recovery record can change across a reboot or
+	// remount (for example btrfs anonymous devices or block device renumbering). Records now
+	// store the identity of the metadata directory itself; when that directory still has the
+	// recorded inode but its device changed, every recorded identity that lived on the old
+	// directory device is translated to the current directory device before comparison.
+	// Entries recorded on a different filesystem (device != recorded directory device) are
+	// never translated, and legacy records without directory identity stay strict.
+	sys_file_identity_t effective_source_identity = record->source_identity;
+	sys_file_identity_t effective_backup_identity = record->backup_identity;
+	if (record->dir_identity_known) {
+		sys_file_identity_t current_dir_identity {};
+		if (SysFileGetEntryIdentity(directory, current_dir_identity) &&
+		    current_dir_identity.inode == record->dir_identity.inode &&
+		    current_dir_identity.device != record->dir_identity.device) {
+			const auto translate_device = [&](sys_file_identity_t& identity) {
+				if (identity.device == record->dir_identity.device) {
+					identity.device = current_dir_identity.device;
+				}
+			};
+			translate_device(effective_source_identity);
+			translate_device(effective_backup_identity);
+		}
+	}
 	const auto destination_matches_source = [&]() {
 		if (!record->source_identity_known) {
 			return false;
 		}
 		sys_file_identity_t destination_identity {};
 		return SysFileGetEntryIdentity(destination, destination_identity) &&
-		       destination_identity.device == record->source_identity.device &&
-		       destination_identity.inode == record->source_identity.inode;
+		       destination_identity.device == effective_source_identity.device &&
+		       destination_identity.inode == effective_source_identity.inode;
 	};
 	const std::filesystem::path claim_path =
 	    record->backup_claim_path.empty() ? std::filesystem::path {}
@@ -1356,8 +1506,8 @@ static void ReconcileRenameRecoveryFileInternal(
 		}
 		sys_file_identity_t backup_identity {};
 		return SysFileGetEntryIdentity(path, backup_identity) &&
-		       backup_identity.device == record->backup_identity.device &&
-		       backup_identity.inode == record->backup_identity.inode;
+		       backup_identity.device == effective_backup_identity.device &&
+		       backup_identity.inode == effective_backup_identity.inode;
 	};
 	const auto report_unresolved = [&]() {
 		if (QueryPathEntry(meta_path) != PathEntryState::Absent) {
@@ -1384,8 +1534,8 @@ static void ReconcileRenameRecoveryFileInternal(
 		// claim as the surviving backup location and retire only the verified duplicate
 		// canonical link, so recovery does not leave an unrecorded link orphaned.
 		PinnedRenameEntry pinned_duplicate;
-		if (!OpenPinnedRenameEntry(backup_path, record->backup_identity, pinned_duplicate) ||
-		    !RemovePinnedOwnedEntry(backup_path, record->backup_identity, pinned_duplicate) ||
+		if (!OpenPinnedRenameEntry(backup_path, effective_backup_identity, pinned_duplicate) ||
+		    !RemovePinnedOwnedEntry(backup_path, effective_backup_identity, pinned_duplicate) ||
 		    !SyncRenameDirectory(directory)) {
 			report_unresolved();
 			return;
@@ -1420,12 +1570,17 @@ static void ReconcileRenameRecoveryFileInternal(
 		SyncRenameDirectory(directory);
 	}
 	const auto record_claim = [&](std::string_view claim_name) {
+		// Rewriting the record keeps the directory identity current so a device translated
+		// on this replay stays consistent for a later replay after another remount.
+		sys_file_identity_t current_dir_identity {};
+		const bool current_dir_identity_known =
+		    SysFileGetEntryIdentity(directory, current_dir_identity);
 		const std::string claim_metadata = SerializeRenameRecoveryMetadata(
 		    Common::PathToString(record->destination_name),
 		    Common::PathToString(record->source_path), record->state,
-		    record->source_identity_known, record->source_identity,
-		    record->backup_identity_known, record->backup_identity, record->transaction_id,
-		    claim_name);
+		    record->source_identity_known, effective_source_identity,
+		    record->backup_identity_known, effective_backup_identity, record->transaction_id,
+		    claim_name, current_dir_identity_known, current_dir_identity);
 		if (!ParseRenameRecoveryMetadata(claim_metadata).has_value()) {
 			return false;
 		}
@@ -1444,7 +1599,7 @@ static void ReconcileRenameRecoveryFileInternal(
 			// The backup is already isolated at the recorded claim name; pin a no-follow
 			// handle and verify it still owns the recorded identity without moving it or
 			// rewriting the claim location.
-			if (!OpenPinnedRenameEntry(effective_backup_path, record->backup_identity,
+			if (!OpenPinnedRenameEntry(effective_backup_path, effective_backup_identity,
 			                           pinned)) {
 				return RenameBackupClaimResult::Mismatch;
 			}
@@ -1452,7 +1607,7 @@ static void ReconcileRenameRecoveryFileInternal(
 			return RenameBackupClaimResult::Claimed;
 		}
 		return ClaimRenameBackup(effective_backup_path, backup_name,
-		                         record->backup_identity_known, record->backup_identity,
+		                         record->backup_identity_known, effective_backup_identity,
 		                         record_claim, claimed_path, pinned);
 	};
 	const bool dest_exists = QueryPathEntry(destination) == PathEntryState::Present;
@@ -1507,7 +1662,7 @@ static void ReconcileRenameRecoveryFileInternal(
 			report_unresolved();
 			return;
 		}
-		if (!RetireOwnedBackup(effective_backup_path, record->backup_identity,
+		if (!RetireOwnedBackup(effective_backup_path, effective_backup_identity,
 		                       isolate_backup)) {
 			report_unresolved();
 			return;
@@ -1534,7 +1689,7 @@ static void ReconcileRenameRecoveryFileInternal(
 			report_unresolved();
 			return;
 		}
-		if (!RetireOwnedBackup(effective_backup_path, record->backup_identity,
+		if (!RetireOwnedBackup(effective_backup_path, effective_backup_identity,
 		                       isolate_backup) ||
 		    !SyncRenameDirectory(directory)) {
 			report_unresolved();
@@ -1558,7 +1713,7 @@ static void ReconcileRenameRecoveryFileInternal(
 		}
 		if (!dest_exists) {
 			if (RestoreOwnedBackup(effective_backup_path, destination,
-			                       record->backup_identity, isolate_backup) &&
+			                       effective_backup_identity, isolate_backup) &&
 			    sync_recovery_directories()) {
 				std::error_code remove_error;
 				std::filesystem::remove(meta_path, remove_error);
@@ -1594,8 +1749,8 @@ static void ReconcileRenameRecoveryFileInternal(
 		    StripTrailingSeparators(record->source_path) !=
 		        StripTrailingSeparators(destination) &&
 		    SysFileGetEntryIdentity(record->source_path, source_entry_identity) &&
-		    source_entry_identity.device == record->source_identity.device &&
-		    source_entry_identity.inode == record->source_identity.inode;
+		    source_entry_identity.device == effective_source_identity.device &&
+		    source_entry_identity.inode == effective_source_identity.inode;
 		if (source_holds_recorded_identity) {
 			// A no-replace rollback move on the link fallback can stop after linking the
 			// destination name while source_path still holds the source inode. Remove only the
@@ -1609,25 +1764,25 @@ static void ReconcileRenameRecoveryFileInternal(
 			}
 			PinnedRenameEntry pinned_destination;
 			const bool        duplicate_removed =
-			    OpenPinnedRenameEntry(destination, record->source_identity,
+			    OpenPinnedRenameEntry(destination, effective_source_identity,
 			                          pinned_destination) &&
-			    RemovePinnedOwnedEntry(destination, record->source_identity,
+			    RemovePinnedOwnedEntry(destination, effective_source_identity,
 			                           pinned_destination);
 			if (!duplicate_removed) {
 				if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
-				                           record->backup_identity)) {
+				                           effective_backup_identity)) {
 					RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
-					                         record->backup_identity);
+					                         effective_backup_identity);
 				}
 				report_unresolved();
 				return;
 			}
 			if (!MovePinnedEntryNoReplace(claimed_backup, destination,
-			                              record->backup_identity, pinned_backup)) {
+			                              effective_backup_identity, pinned_backup)) {
 				if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
-				                           record->backup_identity)) {
+				                           effective_backup_identity)) {
 					RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
-					                         record->backup_identity);
+					                         effective_backup_identity);
 				}
 				report_unresolved();
 				return;
@@ -1651,7 +1806,7 @@ static void ReconcileRenameRecoveryFileInternal(
 		    SysFileGetEntryIdentity(destination, destination_identity);
 		if (!Common::File::RenameFileNoReplace(destination, record->source_path)) {
 			RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
-			                         record->backup_identity);
+			                         effective_backup_identity);
 			report_unresolved();
 			return;
 		}
@@ -1669,12 +1824,12 @@ static void ReconcileRenameRecoveryFileInternal(
 				return;
 			}
 		}
-		if (!MovePinnedEntryNoReplace(claimed_backup, destination, record->backup_identity,
+		if (!MovePinnedEntryNoReplace(claimed_backup, destination, effective_backup_identity,
 		                              pinned_backup)) {
 			if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
-			                           record->backup_identity)) {
+			                           effective_backup_identity)) {
 				RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
-				                         record->backup_identity);
+				                         effective_backup_identity);
 			}
 			report_unresolved();
 			return;
@@ -1704,8 +1859,8 @@ static void ReconcileRenameRecoveryFileInternal(
 				    StripTrailingSeparators(record->source_path) !=
 				        StripTrailingSeparators(destination) &&
 				    SysFileGetEntryIdentity(record->source_path, source_entry_identity) &&
-				    source_entry_identity.device == record->source_identity.device &&
-				    source_entry_identity.inode == record->source_identity.inode;
+				    source_entry_identity.device == effective_source_identity.device &&
+				    source_entry_identity.inode == effective_source_identity.inode;
 				if (source_holds_recorded_identity) {
 					if (g_mount_points->IsRecoveryPathWritable(source_directory) !=
 					    RecoveryPathAuthorization::Allowed) {
@@ -1717,20 +1872,27 @@ static void ReconcileRenameRecoveryFileInternal(
 					}
 					// Detach the source name to a private temp name before checking or
 					// deleting it: a check-then-pathname-remove pair would delete a foreign
-					// entry that a concurrent writer renamed onto the source name.
+					// entry that a concurrent writer renamed onto the source name. The detach
+					// records a destination binding sidecar so recovery can verify the
+					// destination link even when it lives in another directory.
 					std::filesystem::path detached_source;
-					if (!DetachRenameSourceEntry(record->source_path, detached_source)) {
+					std::filesystem::path detached_binding;
+					sys_file_identity_t   detached_binding_identity {};
+					if (!DetachRenameSourceEntry(record->source_path, destination,
+					                             detached_source, detached_binding,
+					                             detached_binding_identity)) {
 						report_unresolved();
 						return;
 					}
 					sys_file_identity_t detached_identity {};
 					if (!SysFileGetEntryIdentity(detached_source, detached_identity)) {
-						// The detached entry cannot be classified; never delete it and leave
-						// it at the private temp name for a later replay.
+						// The detached entry cannot be classified; never delete it and keep
+						// the destination binding with it at the private temp name for a
+						// later replay.
 						report_unresolved();
 						return;
 					}
-					if (SameRenameIdentity(detached_identity, record->source_identity,
+					if (SameRenameIdentity(detached_identity, effective_source_identity,
 					                       false)) {
 						// The detached entry is the duplicate source link. Confirm the
 						// destination directory first: POSIX directory sync does not order
@@ -1741,11 +1903,13 @@ static void ReconcileRenameRecoveryFileInternal(
 							return;
 						}
 						PinnedRenameEntry pinned_source;
-						if (!OpenPinnedRenameEntry(detached_source, record->source_identity,
+						if (!OpenPinnedRenameEntry(detached_source, effective_source_identity,
 						                           pinned_source) ||
 						    !RemovePinnedOwnedEntry(detached_source,
-						                            record->source_identity,
+						                            effective_source_identity,
 						                            pinned_source) ||
+						    !RemoveRenameTempBinding(detached_binding,
+						                             detached_binding_identity) ||
 						    !SyncRenameDirectory(source_directory)) {
 							report_unresolved();
 							return;
@@ -1754,9 +1918,12 @@ static void ReconcileRenameRecoveryFileInternal(
 						// A different entry replaced the source name and was detached. Never
 						// delete it: restore it to the source name with an atomic no-replace
 						// move. If the source name was recreated concurrently, keep the
-						// replacement at the private temp name and retain the record.
+						// replacement at the private temp name with its binding and retain
+						// the record.
 						if (!Common::File::RenameFileNoReplace(detached_source,
 						                                       record->source_path) ||
+						    !RemoveRenameTempBinding(detached_binding,
+						                             detached_binding_identity) ||
 						    !SyncRenameDirectory(source_directory)) {
 							report_unresolved();
 							return;
@@ -1779,7 +1946,7 @@ static void ReconcileRenameRecoveryFileInternal(
 		// backup even when the source is also absent, instead of leaving the old destination
 		// hidden with no owner to restore it.
 		if (RestoreOwnedBackup(effective_backup_path, destination,
-		                       record->backup_identity, isolate_backup) &&
+		                       effective_backup_identity, isolate_backup) &&
 		    SyncRenameDirectory(directory)) {
 			std::error_code remove_error;
 			std::filesystem::remove(meta_path, remove_error);
@@ -1807,7 +1974,7 @@ static void ReconcileRenameRecoveryFileInternal(
 	// The destination is absent, so restore the staged backup even if an authorized host-side
 	// operation moved or removed the source before replay. Otherwise the previous destination
 	// would remain hidden indefinitely.
-	if (RestoreOwnedBackup(effective_backup_path, destination, record->backup_identity,
+	if (RestoreOwnedBackup(effective_backup_path, destination, effective_backup_identity,
 	                       isolate_backup) &&
 	    SyncRenameDirectory(directory)) {
 		std::error_code remove_error;
@@ -1890,6 +2057,79 @@ static void ReconcileRenameNoReplaceTempEntry(
     const std::filesystem::path& path, RecoveryPathAuthorization authorization,
     std::vector<UnresolvedRenameRecovery>& unresolved) {
 	if (QueryPathEntry(path) == PathEntryState::Absent) {
+		return;
+	}
+	const auto binding_path  = Common::RenameNoReplaceTempBindingPath(path);
+	const auto binding_state = QueryPathEntry(binding_path);
+	if (binding_state == PathEntryState::Unknown) {
+		unresolved.push_back({path, {}, {}});
+		return;
+	}
+	if (binding_state == PathEntryState::Present) {
+		// The fallback recorded the destination the temp was detached from in a sidecar
+		// binding, so the other hard link can live in another directory. Verify that
+		// destination strictly owns the temp's identity, make the destination durable first,
+		// then retire only the verified duplicate temp and its binding. Any unknown or
+		// mismatched state preserves both entries and blocks mutations.
+		if (authorization != RecoveryPathAuthorization::Allowed) {
+			unresolved.push_back({path, {}, {}});
+			return;
+		}
+		std::string         binding_contents;
+		sys_file_identity_t binding_identity {};
+		if (!ReadRenameTempBinding(binding_path, binding_contents, binding_identity) ||
+		    !Common::IsValidRenameNoReplaceTempBindingDestination(binding_contents)) {
+			unresolved.push_back({path, {}, {}});
+			return;
+		}
+		const auto bound        = Common::PathFromUtf8(binding_contents);
+		const auto bound_parent = bound.parent_path();
+		const auto temp_name    = Common::PathToString(path.filename());
+		if (bound_parent.empty() ||
+		    (SameHostPath(bound_parent, path.parent_path()) &&
+		     Common::PathToString(bound.filename()) == temp_name) ||
+		    g_mount_points->IsRecoveryPathWritable(bound_parent) !=
+		        RecoveryPathAuthorization::Allowed) {
+			// A binding to the temp itself, or to a destination directory that is no longer
+			// writable through an authorized mount, is never acted on.
+			unresolved.push_back({path, {}, {}});
+			return;
+		}
+		uint64_t            link_count   = 0;
+		bool                is_directory = false;
+		sys_file_identity_t identity {};
+		sys_file_identity_t bound_identity {};
+		if (!RenameRecoveryEntryLinkCount(path, link_count, is_directory) || is_directory ||
+		    link_count < 2 || !SysFileGetEntryIdentity(path, identity) ||
+		    !SysFileGetEntryIdentity(bound, bound_identity) ||
+		    !SameRenameIdentity(bound_identity, identity, false)) {
+			// The bound destination is missing, cannot be read, or no longer identifies the
+			// temp entry: preserve the temp and binding instead of retiring them.
+			unresolved.push_back({path, {}, {}});
+			return;
+		}
+		PinnedRenameEntry pinned;
+		if (!OpenPinnedRenameEntry(path, identity, pinned)) {
+			unresolved.push_back({path, {}, {}});
+			return;
+		}
+		uint64_t verified_link_count = 0;
+		bool     verified_directory  = false;
+		if (!RenameRecoveryEntryLinkCount(path, verified_link_count, verified_directory) ||
+		    verified_directory || verified_link_count < 2 ||
+		    !SysFileGetEntryIdentity(bound, bound_identity) ||
+		    !SameRenameIdentity(bound_identity, identity, false)) {
+			// Re-check the link count and bound destination identity under the pinned
+			// identity so a concurrent change cannot make this the last remaining link.
+			unresolved.push_back({path, {}, {}});
+			return;
+		}
+		if (!SyncRenameDirectory(bound_parent) ||
+		    !RemovePinnedOwnedEntry(path, identity, pinned) ||
+		    !RemoveRenameTempBinding(binding_path, binding_identity) ||
+		    !SyncRenameDirectory(path.parent_path())) {
+			unresolved.push_back({path, {}, {}});
+		}
 		return;
 	}
 	uint64_t link_count   = 0;
@@ -4437,12 +4677,39 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	    StripTrailingSeparators(real_from.parent_path()) !=
 	    StripTrailingSeparators(real_to.parent_path());
 	const uint64_t transaction_id = NextRenameTransactionId();
+	const auto     serialize_recovery_metadata = [&](std::string_view     destination_name,
+	                                                 RenameRecoveryState state,
+	                                                 std::string_view    backup_claim = {}) {
+		// The recovery metadata lives in the destination directory; record that directory's
+		// identity so a later replay can translate a changed host st_dev.
+		sys_file_identity_t dir_identity {};
+		const bool dir_identity_known =
+		    SysFileGetEntryIdentity(real_to.parent_path(), dir_identity);
+		return SerializeRenameRecoveryMetadata(
+		    destination_name, source_path_string, state, source_identity_known, source_identity,
+		    destination_identity_known, destination_identity, transaction_id, backup_claim,
+		    dir_identity_known, dir_identity);
+	};
 
 	std::filesystem::path backup;
 	std::filesystem::path backup_meta;
 	std::filesystem::path backup_pointer;
 	bool                  backup_created  = false;
 	bool                  pointer_created = false;
+	// Retire the staging record only when the namespace proves no staged backup artifact
+	// remains. A no-replace link fallback can create the backup link and still report failure
+	// when the source state is unknown; deleting the record then would orphan the hidden
+	// backup with no metadata for replay to classify. When backup is present (or its status
+	// is unknown) the record and pointer are kept so recovery can resolve it.
+	const auto cleanup_staging_record_unless_artifact = [&]() {
+		if (QueryPathEntry(backup) != PathEntryState::Absent) {
+			return;
+		}
+		Common::File::DeleteFile(backup_meta);
+		if (pointer_created) {
+			Common::File::DeleteFile(backup_pointer);
+		}
+	};
 	if (can_stage) {
 		for (uint64_t attempt = 0;; ++attempt) {
 			const auto candidate = real_to.parent_path() /
@@ -4455,10 +4722,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				break;
 			}
 		}
-		const std::string meta_contents = SerializeRenameRecoveryMetadata(
-		    Common::PathToString(real_to.filename()), source_path_string,
-		    RenameRecoveryState::Staged, source_identity_known, source_identity,
-		    destination_identity_known, destination_identity, transaction_id);
+		const std::string meta_contents = serialize_recovery_metadata(
+		    Common::PathToString(real_to.filename()), RenameRecoveryState::Staged);
 		if (!ParseRenameRecoveryMetadata(meta_contents).has_value() ||
 		    !WriteRenameRecoveryMetadata(backup_meta, meta_contents, *dir_sync.to)) {
 			return KERNEL_ERROR_EIO;
@@ -4494,10 +4759,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			return KERNEL_ERROR_EIO;
 		}
 		if (!Common::File::RenameFileNoReplace(real_to, backup)) {
-			Common::File::DeleteFile(backup_meta);
-			if (pointer_created) {
-				Common::File::DeleteFile(backup_pointer);
-			}
+			cleanup_staging_record_unless_artifact();
 			return KERNEL_ERROR_EIO;
 		}
 		sys_file_identity_t backup_identity {};
@@ -4506,10 +4768,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		                        /*allow_unstable_identity=*/true)) {
 			if (Common::File::RenameFileNoReplace(backup, real_to) &&
 			    SysFileSyncDir(*dir_sync.to)) {
-				Common::File::DeleteFile(backup_meta);
-				if (pointer_created) {
-					Common::File::DeleteFile(backup_pointer);
-				}
+				cleanup_staging_record_unless_artifact();
 			}
 			LOGF("\tKernelRename: moved backup identity does not match destination\n");
 			return KERNEL_ERROR_EIO;
@@ -4517,28 +4776,20 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		if (!SysFileSyncDir(*dir_sync.to)) {
 			if (Common::File::RenameFileNoReplace(backup, real_to) &&
 			    SysFileSyncDir(*dir_sync.to)) {
-				Common::File::DeleteFile(backup_meta);
-				if (pointer_created) {
-					Common::File::DeleteFile(backup_pointer);
-				}
+				cleanup_staging_record_unless_artifact();
 			}
 			return KERNEL_ERROR_EIO;
 		}
 		backup_created = true;
 	}
 	if (backup_created) {
-		const std::string installing_meta = SerializeRenameRecoveryMetadata(
-		    Common::PathToString(real_to.filename()), source_path_string,
-		    RenameRecoveryState::Installing, source_identity_known, source_identity,
-		    destination_identity_known, destination_identity, transaction_id);
+		const std::string installing_meta = serialize_recovery_metadata(
+		    Common::PathToString(real_to.filename()), RenameRecoveryState::Installing);
 		if (!ParseRenameRecoveryMetadata(installing_meta).has_value() ||
 		    !WriteRenameRecoveryMetadata(backup_meta, installing_meta, *dir_sync.to)) {
 			if (Common::File::RenameFileNoReplace(backup, real_to) &&
 			    SysFileSyncDir(*dir_sync.to)) {
-				Common::File::DeleteFile(backup_meta);
-				if (pointer_created) {
-					Common::File::DeleteFile(backup_pointer);
-				}
+				cleanup_staging_record_unless_artifact();
 			}
 			return KERNEL_ERROR_EIO;
 		}
@@ -4574,10 +4825,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				LOGF("\tKernelRename: refusing staged rename of changed source\n");
 				if (backup_created && Common::File::RenameFileNoReplace(backup, real_to) &&
 				    SysFileSyncDir(*dir_sync.to)) {
-					Common::File::DeleteFile(backup_meta);
-					if (pointer_created) {
-						Common::File::DeleteFile(backup_pointer);
-					}
+					cleanup_staging_record_unless_artifact();
 				}
 				return KERNEL_ERROR_EIO;
 			}
@@ -4585,11 +4833,16 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		renamed = Common::File::RenameFileNoReplace(real_from, real_to);
 	}
 	if (!renamed) {
-		if (backup_created && Common::File::RenameFileNoReplace(backup, real_to) &&
-		    SysFileSyncDir(*dir_sync.to)) {
-			Common::File::DeleteFile(backup_meta);
-			if (pointer_created) {
-				Common::File::DeleteFile(backup_pointer);
+		if (backup_created) {
+			const bool backup_restored =
+			    Common::File::RenameFileNoReplace(backup, real_to) &&
+			    SysFileSyncDir(*dir_sync.to);
+			// The staged backup move is attempted only to restore the destination. When the
+			// restore fails the backup name (or its absence) decides whether the record is
+			// still needed: a present backup keeps the installing record for replay, while a
+			// confirmed absent backup proves no staged artifact remains.
+			if (backup_restored) {
+				cleanup_staging_record_unless_artifact();
 			}
 		}
 		return KERNEL_ERROR_EIO;
@@ -4609,10 +4862,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		}
 	}
 	if (backup_created) {
-		const std::string installed_meta = SerializeRenameRecoveryMetadata(
-		    Common::PathToString(real_to.filename()), source_path_string,
-		    RenameRecoveryState::Installed, source_identity_known, source_identity,
-		    destination_identity_known, destination_identity, transaction_id);
+		const std::string installed_meta = serialize_recovery_metadata(
+		    Common::PathToString(real_to.filename()), RenameRecoveryState::Installed);
 		if (!ParseRenameRecoveryMetadata(installed_meta).has_value() ||
 		    !WriteRenameRecoveryMetadata(backup_meta, installed_meta, *dir_sync.to)) {
 			// The rename is already applied; the installing record still lets reconciliation
@@ -4620,15 +4871,17 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			LOGF("\tKernelRename: failed to mark recovery record installed\n");
 		}
 	}
-	bool from_synced = SysFileSyncDir(*dir_sync.from);
+	// The destination directory holds the newly installed name, so make it durable before
+	// the source directory removal; the source is synced only after the destination succeeds.
 	bool to_synced   = SysFileSyncDir(*dir_sync.to);
-	if (!from_synced || !to_synced) {
+	bool from_synced = to_synced && SysFileSyncDir(*dir_sync.from);
+	if (!to_synced || !from_synced) {
 		// Retry once before giving up on durability; transient flush failures may clear.
-		if (!from_synced) {
-			from_synced = SysFileSyncDir(*dir_sync.from);
-		}
 		if (!to_synced) {
 			to_synced = SysFileSyncDir(*dir_sync.to);
+		}
+		if (to_synced && !from_synced) {
+			from_synced = SysFileSyncDir(*dir_sync.from);
 		}
 	}
 	if (!from_synced || !to_synced) {
@@ -4654,10 +4907,9 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				// Publish a rollback-capable state before moving the installed destination back, so
 				// a crash mid-rollback can restore the previous destination instead of treating the
 				// move as a retired successor and discarding the backup.
-				const std::string rollback_meta = SerializeRenameRecoveryMetadata(
-				    Common::PathToString(real_to.filename()), source_path_string,
-				    RenameRecoveryState::RollingBack, source_identity_known, source_identity,
-				    destination_identity_known, destination_identity, transaction_id);
+				const std::string rollback_meta = serialize_recovery_metadata(
+				    Common::PathToString(real_to.filename()),
+				    RenameRecoveryState::RollingBack);
 				rollback_ready =
 				    ParseRenameRecoveryMetadata(rollback_meta).has_value() &&
 				    WriteRenameRecoveryMetadata(backup_meta, rollback_meta, *dir_sync.to);
@@ -4672,11 +4924,9 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 					if (destination_identity_known) {
 						const auto claim_base_name = Common::PathToString(backup.filename());
 						const auto record_claim    = [&](std::string_view claim_name) {
-							const std::string claimed_meta = SerializeRenameRecoveryMetadata(
-							    Common::PathToString(real_to.filename()), source_path_string,
-							    RenameRecoveryState::RollingBack, source_identity_known,
-							    source_identity, destination_identity_known,
-							    destination_identity, transaction_id, claim_name);
+							const std::string claimed_meta = serialize_recovery_metadata(
+							    Common::PathToString(real_to.filename()),
+							    RenameRecoveryState::RollingBack, claim_name);
 							return ParseRenameRecoveryMetadata(claimed_meta).has_value() &&
 							       WriteRenameRecoveryMetadata(backup_meta, claimed_meta,
 							                                   *dir_sync.to);
@@ -4721,10 +4971,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				}
 				if (restored && SysFileSyncDir(*dir_sync.from) && SysFileSyncDir(*dir_sync.to)) {
 					if (backup_created) {
-						Common::File::DeleteFile(backup_meta);
-						if (pointer_created) {
-							Common::File::DeleteFile(backup_pointer);
-						}
+						cleanup_staging_record_unless_artifact();
 					}
 				}
 				// On restore/sync failure the recovery record is already rollback-capable, so
@@ -4751,21 +4998,17 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		}
 	}
 	if (backup_created) {
-		const std::string committed_meta = SerializeRenameRecoveryMetadata(
-		    Common::PathToString(real_to.filename()), source_path_string,
-		    RenameRecoveryState::Committed, source_identity_known, source_identity,
-		    destination_identity_known, destination_identity, transaction_id);
+		const std::string committed_meta = serialize_recovery_metadata(
+		    Common::PathToString(real_to.filename()), RenameRecoveryState::Committed);
 		// The namespace move and installed record are already durable; if the committed marker
 		// cannot be published, reconciliation finishes cleanup from the installed record.
 		if (ParseRenameRecoveryMetadata(committed_meta).has_value() &&
 		    WriteRenameRecoveryMetadata(backup_meta, committed_meta, *dir_sync.to)) {
 			const auto claim_base_name = Common::PathToString(backup.filename());
 			const auto record_claim    = [&](std::string_view claim_name) {
-				const std::string claimed_meta = SerializeRenameRecoveryMetadata(
-				    Common::PathToString(real_to.filename()), source_path_string,
-				    RenameRecoveryState::Committed, source_identity_known, source_identity,
-				    destination_identity_known, destination_identity, transaction_id,
-				    claim_name);
+				const std::string claimed_meta = serialize_recovery_metadata(
+				    Common::PathToString(real_to.filename()),
+				    RenameRecoveryState::Committed, claim_name);
 				return ParseRenameRecoveryMetadata(claimed_meta).has_value() &&
 				       WriteRenameRecoveryMetadata(backup_meta, claimed_meta, *dir_sync.to);
 			};

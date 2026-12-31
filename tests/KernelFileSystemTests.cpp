@@ -1371,7 +1371,11 @@ void TestUtimes() {
           const std::filesystem::path& backup_link_target = {},
           const std::filesystem::path& recorded_source_path = {},
           bool record_backup_identity = true,
-          const std::string& backup_claim_name = {}) {
+          const std::string& backup_claim_name = {},
+          std::optional<uint64_t> source_device_override = std::nullopt,
+          std::optional<uint64_t> backup_device_override = std::nullopt,
+          std::optional<uint64_t> dir_device_override = std::nullopt,
+          std::optional<uint64_t> dir_inode_override = std::nullopt) {
         std::filesystem::create_directories(directory);
         const auto backup_path = directory / ".kyty-rename-0";
         const auto backup_entry =
@@ -1405,17 +1409,30 @@ void TestUtimes() {
             record_backup_identity && SysFileGetEntryIdentity(backup_entry, backup_identity);
         const std::string source_string = Common::PathToString(
             recorded_source_path.empty() ? source_path : recorded_source_path);
+        sys_file_identity_t directory_identity {};
+        const bool directory_identity_known =
+            SysFileGetEntryIdentity(directory, directory_identity);
         std::string meta = "kyty-rename-v2\nstate=" + state + "\nsource_identity=" +
                            std::string(source_known ? "1" : "0") + "\nsource_device=" +
-                           std::to_string(source_identity.device) + "\nsource_inode=" +
-                           std::to_string(source_identity.inode) + "\n";
+                           std::to_string(source_device_override.value_or(
+                               source_identity.device)) +
+                           "\nsource_inode=" + std::to_string(source_identity.inode) + "\n";
         if (record_backup_identity) {
           meta += "backup_identity=" + std::string(backup_known ? "1" : "0") +
-                  "\nbackup_device=" + std::to_string(backup_identity.device) +
+                  "\nbackup_device=" +
+                  std::to_string(backup_device_override.value_or(backup_identity.device)) +
                   "\nbackup_inode=" + std::to_string(backup_identity.inode) + "\n";
         }
         if (!backup_claim_name.empty()) {
           meta += "backup_claim=" + backup_claim_name + "\n";
+        }
+        if (directory_identity_known &&
+            (dir_device_override.has_value() || dir_inode_override.has_value())) {
+          meta += "dir_identity=1\ndir_device=" +
+                  std::to_string(dir_device_override.value_or(directory_identity.device)) +
+                  "\ndir_inode=" +
+                  std::to_string(dir_inode_override.value_or(directory_identity.inode)) +
+                  "\n";
         }
         meta += "destination_length=" + std::to_string(destination_name.size()) +
                 "\nsource_length=" + std::to_string(source_string.size()) + "\n" +
@@ -1474,6 +1491,51 @@ void TestUtimes() {
                 ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta"),
         "only the fixed-width hex no-replace fallback temp name is recognized for "
         "recovery");
+  const std::string binding_temp_name =
+      ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta.tmp-fallback";
+  const std::string binding_file_name = binding_temp_name + ".dest";
+  Check(!Common::IsRenameNoReplaceTempName(binding_file_name) &&
+            Common::IsRenameNoReplaceTempBindingName(binding_file_name) &&
+            !Common::IsRenameNoReplaceTempBindingName(binding_temp_name) &&
+            !Common::IsRenameNoReplaceTempBindingName(".kyty-rename-0.meta.tmp-fallback.dest") &&
+            !Common::IsRenameNoReplaceTempBindingName(
+                ".kyty-rename-noreplace-short.meta.tmp-fallback.dest") &&
+            Common::IsRenameTempName(binding_file_name) &&
+            Common::PathToString(Common::RenameNoReplaceTempBindingPath(binding_temp_name)) ==
+                binding_file_name,
+        "the destination binding sidecar is recognized as a hidden non-temp recovery name");
+  const auto parse_dir_identity = [](const std::string& dir_lines) {
+    const std::string metadata =
+        "kyty-rename-v2\nstate=staged\nsource_identity=1\nsource_device=10\n"
+        "source_inode=11\nbackup_identity=1\nbackup_device=12\nbackup_inode=13\n" +
+        dir_lines + "destination_length=1\nsource_length=1\nds";
+    return Common::ParseRenameRecoveryMetadata(metadata);
+  };
+  const auto legacy_dir_identity_record = parse_dir_identity("");
+  const auto valid_dir_identity_record =
+      parse_dir_identity("dir_identity=1\ndir_device=14\ndir_inode=15\n");
+  Check(legacy_dir_identity_record && !legacy_dir_identity_record->dir_identity_known &&
+            legacy_dir_identity_record->dir_identity.device == 0 &&
+            legacy_dir_identity_record->dir_identity.inode == 0 &&
+            valid_dir_identity_record && valid_dir_identity_record->dir_identity_known &&
+            valid_dir_identity_record->dir_identity.device == 14 &&
+            valid_dir_identity_record->dir_identity.inode == 15 &&
+            !parse_dir_identity("dir_identity=1\n") &&
+            !parse_dir_identity("dir_identity=1\ndir_device=14\n") &&
+            !parse_dir_identity("dir_identity=1\ndir_inode=15\n") &&
+            !parse_dir_identity("dir_device=14\ndir_inode=15\n") &&
+            !parse_dir_identity("dir_identity=2\ndir_device=14\ndir_inode=15\n") &&
+            !parse_dir_identity("dir_identity=1\ndir_device=x\ndir_inode=15\n") &&
+            Common::IsValidRenameNoReplaceTempBindingDestination("/tmp/dir/file") &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination("") &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination("relative/file") &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination("/tmp/dir/../file") &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(
+                std::string("/tmp/file\0extra", 15)) &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(
+                "/" + std::string(Common::kRenameNoReplaceTempBindingMaxSize, 'a')),
+        "optional metadata directory identity parses as a complete group and legacy records "
+        "remain valid");
 
 #if defined(__linux__)
   if (geteuid() != 0) {
@@ -1913,6 +1975,206 @@ void TestUtimes() {
             std::filesystem::file_size(no_replace_temp_sole) == 4,
         "sole-link no-replace temp keeps its content and identity after blocked mutation");
   std::filesystem::remove_all(no_replace_temp_sole_dir);
+
+  const auto binding_cross_a_dir = mount_root / "utimes-binding-crossdir-a";
+  const auto binding_cross_b_dir = mount_root / "utimes-binding-crossdir-b";
+  std::filesystem::create_directories(binding_cross_a_dir);
+  std::filesystem::create_directories(binding_cross_b_dir);
+  const std::string binding_cross_name =
+      ".kyty-rename-noreplace-0102030405060708090a0b0c0d0e0f10.meta.tmp-fallback";
+  const auto binding_cross_temp = binding_cross_a_dir / binding_cross_name;
+  const auto binding_cross_binding =
+      Common::PathFromUtf8(Common::PathToString(binding_cross_temp) + ".dest");
+  const auto binding_cross_destination = binding_cross_b_dir / "destination.dat";
+  Common::File binding_cross_file;
+  Common::File binding_cross_binding_file;
+  Check(binding_cross_file.Create(binding_cross_temp) &&
+            binding_cross_binding_file.Create(binding_cross_binding),
+        "create cross-directory binding recovery fixtures");
+  uint32_t binding_cross_written = 0;
+  binding_cross_file.Write("bind", 4, &binding_cross_written);
+  binding_cross_file.Close();
+  const std::string binding_cross_contents =
+      Common::PathToString(binding_cross_destination);
+  binding_cross_binding_file.Write(binding_cross_contents.data(),
+                                   static_cast<uint32_t>(binding_cross_contents.size()),
+                                   &binding_cross_written);
+  binding_cross_binding_file.Close();
+  std::error_code binding_cross_link_error;
+  std::filesystem::create_hard_link(binding_cross_temp, binding_cross_destination,
+                                    binding_cross_link_error);
+  sys_file_identity_t binding_cross_identity {};
+  sys_file_identity_t binding_cross_destination_identity {};
+  const bool          binding_cross_ready =
+      !binding_cross_link_error &&
+      SysFileGetEntryIdentity(binding_cross_temp, binding_cross_identity) &&
+      SysFileGetEntryIdentity(binding_cross_destination,
+                              binding_cross_destination_identity) &&
+      binding_cross_identity.device == binding_cross_destination_identity.device &&
+      binding_cross_identity.inode == binding_cross_destination_identity.inode;
+  {
+    Common::File unrelated;
+    Check(binding_cross_ready &&
+              unrelated.Create(binding_cross_a_dir / "unrelated.dat"),
+          "create cross-directory binding mutation target");
+    unrelated.Close();
+  }
+  sys_file_identity_t binding_cross_destination_after {};
+  Check(binding_cross_ready &&
+            FileSystem::KernelStat("/savedata0/utimes-binding-crossdir-a/unrelated.dat",
+                                   &recovered_stat) == OK &&
+            !std::filesystem::exists(binding_cross_temp) &&
+            !std::filesystem::exists(binding_cross_binding) &&
+            std::filesystem::is_regular_file(binding_cross_destination) &&
+            std::filesystem::file_size(binding_cross_destination) == 4 &&
+            SysFileGetEntryIdentity(binding_cross_destination,
+                                    binding_cross_destination_after) &&
+            binding_cross_destination_after.device == binding_cross_identity.device &&
+            binding_cross_destination_after.inode == binding_cross_identity.inode &&
+            has_rename_recovery_artifact(binding_cross_a_dir) == false,
+        "a recorded destination binding retires a cross-directory duplicate temp and its "
+        "binding while preserving the destination");
+  std::filesystem::remove_all(binding_cross_a_dir);
+  std::filesystem::remove_all(binding_cross_b_dir);
+
+  const auto binding_mismatch_a_dir = mount_root / "utimes-binding-mismatch-a";
+  const auto binding_mismatch_b_dir = mount_root / "utimes-binding-mismatch-b";
+  std::filesystem::create_directories(binding_mismatch_a_dir);
+  std::filesystem::create_directories(binding_mismatch_b_dir);
+  const std::string binding_mismatch_name =
+      ".kyty-rename-noreplace-1112131415161718191a1b1c1d1e1f20.meta.tmp-fallback";
+  const auto binding_mismatch_temp = binding_mismatch_a_dir / binding_mismatch_name;
+  const auto binding_mismatch_binding =
+      Common::PathFromUtf8(Common::PathToString(binding_mismatch_temp) + ".dest");
+  const auto binding_mismatch_destination =
+      binding_mismatch_b_dir / "foreign-destination.dat";
+  Common::File binding_mismatch_file;
+  Common::File binding_mismatch_binding_file;
+  Common::File binding_mismatch_foreign_file;
+  Check(binding_mismatch_file.Create(binding_mismatch_temp) &&
+            binding_mismatch_binding_file.Create(binding_mismatch_binding) &&
+            binding_mismatch_foreign_file.Create(binding_mismatch_destination),
+        "create mismatched binding recovery fixtures");
+  uint32_t binding_mismatch_written = 0;
+  binding_mismatch_file.Write("temp", 4, &binding_mismatch_written);
+  binding_mismatch_file.Close();
+  binding_mismatch_foreign_file.Write("other", 5, &binding_mismatch_written);
+  binding_mismatch_foreign_file.Close();
+  const std::string binding_mismatch_contents =
+      Common::PathToString(binding_mismatch_destination);
+  binding_mismatch_binding_file.Write(binding_mismatch_contents.data(),
+                                      static_cast<uint32_t>(binding_mismatch_contents.size()),
+                                      &binding_mismatch_written);
+  binding_mismatch_binding_file.Close();
+  sys_file_identity_t binding_mismatch_identity {};
+  sys_file_identity_t binding_mismatch_destination_identity {};
+  const bool          binding_mismatch_ready =
+      SysFileGetEntryIdentity(binding_mismatch_temp, binding_mismatch_identity) &&
+      SysFileGetEntryIdentity(binding_mismatch_destination,
+                              binding_mismatch_destination_identity);
+  Check(binding_mismatch_ready &&
+            FileSystem::KernelOpen("/savedata0/utimes-binding-mismatch-a/created.dat",
+                                   0x202, 0666) == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(binding_mismatch_a_dir / "created.dat") &&
+            std::filesystem::is_regular_file(binding_mismatch_temp) &&
+            std::filesystem::file_size(binding_mismatch_temp) == 4 &&
+            std::filesystem::is_regular_file(binding_mismatch_binding) &&
+            std::filesystem::is_regular_file(binding_mismatch_destination) &&
+            std::filesystem::file_size(binding_mismatch_destination) == 5,
+        "a binding whose destination identity differs preserves temp, binding and "
+        "destination and blocks mutation");
+  sys_file_identity_t binding_mismatch_temp_after {};
+  sys_file_identity_t binding_mismatch_destination_after {};
+  Check(SysFileGetEntryIdentity(binding_mismatch_temp, binding_mismatch_temp_after) &&
+            binding_mismatch_temp_after.device == binding_mismatch_identity.device &&
+            binding_mismatch_temp_after.inode == binding_mismatch_identity.inode &&
+            SysFileGetEntryIdentity(binding_mismatch_destination,
+                                    binding_mismatch_destination_after) &&
+            binding_mismatch_destination_after.device ==
+                binding_mismatch_destination_identity.device &&
+            binding_mismatch_destination_after.inode ==
+                binding_mismatch_destination_identity.inode,
+        "mismatched binding leaves temp, binding and foreign destination identities intact");
+  std::filesystem::remove(binding_mismatch_destination);
+  Check(FileSystem::KernelOpen("/savedata0/utimes-binding-mismatch-a/created.dat", 0x202,
+                               0666) == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(binding_mismatch_a_dir / "created.dat") &&
+            std::filesystem::is_regular_file(binding_mismatch_temp) &&
+            std::filesystem::is_regular_file(binding_mismatch_binding),
+        "a binding whose destination is missing preserves temp and binding and blocks "
+        "mutation");
+  std::filesystem::remove_all(binding_mismatch_a_dir);
+  std::filesystem::remove_all(binding_mismatch_b_dir);
+
+  const auto binding_orphan_dir = mount_root / "utimes-binding-orphan";
+  std::filesystem::create_directories(binding_orphan_dir);
+  const auto binding_orphan =
+      binding_orphan_dir /
+      ".kyty-rename-noreplace-2122232425262728292a2b2c2d2e2f30.meta.tmp-fallback.dest";
+  Common::File binding_orphan_file;
+  Check(binding_orphan_file.Create(binding_orphan),
+        "create orphan destination binding fixture");
+  const std::string binding_orphan_contents =
+      Common::PathToString(binding_orphan_dir / "destination.dat");
+  uint32_t binding_orphan_written = 0;
+  binding_orphan_file.Write(binding_orphan_contents.data(),
+                            static_cast<uint32_t>(binding_orphan_contents.size()),
+                            &binding_orphan_written);
+  binding_orphan_file.Close();
+  {
+    Common::File unrelated;
+    Check(unrelated.Create(binding_orphan_dir / "unrelated.dat"),
+          "create orphan binding mutation target");
+    unrelated.Close();
+  }
+  Check(FileSystem::KernelRename("/savedata0/utimes-binding-orphan/unrelated.dat",
+                                 "/savedata0/utimes-binding-orphan/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(binding_orphan_dir / "renamed.dat") &&
+            !std::filesystem::exists(binding_orphan_dir / "unrelated.dat") &&
+            std::filesystem::is_regular_file(binding_orphan) &&
+            std::filesystem::file_size(binding_orphan) == binding_orphan_contents.size(),
+        "an orphan destination binding is left untouched and does not block mutation");
+  std::filesystem::remove_all(binding_orphan_dir);
+
+  const auto stale_device_recovery_dir = mount_root / "utimes-stale-device-recovery";
+  Check(create_interrupted_rename_fixture(stale_device_recovery_dir,
+                                          "stale-device-restored.dat", "staged", {}, {}, true,
+                                          {}, uint64_t {900001}, uint64_t {900001},
+                                          uint64_t {900001}),
+        "create stale-device directory-identity recovery fixture");
+  const auto stale_device_destination =
+      stale_device_recovery_dir / "stale-device-restored.dat";
+  Check(FileSystem::KernelStat("/savedata0/utimes-stale-device-recovery/"
+                               "stale-device-restored.dat",
+                               &recovered_stat) == OK &&
+            std::filesystem::is_regular_file(stale_device_destination) &&
+            std::filesystem::file_size(stale_device_destination) == 1 &&
+            !std::filesystem::exists(stale_device_recovery_dir / ".kyty-rename-0") &&
+            !std::filesystem::exists(stale_device_recovery_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(stale_device_recovery_dir) == false,
+        "a record whose changed directory device matches its recorded directory inode "
+        "translates stale device numbers and restores the backup");
+  std::filesystem::remove_all(stale_device_recovery_dir);
+
+  const auto stale_device_mismatch_dir = mount_root / "utimes-stale-device-mismatch";
+  Check(create_interrupted_rename_fixture(stale_device_mismatch_dir,
+                                          "stale-device-unresolved.dat", "staged", {}, {},
+                                          true, {}, uint64_t {900002}, uint64_t {900002},
+                                          uint64_t {900002}, uint64_t {900002}),
+        "create stale-device directory-identity mismatch fixture");
+  Check(FileSystem::KernelStat("/savedata0/utimes-stale-device-mismatch/"
+                               "stale-device-unresolved.dat",
+                               &recovered_stat) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(stale_device_mismatch_dir /
+                                     "stale-device-unresolved.dat") &&
+            std::filesystem::is_regular_file(stale_device_mismatch_dir / ".kyty-rename-0") &&
+            std::filesystem::is_regular_file(stale_device_mismatch_dir /
+                                             ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(stale_device_mismatch_dir) == true,
+        "a record whose current directory inode differs from the recorded directory inode "
+        "never translates devices and stays unresolved");
+  std::filesystem::remove_all(stale_device_mismatch_dir);
 
   const auto rmdir_unresolved_parent_dir =
       mount_root / "utimes-rmdir-unresolved-parent";

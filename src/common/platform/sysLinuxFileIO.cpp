@@ -658,6 +658,100 @@ static bool RemoveRenameFallbackTemp(const std::filesystem::path& temp_path,
 	return removed;
 }
 
+// Remove the destination binding sidecar only when it still identifies the regular file this
+// fallback created, so a foreign replacement at the name is never deleted.
+static void RemoveRenameFallbackBinding(const std::filesystem::path& binding_path,
+                                        const sys_file_identity_t&  expected) {
+	if (binding_path.empty()) {
+		return;
+	}
+	struct stat info {};
+	if (lstat(binding_path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
+		return;
+	}
+	sys_file_t* handle = OpenRenameFallbackPinned(binding_path, expected);
+	if (handle == nullptr) {
+		return;
+	}
+	sys_file_identity_t entry {};
+	if (SysFileGetEntryIdentity(binding_path, entry) &&
+	    RenameFallbackSameIdentity(entry, expected)) {
+		unlink(binding_path.c_str());
+	}
+	SysFileClose(handle);
+}
+
+// Resolve a host destination path for the binding contents. Absolute paths are used unchanged
+// so existing behavior is preserved; relative paths are made absolute without exceptions. On
+// failure the returned path is empty and the caller skips the binding instead of aborting the
+// fallback.
+static std::filesystem::path ResolveRenameFallbackBindingDestination(
+    const std::filesystem::path& destination) {
+	if (destination.is_absolute()) {
+		return destination;
+	}
+	std::error_code absolute_error;
+	auto            absolute_destination = std::filesystem::absolute(destination, absolute_error);
+	if (absolute_error || absolute_destination.empty()) {
+		return {};
+	}
+	return absolute_destination;
+}
+
+// Create the sidecar binding file next to a chosen private temp name. It records the absolute
+// host destination path (plain UTF-8, bounded) so recovery can locate and verify the other
+// hard link even when it lives in another directory. Refuses to replace an existing entry and
+// flushes before the temp rename so a crash after the detach still finds the binding.
+static bool WriteRenameFallbackBinding(const std::filesystem::path& binding_path,
+                                       const std::filesystem::path& destination,
+                                       sys_file_identity_t&         binding_identity) {
+	const auto resolved_destination = ResolveRenameFallbackBindingDestination(destination);
+	if (resolved_destination.empty()) {
+		return false;
+	}
+	const auto contents = Common::PathToString(resolved_destination);
+	if (!Common::IsValidRenameNoReplaceTempBindingDestination(contents)) {
+		return false;
+	}
+	const int fd = open(binding_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		return false;
+	}
+	struct stat info {};
+	if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+		close(fd);
+		unlink(binding_path.c_str());
+		return false;
+	}
+	binding_identity.device = static_cast<uint64_t>(info.st_dev);
+	binding_identity.inode  = static_cast<uint64_t>(info.st_ino);
+	binding_identity.stable = true;
+	size_t offset           = 0;
+	bool   ok               = true;
+	while (offset < contents.size()) {
+		const ssize_t written = write(fd, contents.data() + offset, contents.size() - offset);
+		if (written < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			ok = false;
+			break;
+		}
+		offset += static_cast<size_t>(written);
+	}
+	if (ok && fsync(fd) != 0) {
+		ok = false;
+	}
+	if (close(fd) != 0) {
+		ok = false;
+	}
+	if (!ok) {
+		RemoveRenameFallbackBinding(binding_path, binding_identity);
+		return false;
+	}
+	return true;
+}
+
 // Fallback used when the host filesystem does not support an atomic no-replace rename
 // primitive. It still preserves the no-overwrite guarantee.
 //
@@ -754,13 +848,23 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 	// Atomically detach the source name into an unguessable private temp name in the same
 	// directory. rename() is replace-capable, but the freshly chosen random name does not
 	// exist and cannot be guessed; never create a placeholder that could clobber an entry.
+	// A sidecar binding recording the destination path is written before the move so a crash
+	// can still find and verify the destination link even when it lives in another directory.
+	// A destination whose absolute conversion fails skips the sidecar binding without
+	// aborting the fallback; absolute destination paths behave exactly as before.
+	const auto            binding_destination = ResolveRenameFallbackBindingDestination(real_dst);
+	const bool            binding_expected    = !binding_destination.empty();
 	std::filesystem::path temp_path;
-	bool                  moved_to_temp = false;
+	std::filesystem::path binding_path;
+	sys_file_identity_t   binding_identity {};
+	bool                  binding_created = false;
+	bool                  moved_to_temp   = false;
 	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
 		const auto candidate =
 		    real_src.parent_path() /
 		    (std::string(Common::kRenameNoReplaceTempPrefix) + RenameFallbackRandomHex() +
 		     std::string(Common::kRenameNoReplaceTempSuffix));
+		const auto candidate_binding = Common::RenameNoReplaceTempBindingPath(candidate);
 		struct stat existing {};
 		if (lstat(candidate.c_str(), &existing) == 0) {
 			continue;
@@ -768,11 +872,31 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		if (errno != ENOENT) {
 			break;
 		}
+		if (binding_expected) {
+			struct stat binding_existing {};
+			if (lstat(candidate_binding.c_str(), &binding_existing) == 0) {
+				continue;
+			}
+			if (errno != ENOENT) {
+				break;
+			}
+			if (!WriteRenameFallbackBinding(candidate_binding, binding_destination,
+			                                binding_identity)) {
+				break;
+			}
+			binding_path    = candidate_binding;
+			binding_created = true;
+		}
 		if (rename(real_src.c_str(), candidate.c_str()) == 0) {
 			temp_path     = candidate;
 			moved_to_temp = true;
 			break;
 		}
+		// The source could not be detached to this candidate. Remove only the binding file
+		// this attempt created and keep the existing failure handling below.
+		RemoveRenameFallbackBinding(binding_path, binding_identity);
+		binding_path.clear();
+		binding_created = false;
 		break;
 	}
 	if (!moved_to_temp) {
@@ -824,10 +948,13 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 	if (RenameFallbackSameIdentity(temp_identity, dst_identity)) {
 		// The original moved to the destination; the private temp name is its duplicate.
 		// Remove it only after verifying it still identifies the same inode. If that fails,
-		// the original is still safely at the destination and recovery retires the duplicate.
+		// the original is still safely at the destination and recovery retires the duplicate
+		// with the binding still in place.
 		if (!RemoveRenameFallbackTemp(temp_path, dst_identity)) {
 			printf("rename fallback: left duplicate temp %s for recovery\n",
 			       temp_path.string().c_str());
+		} else if (binding_created) {
+			RemoveRenameFallbackBinding(binding_path, binding_identity);
 		}
 		close_dst();
 		return true;
@@ -846,11 +973,14 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		if (!RemoveRenameFallbackTemp(temp_path, temp_identity)) {
 			printf("rename fallback: left replacement temp %s for recovery\n",
 			       temp_path.string().c_str());
+		} else if (binding_created) {
+			RemoveRenameFallbackBinding(binding_path, binding_identity);
 		}
 	} else {
 		// The source name was recreated concurrently or the replacement cannot be linked back
 		// (for example it is a directory). Preserve the replacement at the private temp name
-		// and the original at the destination: both files stay reachable by name.
+		// and the original at the destination: both files stay reachable by name. Keep the
+		// binding; the temp is not a duplicate of the destination and recovery preserves it.
 		printf("rename fallback: replacement left at %s\n", temp_path.string().c_str());
 	}
 	close_dst();
