@@ -1921,6 +1921,7 @@ static void ReconcileRenameRecoveryFileInternal(
 						    !RemovePinnedOwnedEntry(detached_source,
 						                            effective_source_identity,
 						                            pinned_source) ||
+						    !SyncRenameDirectory(source_directory) ||
 						    !RemoveRenameTempBinding(detached_binding,
 						                             detached_binding_identity) ||
 						    !SyncRenameDirectory(source_directory)) {
@@ -2149,6 +2150,7 @@ static void ReconcileRenameNoReplaceTempEntry(
 		}
 		if (!SyncRenameDirectory(bound_parent) ||
 		    !RemovePinnedOwnedEntry(path, identity, pinned) ||
+		    !SyncRenameDirectory(path.parent_path()) ||
 		    !RemoveRenameTempBinding(binding_path, binding_identity) ||
 		    !SyncRenameDirectory(path.parent_path())) {
 			unresolved.push_back({path, {}, {}});
@@ -2230,6 +2232,7 @@ static bool RetireRenameNoReplaceTempWithStaleBinding(
 	if (!OpenPinnedRenameEntry(binding_path, binding_identity, binding_pinned) ||
 	    !SyncRenameDirectory(path.parent_path()) ||
 	    !RemovePinnedOwnedEntry(path, identity, pinned) ||
+	    !SyncRenameDirectory(path.parent_path()) ||
 	    !RemovePinnedOwnedEntry(binding_path, binding_identity, binding_pinned) ||
 	    !SyncRenameDirectory(path.parent_path())) {
 		return false;
@@ -4848,7 +4851,12 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	if (can_stage && !destination_identity_known) {
 		return KERNEL_ERROR_EIO;
 	}
-	const std::string source_path_string = Common::PathToString(real_from);
+	const auto absolute_source = Common::ResolveRenameBindingDestination(real_from);
+	if (can_stage && absolute_source.empty()) {
+		return KERNEL_ERROR_EIO;
+	}
+	const std::string source_path_string =
+	    Common::PathToString(can_stage ? absolute_source : real_from);
 	const bool        cross_directory =
 	    StripTrailingSeparators(real_from.parent_path()) !=
 	    StripTrailingSeparators(real_to.parent_path());
@@ -4912,8 +4920,14 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 					break;
 				}
 			}
+			const auto absolute_backup_meta =
+			    Common::ResolveRenameBindingDestination(backup_meta);
+			if (absolute_backup_meta.empty()) {
+				Common::File::DeleteFile(backup_meta);
+				return KERNEL_ERROR_EIO;
+			}
 			const std::string pointer_contents = SerializeRenamePointer(
-			    transaction_id, Common::PathToString(backup_meta));
+			    transaction_id, Common::PathToString(absolute_backup_meta));
 			if (!ParseRenamePointer(pointer_contents).has_value() ||
 			    !WriteRenameRecoveryMetadata(backup_pointer, pointer_contents, *dir_sync.from)) {
 				Common::File::DeleteFile(backup_meta);

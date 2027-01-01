@@ -994,7 +994,13 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 			printf("rename fallback: left duplicate temp %s for recovery\n",
 			       temp_path.string().c_str());
 		} else if (binding_created) {
-			RemoveRenameFallbackBinding(binding_path, binding_identity);
+			if (SyncRenameFallbackDirectory(real_src.parent_path())) {
+				RemoveRenameFallbackBinding(binding_path, binding_identity);
+			} else {
+				printf("rename fallback: temp directory sync failed; kept binding %s "
+				       "for recovery\n",
+				       binding_path.string().c_str());
+			}
 		}
 		close_dst();
 		return true;
@@ -1052,6 +1058,11 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 			} else if (!RemoveRenameFallbackTemp(temp_path, temp_identity)) {
 				printf("rename fallback: left replacement temp %s for recovery\n",
 				       temp_path.string().c_str());
+			} else if (binding_created &&
+			           !SyncRenameFallbackDirectory(real_src.parent_path())) {
+				printf("rename fallback: temp directory sync failed; kept binding %s "
+				       "for recovery\n",
+				       binding_path.string().c_str());
 			} else {
 				if (binding_created) {
 					RemoveRenameFallbackBinding(binding_path, binding_identity);

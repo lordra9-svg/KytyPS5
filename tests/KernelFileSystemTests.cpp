@@ -529,6 +529,139 @@ void TestPosixRename(const std::filesystem::path &root) {
         "POSIX rename of a missing file reports ENOENT");
 }
 
+void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
+  struct WorkingDirectoryGuard {
+    std::filesystem::path original;
+    explicit WorkingDirectoryGuard(const std::filesystem::path &path)
+        : original(path) {}
+    ~WorkingDirectoryGuard() {
+      std::error_code error;
+      std::filesystem::current_path(original, error);
+    }
+    WorkingDirectoryGuard(const WorkingDirectoryGuard &) = delete;
+    WorkingDirectoryGuard &operator=(const WorkingDirectoryGuard &) = delete;
+  };
+
+  std::error_code error;
+  const auto original_cwd = std::filesystem::current_path(error);
+  Check(!error && !original_cwd.empty(),
+        "capture working directory before relative mount rename");
+  WorkingDirectoryGuard restore_cwd(original_cwd);
+
+  const auto parent = root / "utimes-relative-mount-parent";
+  const auto mount_dir = parent / "relmount";
+  const auto replay_dir = mount_dir / "replay";
+  std::filesystem::create_directories(mount_dir / "sub");
+  std::filesystem::create_directories(replay_dir);
+  std::filesystem::current_path(parent, error);
+  Check(!error, "enter relative mount parent directory");
+
+  const auto has_recovery_name = [](const std::filesystem::path &directory) {
+    std::error_code scan_error;
+    for (std::filesystem::directory_iterator entry(directory, scan_error), end;
+         !scan_error && entry != end; entry.increment(scan_error)) {
+      if (Common::IsRenameRecoveryName(Common::PathToString(entry->path().filename()))) {
+        return true;
+      }
+    }
+    return static_cast<bool>(scan_error);
+  };
+
+  FileSystem::Mount("relmount", "/utimesrel");
+  const int source_fd = FileSystem::KernelOpen("/utimesrel/source", 0x602, 0777);
+  Check(source_fd >= 3 && FileSystem::KernelWrite(source_fd, "new", 3) == 3 &&
+            FileSystem::KernelClose(source_fd) == OK,
+        "create relative mount rename source");
+  const int destination_fd =
+      FileSystem::KernelOpen("/utimesrel/destination", 0x602, 0777);
+  Check(destination_fd >= 3 && FileSystem::KernelWrite(destination_fd, "old", 3) == 3 &&
+            FileSystem::KernelClose(destination_fd) == OK,
+        "create relative mount rename destination");
+  Check(FileSystem::KernelRename("/utimesrel/source", "/utimesrel/destination") == OK &&
+            !std::filesystem::exists(mount_dir / "source") &&
+            std::filesystem::is_regular_file(mount_dir / "destination") &&
+            std::filesystem::file_size(mount_dir / "destination") == 3,
+        "staged overwrite rename succeeds through a relative mount path");
+
+  const int cross_source_fd =
+      FileSystem::KernelOpen("/utimesrel/sub/source", 0x602, 0777);
+  Check(cross_source_fd >= 3 &&
+            FileSystem::KernelWrite(cross_source_fd, "cross", 5) == 5 &&
+            FileSystem::KernelClose(cross_source_fd) == OK,
+        "create relative mount cross-directory rename source");
+  Check(FileSystem::KernelRename("/utimesrel/sub/source", "/utimesrel/destination") ==
+                OK &&
+            !std::filesystem::exists(mount_dir / "sub" / "source") &&
+            std::filesystem::is_regular_file(mount_dir / "destination") &&
+            std::filesystem::file_size(mount_dir / "destination") == 5,
+        "cross-directory staged rename succeeds through a relative mount path");
+  Check(!has_recovery_name(mount_dir) && !has_recovery_name(mount_dir / "sub"),
+        "relative mount staged renames leave no recovery artifacts");
+
+  const auto replay_source = replay_dir / "source";
+  const auto replay_destination = replay_dir / "destination.dat";
+  const auto replay_backup = replay_dir / ".kyty-rename-0";
+  const auto replay_meta = replay_dir / ".kyty-rename-0.meta";
+  Common::File replay_source_file;
+  Common::File replay_backup_file;
+  Check(replay_source_file.Create(replay_source) &&
+            replay_backup_file.Create(replay_backup),
+        "create relative mount replay fixture files");
+  uint32_t replay_written = 0;
+  replay_source_file.Write("new", 3, &replay_written);
+  replay_source_file.Close();
+  replay_backup_file.Write("old", 3, &replay_written);
+  replay_backup_file.Close();
+  std::error_code replay_link_error;
+  std::filesystem::create_hard_link(replay_source, replay_destination,
+                                    replay_link_error);
+  sys_file_identity_t replay_source_identity {};
+  sys_file_identity_t replay_backup_identity {};
+  const bool replay_ready =
+      !replay_link_error &&
+      SysFileGetEntryIdentity(replay_source, replay_source_identity) &&
+      SysFileGetEntryIdentity(replay_backup, replay_backup_identity);
+  const auto recorded_source = Common::ResolveRenameBindingDestination(
+      std::filesystem::path("relmount") / "replay" / "source");
+  Check(replay_ready && !recorded_source.empty() && recorded_source.is_absolute(),
+        "resolve a relative mount source path to an absolute recovery path");
+  const std::string replay_destination_name = "destination.dat";
+  const std::string replay_source_string = Common::PathToString(recorded_source);
+  const std::string replay_meta_contents =
+      "kyty-rename-v2\nstate=installed\nsource_identity=1\nsource_device=" +
+      std::to_string(replay_source_identity.device) + "\nsource_inode=" +
+      std::to_string(replay_source_identity.inode) +
+      "\nbackup_identity=1\nbackup_device=" +
+      std::to_string(replay_backup_identity.device) + "\nbackup_inode=" +
+      std::to_string(replay_backup_identity.inode) + "\ndestination_length=" +
+      std::to_string(replay_destination_name.size()) + "\nsource_length=" +
+      std::to_string(replay_source_string.size()) + "\n" + replay_destination_name +
+      replay_source_string;
+  Common::File replay_meta_file;
+  Check(replay_meta_file.Create(replay_meta),
+        "create relative mount replay metadata");
+  replay_meta_file.Write(replay_meta_contents.data(),
+                         static_cast<uint32_t>(replay_meta_contents.size()),
+                         &replay_written);
+  replay_meta_file.Close();
+  FileSystem::Umount("/utimesrel");
+  std::filesystem::current_path(original_cwd, error);
+  Check(!error, "restore working directory after relative mount rename");
+
+  FileSystem::Mount(mount_dir, "/utimesrelreplay");
+  FileSystem::FileStat replay_stat {};
+  Check(FileSystem::KernelStat("/utimesrelreplay/replay/destination.dat", &replay_stat) ==
+                OK &&
+            std::filesystem::is_regular_file(replay_destination) &&
+            !std::filesystem::exists(replay_backup) &&
+            !std::filesystem::exists(replay_meta),
+        "staged recovery with an absolute source path replays after a working-directory "
+        "change");
+  FileSystem::Umount("/utimesrelreplay");
+  std::filesystem::remove_all(parent, error);
+  Check(!error, "remove relative mount rename fixtures");
+}
+
 void TestPosixMlock() {
   Loader::SymbolDatabase symbols;
   Libs::InitLibKernel_1(&symbols);
@@ -8307,6 +8440,7 @@ int main(int argc, char** argv) {
   CheckSaveRename(temporary.Path(), "first-save");
   CheckSaveRename(temporary.Path(), "replacement-save");
   TestPosixRename(temporary.Path());
+  TestRelativeMountRenameStaging(temporary.Path());
   TestPosixMlock();
   CheckSocketWakeup();
   FileSystem::Shutdown();
