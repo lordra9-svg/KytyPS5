@@ -108,6 +108,45 @@ inline bool IsValidRenameNoReplaceTempBindingDestination(std::string_view conten
 	return path.is_absolute() && PathToString(path) == PathToString(path.lexically_normal());
 }
 
+// Make destination a normalized absolute host path for a binding sidecar without following a
+// final symbolic link: the parent directory is canonicalized (resolving relative spellings and
+// parent symlinks) and the final name is appended unchanged, so the recorded target keeps its
+// semantics. Trailing separators are stripped. Returns an empty path when the destination
+// cannot be normalized or the result would not be a valid binding destination, so the caller
+// skips the optional binding instead of aborting the fallback.
+inline std::filesystem::path ResolveRenameBindingDestination(
+    const std::filesystem::path& destination) {
+	std::filesystem::path stripped = destination;
+	while (stripped.filename().empty() && stripped.has_parent_path() &&
+	       stripped != stripped.root_path()) {
+		stripped = stripped.parent_path();
+	}
+	const auto name = stripped.filename();
+	if (stripped.empty() || name.empty() || name == "." || name == "..") {
+		return {};
+	}
+	auto            parent = stripped.parent_path();
+	std::error_code error;
+	if (parent.empty()) {
+		parent = std::filesystem::path(".");
+	}
+	if (!parent.is_absolute()) {
+		parent = std::filesystem::absolute(parent, error);
+		if (error) {
+			return {};
+		}
+	}
+	parent = std::filesystem::weakly_canonical(parent, error);
+	if (error || parent.empty() || !parent.is_absolute()) {
+		return {};
+	}
+	const auto resolved = parent / name;
+	if (!IsValidRenameNoReplaceTempBindingDestination(PathToString(resolved))) {
+		return {};
+	}
+	return resolved;
+}
+
 inline bool IsRenameMetaName(std::string_view name) {
 	return ToLower(name).ends_with(".meta");
 }

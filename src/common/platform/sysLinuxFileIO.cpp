@@ -658,6 +658,22 @@ static bool RemoveRenameFallbackTemp(const std::filesystem::path& temp_path,
 	return removed;
 }
 
+// Make the destination parent directory durable before the duplicate temp link is retired.
+// Without this sync a crash that persists the temp removal but not the destination link would
+// leave the inode with no durable name. Returns false when the directory cannot be opened or
+// synced; the caller then preserves the temp (and its binding) for recovery.
+static bool SyncRenameFallbackDirectory(const std::filesystem::path& directory) {
+	const std::filesystem::path real_dir =
+	    directory.empty() ? std::filesystem::path(".") : directory;
+	const int fd = open(real_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	const bool synced = fsync(fd) == 0;
+	const bool closed = close(fd) == 0;
+	return synced && closed;
+}
+
 // Remove the destination binding sidecar only when it still identifies the regular file this
 // fallback created, so a foreign replacement at the name is never deleted.
 static void RemoveRenameFallbackBinding(const std::filesystem::path& binding_path,
@@ -681,21 +697,12 @@ static void RemoveRenameFallbackBinding(const std::filesystem::path& binding_pat
 	SysFileClose(handle);
 }
 
-// Resolve a host destination path for the binding contents. Absolute paths are used unchanged
-// so existing behavior is preserved; relative paths are made absolute without exceptions. On
-// failure the returned path is empty and the caller skips the binding instead of aborting the
-// fallback.
+// Resolve a host destination path for the binding contents as a normalized absolute path whose
+// final component is not followed (so a destination symlink keeps its semantics). On failure
+// the returned path is empty and the caller skips the binding instead of aborting the fallback.
 static std::filesystem::path ResolveRenameFallbackBindingDestination(
     const std::filesystem::path& destination) {
-	if (destination.is_absolute()) {
-		return destination;
-	}
-	std::error_code absolute_error;
-	auto            absolute_destination = std::filesystem::absolute(destination, absolute_error);
-	if (absolute_error || absolute_destination.empty()) {
-		return {};
-	}
-	return absolute_destination;
+	return Common::ResolveRenameBindingDestination(destination);
 }
 
 // Create the sidecar binding file next to a chosen private temp name. It records the absolute
@@ -777,6 +784,12 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		// Refuse the directory move without creating anything.
 		return false;
 	}
+	// Identity of the entry we link. A destination that does not carry this identity was
+	// substituted by another writer after linkat and never proves our move succeeded.
+	sys_file_identity_t src_identity {};
+	src_identity.device = static_cast<uint64_t>(src_info.st_dev);
+	src_identity.inode  = static_cast<uint64_t>(src_info.st_ino);
+	src_identity.stable = true;
 	// Non-directory (regular file or symlink): linkat with flags 0 creates the destination
 	// atomically and fails EEXIST if occupied; it does not dereference a source symlink.
 	// If the filesystem does not support hard links (linkat fails) there is no atomic
@@ -802,6 +815,13 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 			return false;
 		}
 		if (dst_state == RenameFallbackPathState::Present &&
+		    !RenameFallbackSameIdentity(dst_after, src_identity)) {
+			// The destination no longer identifies the entry we linked, so it was replaced
+			// by another writer: never treat that substitute as proof of a completed move
+			// and never remove it. Preserve both entries and report failure.
+			return false;
+		}
+		if (dst_state == RenameFallbackPathState::Present &&
 		    src_state == RenameFallbackPathState::Present &&
 		    RenameFallbackSameIdentity(src_after, dst_after)) {
 			// Both names still identify the same inode: the destination link is our duplicate,
@@ -813,14 +833,22 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		if (dst_state == RenameFallbackPathState::Present &&
 		    (src_state == RenameFallbackPathState::Absent ||
 		     !RenameFallbackSameIdentity(src_after, dst_after))) {
-			// The pin failed but the source name is confirmed gone or now names a different
-			// entry: the original content is at the destination and any replacement stays at
-			// the source, so both files remain reachable by name and the move succeeded.
+			// The pin failed but the destination identifies our linked inode and the source
+			// name is confirmed gone or now names a different entry: the original content is
+			// at the destination and any replacement stays at the source, so both files
+			// remain reachable by name and the move succeeded.
 			return true;
 		}
 		// The destination identity cannot be confirmed at all (for example the destination
 		// name changed after linkat): remove nothing so no foreign entry is deleted, leave
 		// both names in place and report failure for recovery to classify.
+		return false;
+	}
+	if (!RenameFallbackSameIdentity(dst_identity, src_identity)) {
+		// The pinned destination identifies a substitute rather than the entry we linked:
+		// preserve both entries (remove nothing) and report failure instead of reporting a
+		// completed move that left the source in place.
+		SysFileClose(dst_handle);
 		return false;
 	}
 	const auto close_dst = [&]() {
@@ -950,7 +978,14 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		// Remove it only after verifying it still identifies the same inode. If that fails,
 		// the original is still safely at the destination and recovery retires the duplicate
 		// with the binding still in place.
-		if (!RemoveRenameFallbackTemp(temp_path, dst_identity)) {
+		if (!SyncRenameFallbackDirectory(real_dst.parent_path())) {
+			// The destination link is not durable yet: never retire the duplicate temp (or
+			// its binding) before the destination can survive a crash. Leave both for
+			// recovery; the destination link still exists in the namespace.
+			printf("rename fallback: destination directory sync failed; left duplicate temp %s "
+			       "for recovery\n",
+			       temp_path.string().c_str());
+		} else if (!RemoveRenameFallbackTemp(temp_path, dst_identity)) {
 			printf("rename fallback: left duplicate temp %s for recovery\n",
 			       temp_path.string().c_str());
 		} else if (binding_created) {
@@ -968,13 +1003,18 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 	    RenameFallbackSameIdentity(source_check, temp_identity);
 	if (temp_still_matches &&
 	    linkat(AT_FDCWD, temp_path.c_str(), AT_FDCWD, real_src.c_str(), 0) == 0) {
-		// The replacement is reachable at the source name again; retire the private temp
-		// duplicate only when it still identifies the replacement inode.
-		if (!RemoveRenameFallbackTemp(temp_path, temp_identity)) {
+		// The replacement is reachable at the source name again; the destination link is
+		// what the temp was detached from, so make the destination parent durable before
+		// retiring the private temp duplicate. On sync failure preserve the temp and binding
+		// for recovery.
+		if (SyncRenameFallbackDirectory(real_dst.parent_path()) &&
+		    RemoveRenameFallbackTemp(temp_path, temp_identity)) {
+			if (binding_created) {
+				RemoveRenameFallbackBinding(binding_path, binding_identity);
+			}
+		} else {
 			printf("rename fallback: left replacement temp %s for recovery\n",
 			       temp_path.string().c_str());
-		} else if (binding_created) {
-			RemoveRenameFallbackBinding(binding_path, binding_identity);
 		}
 	} else {
 		// The source name was recreated concurrently or the replacement cannot be linked back

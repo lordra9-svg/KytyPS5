@@ -876,16 +876,7 @@ static bool RemovePinnedOwnedEntry(const std::filesystem::path& path,
 // entry is never replaced; the created file's identity is returned for strict cleanup.
 static std::filesystem::path ResolveRenameTempBindingDestination(
     const std::filesystem::path& destination) {
-	const auto stripped = StripTrailingSeparators(destination);
-	if (stripped.is_absolute()) {
-		return stripped;
-	}
-	std::error_code absolute_error;
-	auto            absolute_destination = std::filesystem::absolute(stripped, absolute_error);
-	if (absolute_error || absolute_destination.empty()) {
-		return {};
-	}
-	return StripTrailingSeparators(absolute_destination);
+	return Common::ResolveRenameBindingDestination(destination);
 }
 
 static bool WriteRenameTempBinding(const std::filesystem::path& binding_path,
@@ -2176,6 +2167,47 @@ static void ReconcileRenameNoReplaceTempEntry(
 	}
 }
 
+// Reconcile a destination binding sidecar whose private temp name is already gone (a crash
+// between removing the temp and removing its binding, or a failed binding removal). The temp
+// cannot be used to verify the binding's identity any more, so the conservative rule is:
+// remove the binding only when it is a regular, bounded, stable non-symlink file whose contents
+// are a valid normalized absolute destination, that destination's parent is on an authorized
+// writable mount, and the destination state can be queried (present or absent). Otherwise a
+// readable valid binding is preserved and reported unresolved so the directory stays blocked;
+// a file with invalid or foreign contents is not authenticated as ours and is left untouched
+// (like any other unauthenticated hidden temp name), and Denied directories are never modified.
+static void ReconcileRenameNoReplaceTempBindingEntry(
+    const std::filesystem::path& path, RecoveryPathAuthorization authorization,
+    std::vector<UnresolvedRenameRecovery>& unresolved) {
+	if (authorization != RecoveryPathAuthorization::Allowed) {
+		return;
+	}
+	std::string         binding_contents;
+	sys_file_identity_t binding_identity {};
+	if (!ReadRenameTempBinding(path, binding_contents, binding_identity) ||
+	    !Common::IsValidRenameNoReplaceTempBindingDestination(binding_contents)) {
+		return;
+	}
+	const auto bound        = Common::PathFromUtf8(binding_contents);
+	const auto bound_parent = bound.parent_path();
+	const auto temp_path    = Common::PathFromUtf8(Common::PathToString(path).substr(
+	    0, Common::PathToString(path).size() -
+	           Common::kRenameNoReplaceTempBindingSuffix.size()));
+	if (bound_parent.empty() || SameHostPath(bound, path) || SameHostPath(bound, temp_path) ||
+	    g_mount_points->IsRecoveryPathWritable(bound_parent) !=
+	        RecoveryPathAuthorization::Allowed ||
+	    QueryPathEntry(bound) == PathEntryState::Unknown) {
+		unresolved.push_back({path, {}, {}});
+		return;
+	}
+	PinnedRenameEntry pinned;
+	if (!OpenPinnedRenameEntry(path, binding_identity, pinned) ||
+	    !RemovePinnedOwnedEntry(path, binding_identity, pinned) ||
+	    !SyncRenameDirectory(path.parent_path())) {
+		unresolved.push_back({path, {}, {}});
+	}
+}
+
 // Reconcile every recovery metadata file in directory (caller holds g_file_mutation_mutex or
 // is otherwise serialized) and return the records that could not reach a terminal state. A
 // failed directory scan must not look like an empty directory: scan_failed reports that the
@@ -2222,6 +2254,19 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
 			// artifact: retire only a verified duplicate link, preserve a sole remaining link.
 			ReconcileRenameNoReplaceTempEntry(iterator->path(), authorization,
 			                                  result.unresolved);
+			continue;
+		}
+		if (Common::IsRenameNoReplaceTempBindingName(name)) {
+			// A binding sidecar is handled by the temp branch while its temp still exists;
+			// only a binding whose temp is confirmed absent is reconciled on its own here.
+			// A present temp already processes its binding; an unknown temp state leaves the
+			// binding untouched for the temp branch to block on.
+			const auto temp_name =
+			    name.substr(0, name.size() - Common::kRenameNoReplaceTempBindingSuffix.size());
+			if (QueryPathEntry(directory / temp_name) == PathEntryState::Absent) {
+				ReconcileRenameNoReplaceTempBindingEntry(iterator->path(), authorization,
+				                                         result.unresolved);
+			}
 			continue;
 		}
 		if (IsRenameTempName(name)) {
@@ -2402,7 +2447,10 @@ static bool UnresolvedRecoveryAffectsTarget(
 		}
 		if (!record.source_path.empty() &&
 		    (SameHostPath(record.source_path, normalized_target) ||
-		     IsHostPathLexicallyWithin(record.source_path, normalized_target))) {
+		     IsHostPathLexicallyWithin(record.source_path, normalized_target) ||
+		     IsHostPathLexicallyWithin(normalized_target, record.source_path))) {
+			// A mutation beneath the unresolved source could create a directory at the
+			// source path before the record restores its rollback, so descendants count too.
 			return true;
 		}
 	}
@@ -2730,7 +2778,9 @@ std::filesystem::path MountPoints::ResolvePathInternal(
 				return abort_walk();
 			}
 			bool at_mount_root = false;
-			if (Common::IsArchivePath(current_mount->dir)) {
+			if (in_virtual_archive || Common::IsArchivePath(current_mount->dir)) {
+				// Virtual archive paths keep their literal spelling; compare them lexically
+				// instead of canonicalizing through unrelated native entries.
 				at_mount_root =
 				    StripTrailingSeparators(current_host.lexically_normal()) ==
 				    StripTrailingSeparators(current_mount->dir.lexically_normal());
@@ -2757,7 +2807,16 @@ std::filesystem::path MountPoints::ResolvePathInternal(
 				}
 			} else {
 				const auto parent = current_host.parent_path();
-				if (parent.empty() || !IsHostPathWithinMount(parent, current_mount->dir)) {
+				const bool virtual_archive =
+				    in_virtual_archive || Common::IsArchivePath(current_mount->dir);
+				// A virtual archive path is not a real host path: canonicalizing it would
+				// follow an unrelated native directory or symlink spelled like the archive
+				// marker. Keep it lexical inside the mount and retain archive containment
+				// until traversal leaves the archive.
+				const bool parent_contained =
+				    virtual_archive ? IsHostPathLexicallyWithin(parent, current_mount->dir)
+				                    : IsHostPathWithinMount(parent, current_mount->dir);
+				if (parent.empty() || !parent_contained) {
 					return abort_walk();
 				}
 				current_host = parent;
@@ -5424,16 +5483,19 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 	// Resolve before the mount-point busy check so a canceled missing component (for example
 	// "/missing/../savedata0") reports ENOENT instead of EBUSY.
 	bool       read_only = false;
+	std::filesystem::path mount_root;
 	std::shared_ptr<Common::ArchiveReader> archive_reader;
-	const auto real_name = g_mount_points->ResolvePath(path, &read_only, false, nullptr, false,
-	                                                   nullptr, &archive_reader);
+	const auto real_name = g_mount_points->ResolvePath(path, &read_only, false, &mount_root,
+	                                                   false, nullptr, &archive_reader);
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
 
-	const auto directory = Common::FixDirectorySlash(NormalizeGuestPath(path));
-
-	if (g_mount_points->IsMountPoint(directory)) {
+	// The busy check uses the resolved mount root, not the lexical guest path: a symlink
+	// followed by ".." can resolve inside an outer mount while the lexical spelling matches an
+	// unrelated nested mount point. ResolvePath reported the final mount that governs
+	// real_name, so real_name is a mount root exactly when it equals that mount's root.
+	if (!mount_root.empty() && SameHostPath(real_name, mount_root)) {
 		return KERNEL_ERROR_EBUSY;
 	}
 

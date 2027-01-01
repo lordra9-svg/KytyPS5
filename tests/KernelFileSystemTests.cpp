@@ -1536,6 +1536,20 @@ void TestUtimes() {
                 "/" + std::string(Common::kRenameNoReplaceTempBindingMaxSize, 'a')),
         "optional metadata directory identity parses as a complete group and legacy records "
         "remain valid");
+  {
+    std::error_code relative_ec;
+    const auto      relative_cwd = std::filesystem::current_path(relative_ec);
+    const auto      normalized =
+        Common::ResolveRenameBindingDestination(std::filesystem::path("./dst"));
+    Check(!relative_ec && !normalized.empty() && normalized.is_absolute() &&
+              Common::IsValidRenameNoReplaceTempBindingDestination(
+                  Common::PathToString(normalized)) &&
+              normalized.filename() == "dst" &&
+              Common::PathToString(normalized) ==
+                  Common::PathToString(
+                      std::filesystem::weakly_canonical(relative_cwd, relative_ec) / "dst"),
+          "relative binding destination is normalized to a valid absolute path");
+  }
 
 #if defined(__linux__)
   if (geteuid() != 0) {
@@ -2131,10 +2145,69 @@ void TestUtimes() {
                                  "/savedata0/utimes-binding-orphan/renamed.dat") == OK &&
             std::filesystem::is_regular_file(binding_orphan_dir / "renamed.dat") &&
             !std::filesystem::exists(binding_orphan_dir / "unrelated.dat") &&
-            std::filesystem::is_regular_file(binding_orphan) &&
-            std::filesystem::file_size(binding_orphan) == binding_orphan_contents.size(),
-        "an orphan destination binding is left untouched and does not block mutation");
+            !std::filesystem::exists(binding_orphan) &&
+            has_rename_recovery_artifact(binding_orphan_dir) == false,
+        "recovery retires an orphan valid destination binding whose temp is gone");
   std::filesystem::remove_all(binding_orphan_dir);
+
+  // A binding left after its temp disappeared is removed by rmdir reconciliation so the
+  // directory can be removed; the bound destination (still present) is untouched.
+  const auto binding_orphan_rmdir_dir = mount_root / "utimes-binding-orphan-rmdir";
+  std::filesystem::create_directories(binding_orphan_rmdir_dir / "child");
+  const auto binding_orphan_rmdir =
+      binding_orphan_rmdir_dir /
+      ".kyty-rename-noreplace-3132333435363738393a3b3c3d3e3f40.meta.tmp-fallback.dest";
+  const auto binding_orphan_rmdir_bound = binding_orphan_rmdir_dir / "bound.dat";
+  Common::File binding_orphan_rmdir_file;
+  Common::File binding_orphan_rmdir_bound_file;
+  Check(binding_orphan_rmdir_file.Create(binding_orphan_rmdir) &&
+            binding_orphan_rmdir_bound_file.Create(binding_orphan_rmdir_bound),
+        "create orphan binding rmdir fixtures");
+  binding_orphan_rmdir_bound_file.Close();
+  const std::string binding_orphan_rmdir_contents =
+      Common::PathToString(binding_orphan_rmdir_bound);
+  uint32_t binding_orphan_rmdir_written = 0;
+  binding_orphan_rmdir_file.Write(binding_orphan_rmdir_contents.data(),
+                                  static_cast<uint32_t>(binding_orphan_rmdir_contents.size()),
+                                  &binding_orphan_rmdir_written);
+  binding_orphan_rmdir_file.Close();
+  Check(FileSystem::KernelRmdir("/savedata0/utimes-binding-orphan-rmdir/child") == OK &&
+            !std::filesystem::exists(binding_orphan_rmdir_dir / "child") &&
+            !std::filesystem::exists(binding_orphan_rmdir) &&
+            std::filesystem::is_regular_file(binding_orphan_rmdir_bound),
+        "rmdir retires an orphan valid binding inside the target and preserves its destination");
+  std::filesystem::remove_all(binding_orphan_rmdir_dir);
+
+  // An orphan binding with invalid/foreign contents is not authenticated as ours: it is left
+  // untouched (like any other hidden temp name) and does not block mutation.
+  const auto binding_foreign_dir = mount_root / "utimes-binding-foreign";
+  std::filesystem::create_directories(binding_foreign_dir);
+  const auto binding_foreign =
+      binding_foreign_dir /
+      ".kyty-rename-noreplace-4142434445464748494a4b4c4d4e4f50.meta.tmp-fallback.dest";
+  Common::File binding_foreign_file;
+  Check(binding_foreign_file.Create(binding_foreign),
+        "create foreign orphan binding fixture");
+  const std::string binding_foreign_contents = "relative/not-a-valid-binding";
+  uint32_t binding_foreign_written = 0;
+  binding_foreign_file.Write(binding_foreign_contents.data(),
+                             static_cast<uint32_t>(binding_foreign_contents.size()),
+                             &binding_foreign_written);
+  binding_foreign_file.Close();
+  {
+    Common::File unrelated;
+    Check(unrelated.Create(binding_foreign_dir / "unrelated.dat"),
+          "create foreign orphan binding mutation target");
+    unrelated.Close();
+  }
+  Check(FileSystem::KernelRename("/savedata0/utimes-binding-foreign/unrelated.dat",
+                                 "/savedata0/utimes-binding-foreign/renamed.dat") == OK &&
+            std::filesystem::is_regular_file(binding_foreign_dir / "renamed.dat") &&
+            std::filesystem::is_regular_file(binding_foreign) &&
+            std::filesystem::file_size(binding_foreign) == binding_foreign_contents.size(),
+        "a foreign orphan binding with invalid contents is preserved and does not block "
+        "mutation");
+  std::filesystem::remove_all(binding_foreign_dir);
 
   const auto stale_device_recovery_dir = mount_root / "utimes-stale-device-recovery";
   Check(create_interrupted_rename_fixture(stale_device_recovery_dir,
@@ -3155,6 +3228,70 @@ void TestUtimes() {
         "mutation returns EIO while the duplicate source destination with a foreign source "
         "stays unresolved");
   std::filesystem::remove_all(rolling_back_foreign_source_dir);
+
+  // An unresolved RollingBack record whose source is vacant also blocks creating entries
+  // beneath the source path, so a directory cannot be created there before the rollback.
+  const auto rolling_back_vacant_source_dir =
+      mount_root / "utimes-rolling-back-vacant-source";
+  Check(create_interrupted_rename_fixture(rolling_back_vacant_source_dir,
+                                          "destination.dat", "rolling_back"),
+        "create rolling-back vacant-source fixture");
+  // Allocate the foreign entry before freeing the recorded source so the host filesystem
+  // cannot recycle the source inode for the destination.
+  sys_file_identity_t rolling_back_vacant_foreign_staging {};
+  {
+    Common::File foreign_staging;
+    uint32_t     foreign_written = 0;
+    const bool foreign_created =
+        foreign_staging.Create(rolling_back_vacant_source_dir / "foreign.staging");
+    if (foreign_created) {
+      foreign_staging.Write("xy", 2, &foreign_written);
+    }
+    Check(foreign_created && foreign_written == 2,
+          "create foreign destination entry for rolling-back vacant-source fixture");
+    foreign_staging.Close();
+  }
+  Check(SysFileGetEntryIdentity(rolling_back_vacant_source_dir / "foreign.staging",
+                                rolling_back_vacant_foreign_staging),
+        "read foreign destination identity for rolling-back vacant-source fixture");
+  std::filesystem::remove(rolling_back_vacant_source_dir / "source");
+  std::error_code rolling_back_vacant_rename_error;
+  std::filesystem::rename(rolling_back_vacant_source_dir / "foreign.staging",
+                          rolling_back_vacant_source_dir / "destination.dat",
+                          rolling_back_vacant_rename_error);
+  Check(!rolling_back_vacant_rename_error,
+        "move foreign destination entry into place for rolling-back vacant-source fixture");
+  sys_file_identity_t rolling_back_vacant_destination_after {};
+  Check(FileSystem::KernelOpen(
+            "/savedata0/utimes-rolling-back-vacant-source/source/child", 0x202, 0666) ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(rolling_back_vacant_source_dir / "source") &&
+            std::filesystem::is_regular_file(rolling_back_vacant_source_dir /
+                                             "destination.dat") &&
+            std::filesystem::file_size(rolling_back_vacant_source_dir /
+                                       "destination.dat") == 2 &&
+            SysFileGetEntryIdentity(rolling_back_vacant_source_dir / "destination.dat",
+                                    rolling_back_vacant_destination_after) &&
+            rolling_back_vacant_destination_after.device ==
+                rolling_back_vacant_foreign_staging.device &&
+            rolling_back_vacant_destination_after.inode ==
+                rolling_back_vacant_foreign_staging.inode &&
+            std::filesystem::is_regular_file(rolling_back_vacant_source_dir /
+                                             ".kyty-rename-0") &&
+            std::filesystem::exists(
+                rolling_back_vacant_source_dir / ".kyty-rename-0.meta") &&
+            has_rename_recovery_artifact(rolling_back_vacant_source_dir) == true,
+        "an unresolved rolling-back source blocks creating a descendant beneath the vacant "
+        "source path");
+  // The sibling path must not traverse the vacant source component: ".." after a missing
+  // component is ENOENT by POSIX resolution rules, independent of the recovery record.
+  Check(FileSystem::KernelOpen(
+            "/savedata0/utimes-rolling-back-vacant-source/unrelated.dat", 0x202,
+            0666) != Libs::LibKernel::KERNEL_ERROR_EIO &&
+            std::filesystem::is_regular_file(
+                rolling_back_vacant_source_dir / "unrelated.dat"),
+        "entries beside the unresolved source path stay mutable");
+  std::filesystem::remove_all(rolling_back_vacant_source_dir);
 
   const auto hard_link_rolling_back_dir =
       mount_root / "utimes-rolling-back-hard-link-fallback";
@@ -4660,6 +4797,29 @@ void TestUtimes() {
     std::filesystem::remove(rmdir_alias, link_error);
   }
   std::filesystem::remove(rmdir_target, link_error);
+  // rmdir busy uses the resolved mount, not the lexical guest path: a symlink followed by
+  // ".." can resolve inside an outer mount while the normalized spelling names a nested mount.
+  const auto rmdir_busy_outer = mount_root / "utimes-rmdir-busy-outer";
+  const auto rmdir_busy_nested = rmdir_busy_outer / "sub" / "nested";
+  std::filesystem::create_directories(rmdir_busy_nested);
+  std::filesystem::create_directories(rmdir_busy_outer / "sub" / "dir");
+  std::error_code busy_link_error;
+  std::filesystem::create_directory_symlink(rmdir_busy_outer / "sub" / "dir",
+                                            rmdir_busy_outer / "link", busy_link_error);
+  if (!busy_link_error) {
+    FileSystem::Mount(rmdir_busy_outer, "/utimesrmdirouter");
+    FileSystem::Mount(rmdir_busy_nested, "/utimesrmdirouter/nested");
+    Check(FileSystem::KernelRmdir("/utimesrmdirouter/link/../nested") == OK &&
+              !std::filesystem::exists(rmdir_busy_nested) &&
+              FileSystem::KernelRmdir("/utimesrmdirouter/sub/../nested") ==
+                  Libs::LibKernel::KERNEL_ERROR_EBUSY &&
+              FileSystem::KernelRmdir("/utimesrmdirouter/link/../nested/..") ==
+                  Libs::LibKernel::KERNEL_ERROR_EINVAL,
+          "rmdir busy check follows the resolved mount rather than the lexical path");
+    FileSystem::Umount("/utimesrmdirouter/nested");
+    FileSystem::Umount("/utimesrmdirouter");
+  }
+  std::filesystem::remove_all(rmdir_busy_outer);
   Check(Common::File::DeleteFile(mutation_target), "remove symlink mutation fixtures");
 #endif
   Check(Common::File::DeleteFile(outside), "remove outside utimes fixture");
@@ -5910,6 +6070,38 @@ void CheckArchiveMount(const std::filesystem::path &root) {
     FileSystem::Umount("/native");
     std::filesystem::remove_all(native_inside_dir, native_assets_error);
     std::filesystem::remove_all(native_outside_assets, native_assets_error);
+  }
+  // Parent traversal inside an archive keeps the path virtual even when an unrelated native
+  // directory symlink spelled like the archive marker lives beside the mount root.
+  {
+    const auto dotdot_root = root / "archive-dotdot-native";
+    const auto dotdot_inner = dotdot_root / "inner";
+    const auto dotdot_outside = dotdot_root / "outside";
+    std::error_code dotdot_error;
+    std::filesystem::create_directories(dotdot_inner, dotdot_error);
+    std::filesystem::create_directories(dotdot_outside / "assets" / "subdir", dotdot_error);
+    const auto dotdot_archive = dotdot_inner / "game.zar";
+    std::filesystem::copy_file(archive, dotdot_archive, dotdot_error);
+    std::filesystem::create_directory_symlink(dotdot_outside, dotdot_inner / "game.zar!",
+                                              dotdot_error);
+    Check(!dotdot_error, "create native archive marker char directory traversal fixture");
+    if (!dotdot_error) {
+      FileSystem::Mount(dotdot_inner, "/dotdot");
+      const int dotdot_fd =
+          FileSystem::KernelOpen("/dotdot/game.zar!/sce_sys/../assets/subdir/data.bin", 0, 0);
+      const int dotdot_direct_fd =
+          FileSystem::KernelOpen("/dotdot/game.zar!/assets/subdir/data.bin", 0, 0);
+      Check(dotdot_fd >= 3 && dotdot_direct_fd >= 3 &&
+                FileSystem::KernelClose(dotdot_fd) == OK &&
+                FileSystem::KernelClose(dotdot_direct_fd) == OK &&
+                FileSystem::GetRealFilename(
+                    "/dotdot/game.zar!/sce_sys/../assets/subdir/data.bin") ==
+                    dotdot_inner / "game.zar!" / "assets" / "subdir" / "data.bin",
+            "parent traversal inside a virtual archive ignores an unrelated native marker "
+            "directory symlink");
+      FileSystem::Umount("/dotdot");
+    }
+    std::filesystem::remove_all(dotdot_root, dotdot_error);
   }
   const auto handle_archive = root / "archive-handle.zar";
   std::error_code handle_error;
