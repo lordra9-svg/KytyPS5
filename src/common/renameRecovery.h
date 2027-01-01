@@ -97,13 +97,63 @@ inline std::filesystem::path RenameNoReplaceTempBindingPath(
 // NUL). Bound the size so a foreign oversized file is never read into memory unboundedly.
 inline constexpr uint64_t kRenameNoReplaceTempBindingMaxSize = 4096;
 
+// Strict UTF-8 validation used before converting recovery-controlled bytes with PathFromUtf8,
+// which can throw on Windows for invalid UTF-8 while exceptions are disabled. Rejects overlong
+// encodings, UTF-16 surrogates, code points above U+10FFFF and truncated sequences.
+inline bool IsValidUtf8(std::string_view text) {
+	const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
+	const auto  size  = text.size();
+	for (size_t i = 0; i < size;) {
+		const unsigned char first = bytes[i];
+		if (first < 0x80u) {
+			++i;
+			continue;
+		}
+		size_t   length     = 0;
+		uint32_t code_point = 0;
+		uint32_t minimum    = 0;
+		if (first >= 0xC2u && first <= 0xDFu) {
+			length     = 2;
+			code_point = first & 0x1Fu;
+			minimum    = 0x80u;
+		} else if (first >= 0xE0u && first <= 0xEFu) {
+			length     = 3;
+			code_point = first & 0x0Fu;
+			minimum    = 0x800u;
+		} else if (first >= 0xF0u && first <= 0xF4u) {
+			length     = 4;
+			code_point = first & 0x07u;
+			minimum    = 0x10000u;
+		} else {
+			return false;
+		}
+		if (size - i < length) {
+			return false;
+		}
+		for (size_t j = 1; j < length; ++j) {
+			const unsigned char next = bytes[i + j];
+			if ((next & 0xC0u) != 0x80u) {
+				return false;
+			}
+			code_point = (code_point << 6u) | (next & 0x3Fu);
+		}
+		if (code_point < minimum || code_point > 0x10FFFFu ||
+		    (code_point >= 0xD800u && code_point <= 0xDFFFu)) {
+			return false;
+		}
+		i += length;
+	}
+	return true;
+}
+
 inline bool IsValidRenameNoReplaceTempBindingDestination(std::string_view contents) {
 	if (contents.empty() || contents.size() > kRenameNoReplaceTempBindingMaxSize ||
-	    contents.find('\0') != std::string_view::npos) {
+	    contents.find('\0') != std::string_view::npos || !IsValidUtf8(contents)) {
 		return false;
 	}
-	// PathFromUtf8 and lexically_normal are non-throwing for valid UTF-8 strings; an invalid
-	// binding is rejected by the absolute/normalized comparison rather than by exceptions.
+	// Invalid UTF-8 is rejected before conversion; for valid UTF-8, PathFromUtf8 and
+	// lexically_normal are non-throwing and an invalid binding is rejected by the
+	// absolute/normalized comparison rather than by exceptions.
 	const auto path = PathFromUtf8(contents);
 	return path.is_absolute() && PathToString(path) == PathToString(path.lexically_normal());
 }
@@ -263,7 +313,8 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 			const auto value = line.substr(13);
 			if (value.empty() || value == "." || value == ".." ||
 			    value.find_first_of("/\\") != std::string_view::npos ||
-			    !IsRenameRecoveryName(value) || !IsRenameTempName(value)) {
+			    !IsRenameRecoveryName(value) || !IsRenameTempName(value) ||
+			    !IsValidUtf8(value)) {
 				return {};
 			}
 			record.backup_claim_path = PathFromUtf8(value);
@@ -307,6 +358,9 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 		return {};
 	}
 	const auto source_name = contents.substr(pos + destination_length, source_length);
+	if (!IsValidUtf8(destination_name) || !IsValidUtf8(source_name)) {
+		return {};
+	}
 	record.destination_name = PathFromUtf8(destination_name);
 	record.source_path      = PathFromUtf8(source_name);
 	return record;
@@ -334,7 +388,7 @@ inline std::optional<RenamePointer> ParseRenamePointer(std::string_view contents
 		return {};
 	}
 	const auto target = rest.substr(line_end + 1);
-	if (target.empty()) {
+	if (target.empty() || !IsValidUtf8(target)) {
 		return {};
 	}
 	return RenamePointer {transaction_id, PathFromUtf8(target)};

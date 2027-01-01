@@ -980,11 +980,11 @@ static std::string RenameSourceDetachRandomHex() {
 
 // Atomically move an interrupted source name to a fresh unguessable private temp name in the
 // same directory, so a concurrent writer that replaces the source name can never redirect a
-// later removal onto its entry. The candidate is confirmed missing before the move and the
-// move never replaces an existing entry: POSIX rename() is only used for a random name that
-// lstat reported absent, and Windows uses its no-replace MoveFileEx path. A destination
-// binding sidecar is created before the move so recovery can locate and verify the destination
-// link even when it lives in another directory; the sidecar is returned for cleanup.
+// later removal onto its entry. The move uses SysFileRenameNoReplace on every platform so a
+// competing entry created at the candidate name after the absence check is never overwritten.
+// A destination binding sidecar is created before the move so recovery can locate and verify
+// the destination link even when it lives in another directory; the sidecar is returned for
+// cleanup.
 static bool DetachRenameSourceEntry(const std::filesystem::path& source_path,
                                     const std::filesystem::path& destination_path,
                                     std::filesystem::path&       detached_path,
@@ -1019,17 +1019,10 @@ static bool DetachRenameSourceEntry(const std::filesystem::path& source_path,
 			RemoveRenameTempBinding(candidate_binding, binding_identity);
 			return false;
 		}
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (!SysFileRenameNoReplace(source_path, candidate)) {
 			RemoveRenameTempBinding(candidate_binding, binding_identity);
 			return false;
 		}
-#else
-		if (::rename(source_path.c_str(), candidate.c_str()) != 0) {
-			RemoveRenameTempBinding(candidate_binding, binding_identity);
-			return false;
-		}
-#endif
 		detached_path    = candidate;
 		binding_path     = candidate_binding;
 		return true;
@@ -1444,6 +1437,12 @@ static void ReconcileRenameRecoveryFileInternal(
 	}
 	const auto record = ParseRenameRecoveryMetadata(contents);
 	if (!record) {
+		if (contents.starts_with(Common::kRenameBackupMagic) ||
+		    contents.starts_with(Common::kRenamePointerMagic)) {
+			// A record carrying a recovery header that fails to parse (including invalid
+			// UTF-8 paths) is still unresolved evidence and must block mutations.
+			unresolved.push_back({meta_path, {}, {}});
+		}
 		return;
 	}
 	const auto meta_name = Common::PathToString(meta_path.filename());
@@ -2423,6 +2422,20 @@ static bool SameHostPath(const std::filesystem::path& a, const std::filesystem::
 #endif
 }
 
+// Convert a host path to an absolute lexical path without resolving symlinks so relative
+// mount roots (including ".") and paths share one namespace for containment checks.
+static std::filesystem::path AbsoluteLexicalHostPath(const std::filesystem::path& path) {
+	if (path.empty()) {
+		return {};
+	}
+	std::error_code error;
+	auto            result = path.is_absolute() ? path : std::filesystem::absolute(path, error);
+	if (error || result.empty()) {
+		return {};
+	}
+	return result.lexically_normal();
+}
+
 // Reconcile every existing ancestor directory of path inside mount_root (from mount_root down
 // to the parent) and collect the records that remain unresolved. Callers hold
 // g_file_mutation_mutex; this helper never locks. Missing or non-directory ancestors are
@@ -2435,11 +2448,13 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupAncestorsCollectLocked(
 	if (path.empty() || mount_root.empty() || g_mount_points == nullptr) {
 		return result;
 	}
-	// Missing relative components resolve through a "./" prefix that must not defeat the
-	// lexical containment check against a relative mount root.
-	const auto root   = StripTrailingSeparators(mount_root.lexically_normal());
-	const auto parent = StripTrailingSeparators(path.parent_path().lexically_normal());
-	if (root.empty() || parent.empty() || !IsHostPathLexicallyWithin(parent, root)) {
+	const auto root   = StripTrailingSeparators(AbsoluteLexicalHostPath(mount_root));
+	const auto parent = StripTrailingSeparators(AbsoluteLexicalHostPath(path.parent_path()));
+	if (root.empty() || parent.empty()) {
+		result.scan_failed = true;
+		return result;
+	}
+	if (!IsHostPathLexicallyWithin(parent, root)) {
 		return result;
 	}
 	std::vector<std::filesystem::path> directories;
@@ -2490,8 +2505,8 @@ static void ReconcileRenameBackupAncestorsLocked(
 	if (path.empty() || mount_root.empty() || g_mount_points == nullptr) {
 		return;
 	}
-	const auto root   = StripTrailingSeparators(mount_root);
-	const auto parent = StripTrailingSeparators(path.parent_path());
+	const auto root   = StripTrailingSeparators(AbsoluteLexicalHostPath(mount_root));
+	const auto parent = StripTrailingSeparators(AbsoluteLexicalHostPath(path.parent_path()));
 	if (root.empty() || parent.empty() || !IsHostPathLexicallyWithin(parent, root)) {
 		return;
 	}

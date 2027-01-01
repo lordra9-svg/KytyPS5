@@ -665,13 +665,13 @@ static bool RemoveRenameFallbackTemp(const std::filesystem::path& temp_path,
 static bool SyncRenameFallbackDirectory(const std::filesystem::path& directory) {
 	const std::filesystem::path real_dir =
 	    directory.empty() ? std::filesystem::path(".") : directory;
-	const int fd = open(real_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd < 0) {
+	auto* dir_sync = SysFileOpenDirSync(real_dir);
+	if (dir_sync == nullptr) {
 		return false;
 	}
-	const bool synced = fsync(fd) == 0;
-	const bool closed = close(fd) == 0;
-	return synced && closed;
+	const bool synced = SysFileSyncDir(*dir_sync);
+	SysFileCloseDirSync(dir_sync);
+	return synced;
 }
 
 // Remove the destination binding sidecar only when it still identifies the regular file this
@@ -762,15 +762,18 @@ static bool WriteRenameFallbackBinding(const std::filesystem::path& binding_path
 // Fallback used when the host filesystem does not support an atomic no-replace rename
 // primitive. It still preserves the no-overwrite guarantee.
 //
-// There is no unlink-by-fd or conditional unlink on POSIX, so the source name is never
-// removed by a check-then-unlink pair. Instead the source name is atomically renamed to an
-// unguessable private recovery temp name in the same directory, then the moved entry is
-// compared with the pinned destination identity: a match removes only the verified duplicate
-// temp name, while a mismatch (the source name was replaced after linkat) restores the
-// replacement to the source name with an atomic no-replace link and leaves the original at
-// the destination. On crash the recovery scan finds the temp name: a duplicate link (the
-// destination still names the content) is retired, while a sole-link temp entry is preserved
-// and reported unresolved so it is never silently lost.
+// The destination link is created first with linkat(..., 0), then the source name is detached
+// by atomically linking it to an unguessable private recovery temp name in the same directory
+// and removing the source name only after verifying it still names the linked source entry.
+// The temp entry is compared with the pinned destination identity: a match removes only the
+// verified duplicate temp name, while a mismatch (the source name was replaced after the
+// initial linkat) restores the replacement to the source name with an atomic no-replace link
+// and leaves the original at the destination. On crash the recovery scan finds the temp name:
+// a temp created before its binding has link_count >= 2 with the same-directory source link
+// and is retired by the no-binding branch; a temp with a binding is verified against the bound
+// destination and retired; a temp left after the source unlink is a normal duplicate and is
+// retired. A sole-link temp entry is preserved and reported unresolved so it is never silently
+// lost.
 static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
                                     const std::filesystem::path& real_dst) {
 	struct stat src_info {};
@@ -874,12 +877,13 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		return true;
 	}
 	// Atomically detach the source name into an unguessable private temp name in the same
-	// directory. rename() is replace-capable, but the freshly chosen random name does not
-	// exist and cannot be guessed; never create a placeholder that could clobber an entry.
-	// A sidecar binding recording the destination path is written before the move so a crash
-	// can still find and verify the destination link even when it lives in another directory.
-	// A destination whose absolute conversion fails skips the sidecar binding without
-	// aborting the fallback; absolute destination paths behave exactly as before.
+	// directory by hard-linking it there first and then removing the source name. linkat fails
+	// with EEXIST if another writer created the candidate after the absence check and does not
+	// dereference a source symlink, so a competing entry is never overwritten. A sidecar
+	// binding recording the destination path is made durable before the source is unlinked so
+	// a crash can still find and verify the destination link even when it lives in another
+	// directory. A destination whose absolute conversion fails skips the sidecar binding
+	// without aborting the fallback; absolute destination paths behave exactly as before.
 	const auto            binding_destination = ResolveRenameFallbackBindingDestination(real_dst);
 	const bool            binding_expected    = !binding_destination.empty();
 	std::filesystem::path temp_path;
@@ -887,6 +891,17 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 	sys_file_identity_t   binding_identity {};
 	bool                  binding_created = false;
 	bool                  moved_to_temp   = false;
+	const auto            cleanup_failed_attempt = [&](const std::filesystem::path& candidate) {
+		if (binding_created) {
+			RemoveRenameFallbackBinding(binding_path, binding_identity);
+			binding_path.clear();
+			binding_identity = {};
+			binding_created  = false;
+		}
+		// Remove only our own candidate link; RemoveRenameFallbackTemp verifies it still
+		// holds src_identity so a foreign substitute is never deleted.
+		RemoveRenameFallbackTemp(candidate, src_identity);
+	};
 	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
 		const auto candidate =
 		    real_src.parent_path() /
@@ -908,28 +923,67 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 			if (errno != ENOENT) {
 				break;
 			}
+		}
+		if (linkat(AT_FDCWD, real_src.c_str(), AT_FDCWD, candidate.c_str(), 0) != 0) {
+			if (errno == EEXIST) {
+				continue;
+			}
+			break;
+		}
+		sys_file_identity_t linked_identity {};
+		if (!SysFileGetEntryIdentity(candidate, linked_identity) ||
+		    !RenameFallbackSameIdentity(linked_identity, src_identity)) {
+			// The candidate does not identify the linked source entry (or cannot be
+			// queried): remove only a candidate that still holds src_identity.
+			RemoveRenameFallbackTemp(candidate, src_identity);
+			break;
+		}
+		if (binding_expected) {
 			if (!WriteRenameFallbackBinding(candidate_binding, binding_destination,
 			                                binding_identity)) {
-				break;
-			}
-			if (!SyncRenameFallbackDirectory(real_src.parent_path())) {
-				// The binding entry must be durable before the source name is detached.
-				RemoveRenameFallbackBinding(candidate_binding, binding_identity);
+				RemoveRenameFallbackTemp(candidate, src_identity);
 				break;
 			}
 			binding_path    = candidate_binding;
 			binding_created = true;
+			if (!SyncRenameFallbackDirectory(real_src.parent_path())) {
+				// The binding entry must be durable before the source name is detached.
+				cleanup_failed_attempt(candidate);
+				break;
+			}
 		}
-		if (rename(real_src.c_str(), candidate.c_str()) == 0) {
-			temp_path     = candidate;
-			moved_to_temp = true;
+		// Detach the source name only while it still names the linked source entry. If a
+		// concurrent writer replaced or removed the source name, leave it untouched and let
+		// the classification below handle the surviving temp link.
+		sys_file_identity_t source_before {};
+		const auto          source_before_state =
+		    QueryRenameFallbackPathState(real_src, source_before);
+		if (source_before_state == RenameFallbackPathState::Unknown) {
+			cleanup_failed_attempt(candidate);
 			break;
 		}
-		// The source could not be detached to this candidate. Remove only the binding file
-		// this attempt created and keep the existing failure handling below.
-		RemoveRenameFallbackBinding(binding_path, binding_identity);
-		binding_path.clear();
-		binding_created = false;
+		if (source_before_state == RenameFallbackPathState::Present &&
+		    RenameFallbackSameIdentity(source_before, src_identity)) {
+			sys_file_t* candidate_handle =
+			    OpenRenameFallbackPinned(candidate, src_identity);
+			sys_file_identity_t candidate_now {};
+			const bool          candidate_still_ours =
+			    candidate_handle != nullptr &&
+			    SysFileGetEntryIdentity(candidate, candidate_now) &&
+			    RenameFallbackSameIdentity(candidate_now, src_identity);
+			if (candidate_handle != nullptr) {
+				SysFileClose(candidate_handle);
+			}
+			if (!candidate_still_ours || unlink(real_src.c_str()) != 0) {
+				// The candidate no longer holds our link, or the source name could not be
+				// removed. Clean up only our verified entries and leave any foreign source or
+				// candidate untouched.
+				cleanup_failed_attempt(candidate);
+				break;
+			}
+		}
+		temp_path     = candidate;
+		moved_to_temp = true;
 		break;
 	}
 	if (!moved_to_temp) {

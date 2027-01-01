@@ -583,7 +583,10 @@ void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
       return std::string();
     }
     const auto data = file.ReadWholeBuffer();
-    return std::string(data.begin(), data.end());
+    if (data.empty()) {
+      return std::string();
+    }
+    return std::string(reinterpret_cast<const char *>(data.data()), data.size());
   };
   Check(FileSystem::KernelRename("/utimesrel/source", "/utimesrel/destination") == OK &&
             !std::filesystem::exists(mount_dir / "source") &&
@@ -608,73 +611,75 @@ void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
   Check(!has_recovery_name(mount_dir) && !has_recovery_name(mount_dir / "sub"),
         "relative mount staged renames leave no recovery artifacts");
 
+  const auto create_unresolved_rolling_back_fixture =
+      [&](const std::filesystem::path &directory,
+          const std::filesystem::path &recorded_source_path) {
+        std::filesystem::create_directories(directory);
+        const auto source = directory / "source";
+        const auto destination = directory / "destination.dat";
+        const auto backup = directory / ".kyty-rename-0";
+        const auto meta = directory / ".kyty-rename-0.meta";
+        Common::File source_file;
+        Common::File backup_file;
+        Check(source_file.Create(source) && backup_file.Create(backup),
+              "create unresolved rolling-back fixture files");
+        uint32_t written = 0;
+        backup_file.Write("old", 3, &written);
+        backup_file.Close();
+        source_file.Close();
+        sys_file_identity_t source_identity {};
+        sys_file_identity_t backup_identity {};
+        const bool ready =
+            SysFileGetEntryIdentity(source, source_identity) &&
+            SysFileGetEntryIdentity(backup, backup_identity);
+        const auto recorded_source =
+            Common::ResolveRenameBindingDestination(recorded_source_path);
+        Check(ready && !recorded_source.empty() && recorded_source.is_absolute(),
+              "resolve unresolved rolling-back source path");
+        const std::string destination_name = "destination.dat";
+        const std::string source_string = Common::PathToString(recorded_source);
+        const std::string meta_contents =
+            "kyty-rename-v2\nstate=rolling_back\nsource_identity=1\nsource_device=" +
+            std::to_string(source_identity.device) + "\nsource_inode=" +
+            std::to_string(source_identity.inode) +
+            "\nbackup_identity=1\nbackup_device=" +
+            std::to_string(backup_identity.device) + "\nbackup_inode=" +
+            std::to_string(backup_identity.inode) + "\ndestination_length=" +
+            std::to_string(destination_name.size()) + "\nsource_length=" +
+            std::to_string(source_string.size()) + "\n" + destination_name +
+            source_string;
+        Common::File meta_file;
+        Check(meta_file.Create(meta), "create unresolved rolling-back fixture metadata");
+        meta_file.Write(meta_contents.data(),
+                        static_cast<uint32_t>(meta_contents.size()), &written);
+        meta_file.Close();
+        {
+          Common::File foreign;
+          uint32_t foreign_written = 0;
+          const bool foreign_created = foreign.Create(directory / "foreign.staging");
+          if (foreign_created) {
+            foreign.Write("xy", 2, &foreign_written);
+          }
+          Check(foreign_created && foreign_written == 2,
+                "create foreign destination entry for unresolved rolling-back fixture");
+          foreign.Close();
+        }
+        sys_file_identity_t foreign_identity {};
+        Check(SysFileGetEntryIdentity(directory / "foreign.staging", foreign_identity),
+              "read foreign destination identity for unresolved rolling-back fixture");
+        std::filesystem::remove(source);
+        std::error_code rename_error;
+        std::filesystem::rename(directory / "foreign.staging", destination, rename_error);
+        Check(!rename_error,
+              "move foreign destination entry into place for unresolved rolling-back fixture");
+      };
+
   const auto unresolved_dir = mount_dir / "unresolved";
-  std::filesystem::create_directories(unresolved_dir);
   const auto unresolved_source = unresolved_dir / "source";
-  const auto unresolved_destination = unresolved_dir / "destination.dat";
   const auto unresolved_backup = unresolved_dir / ".kyty-rename-0";
   const auto unresolved_meta = unresolved_dir / ".kyty-rename-0.meta";
-  Common::File unresolved_source_file;
-  Common::File unresolved_backup_file;
-  Check(unresolved_source_file.Create(unresolved_source) &&
-            unresolved_backup_file.Create(unresolved_backup),
-        "create unresolved rolling-back relative mount fixtures");
-  uint32_t unresolved_written = 0;
-  unresolved_backup_file.Write("old", 3, &unresolved_written);
-  unresolved_backup_file.Close();
-  unresolved_source_file.Close();
-  sys_file_identity_t unresolved_source_identity {};
-  sys_file_identity_t unresolved_backup_identity {};
-  const bool unresolved_ready =
-      SysFileGetEntryIdentity(unresolved_source, unresolved_source_identity) &&
-      SysFileGetEntryIdentity(unresolved_backup, unresolved_backup_identity);
-  const auto unresolved_recorded_source = Common::ResolveRenameBindingDestination(
-      std::filesystem::path("relmount") / "unresolved" / "source");
-  Check(unresolved_ready && !unresolved_recorded_source.empty() &&
-            unresolved_recorded_source.is_absolute(),
-        "resolve unresolved relative mount source path");
-  const std::string unresolved_destination_name = "destination.dat";
-  const std::string unresolved_source_string =
-      Common::PathToString(unresolved_recorded_source);
-  const std::string unresolved_meta_contents =
-      "kyty-rename-v2\nstate=rolling_back\nsource_identity=1\nsource_device=" +
-      std::to_string(unresolved_source_identity.device) + "\nsource_inode=" +
-      std::to_string(unresolved_source_identity.inode) +
-      "\nbackup_identity=1\nbackup_device=" +
-      std::to_string(unresolved_backup_identity.device) + "\nbackup_inode=" +
-      std::to_string(unresolved_backup_identity.inode) + "\ndestination_length=" +
-      std::to_string(unresolved_destination_name.size()) + "\nsource_length=" +
-      std::to_string(unresolved_source_string.size()) + "\n" +
-      unresolved_destination_name + unresolved_source_string;
-  Common::File unresolved_meta_file;
-  Check(unresolved_meta_file.Create(unresolved_meta),
-        "create unresolved rolling-back relative mount metadata");
-  unresolved_meta_file.Write(unresolved_meta_contents.data(),
-                             static_cast<uint32_t>(unresolved_meta_contents.size()),
-                             &unresolved_written);
-  unresolved_meta_file.Close();
-  {
-    Common::File unresolved_foreign;
-    uint32_t foreign_written = 0;
-    const bool foreign_created =
-        unresolved_foreign.Create(unresolved_dir / "foreign.staging");
-    if (foreign_created) {
-      unresolved_foreign.Write("xy", 2, &foreign_written);
-    }
-    Check(foreign_created && foreign_written == 2,
-          "create foreign destination entry for unresolved rolling-back fixture");
-    unresolved_foreign.Close();
-  }
-  sys_file_identity_t unresolved_foreign_identity {};
-  Check(SysFileGetEntryIdentity(unresolved_dir / "foreign.staging",
-                                unresolved_foreign_identity),
-        "read foreign destination identity for unresolved rolling-back fixture");
-  std::filesystem::remove(unresolved_source);
-  std::error_code unresolved_rename_error;
-  std::filesystem::rename(unresolved_dir / "foreign.staging", unresolved_destination,
-                          unresolved_rename_error);
-  Check(!unresolved_rename_error,
-        "move foreign destination entry into place for unresolved rolling-back fixture");
+  create_unresolved_rolling_back_fixture(
+      unresolved_dir, std::filesystem::path("relmount") / "unresolved" / "source");
   const int unresolved_source_fd =
       FileSystem::KernelOpen("/utimesrel/unresolved/source", 0x202, 0666);
   Check(unresolved_source_fd == Libs::LibKernel::KERNEL_ERROR_EIO &&
@@ -696,6 +701,33 @@ void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
         "unrelated entries stay mutable beside an unresolved rolling-back relative mount "
         "record");
   std::filesystem::remove_all(unresolved_dir);
+
+  const auto dot_unresolved_dir = parent / "utimes-dot-unresolved";
+  const auto dot_unresolved_source = dot_unresolved_dir / "source";
+  const auto dot_unresolved_backup = dot_unresolved_dir / ".kyty-rename-0";
+  const auto dot_unresolved_meta = dot_unresolved_dir / ".kyty-rename-0.meta";
+  FileSystem::Mount(".", "/utimesdot");
+  create_unresolved_rolling_back_fixture(
+      dot_unresolved_dir, std::filesystem::path("utimes-dot-unresolved") / "source");
+  const int dot_source_fd =
+      FileSystem::KernelOpen("/utimesdot/utimes-dot-unresolved/source", 0x202, 0666);
+  Check(dot_source_fd == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(dot_unresolved_source),
+        "an absolute rolling-back source blocks mutations through a dot mount");
+  const int dot_child_fd = FileSystem::KernelOpen(
+      "/utimesdot/utimes-dot-unresolved/source/child", 0x202, 0666);
+  Check(dot_child_fd == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(dot_unresolved_dir / "source" / "child"),
+        "an absolute rolling-back source blocks descendant creation through a dot mount");
+  const int dot_sibling_fd = FileSystem::KernelOpen(
+      "/utimesdot/utimes-dot-unresolved/unrelated.dat", 0x202, 0666);
+  Check(dot_sibling_fd >= 3 && FileSystem::KernelClose(dot_sibling_fd) == OK &&
+            std::filesystem::is_regular_file(dot_unresolved_dir / "unrelated.dat") &&
+            std::filesystem::is_regular_file(dot_unresolved_backup) &&
+            std::filesystem::exists(dot_unresolved_meta),
+        "unrelated entries stay mutable beside an unresolved rolling-back dot mount record");
+  FileSystem::Umount("/utimesdot");
+  std::filesystem::remove_all(dot_unresolved_dir);
 
   const auto replay_source = replay_dir / "source";
   const auto replay_destination = replay_dir / "destination.dat";
@@ -1598,6 +1630,51 @@ void TestUtimes() {
         "later rename reconciles an interrupted destination backup without deleting legacy temps");
   std::filesystem::remove_all(recovery_dir);
 
+  const auto malformed_utf8_meta_dir = mount_root / "utimes-malformed-utf8-meta";
+  std::filesystem::create_directories(malformed_utf8_meta_dir);
+  const auto malformed_utf8_meta = malformed_utf8_meta_dir / ".kyty-rename-0.meta";
+  {
+    const std::string destination = std::string("d") + static_cast<char>(0xFF);
+    const std::string source = std::string("s") + static_cast<char>(0xFF);
+    const std::string contents =
+        std::string(Common::kRenameBackupMagic) + "state=staged\ndestination_length=" +
+        std::to_string(destination.size()) + "\nsource_length=" +
+        std::to_string(source.size()) + "\n" + destination + source;
+    Common::File meta_file;
+    Check(meta_file.Create(malformed_utf8_meta),
+          "create malformed UTF-8 recovery metadata fixture");
+    uint32_t written = 0;
+    meta_file.Write(contents.data(), static_cast<uint32_t>(contents.size()), &written);
+    meta_file.Close();
+  }
+  Check(FileSystem::KernelOpen("/savedata0/utimes-malformed-utf8-meta/created.dat", 0x202,
+                               0666) == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(malformed_utf8_meta_dir / "created.dat") &&
+            std::filesystem::is_regular_file(malformed_utf8_meta),
+        "malformed UTF-8 recovery metadata blocks mutation and is preserved");
+  std::filesystem::remove_all(malformed_utf8_meta_dir);
+
+  const auto malformed_utf8_pointer_dir = mount_root / "utimes-malformed-utf8-pointer";
+  std::filesystem::create_directories(malformed_utf8_pointer_dir);
+  const auto malformed_utf8_pointer =
+      malformed_utf8_pointer_dir / ".kyty-rename-src-0.meta";
+  {
+    const std::string contents =
+        std::string(Common::kRenamePointerMagic) + "1\n/tmp/" + static_cast<char>(0xFF);
+    Common::File pointer_file;
+    Check(pointer_file.Create(malformed_utf8_pointer),
+          "create malformed UTF-8 recovery pointer fixture");
+    uint32_t written = 0;
+    pointer_file.Write(contents.data(), static_cast<uint32_t>(contents.size()), &written);
+    pointer_file.Close();
+  }
+  Check(FileSystem::KernelOpen("/savedata0/utimes-malformed-utf8-pointer/created.dat", 0x202,
+                               0666) == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(malformed_utf8_pointer_dir / "created.dat") &&
+            std::filesystem::is_regular_file(malformed_utf8_pointer),
+        "malformed UTF-8 recovery pointer blocks mutation and is preserved");
+  std::filesystem::remove_all(malformed_utf8_pointer_dir);
+
   const auto create_interrupted_rename_fixture =
       [&](const std::filesystem::path& directory, const std::string& destination_name,
           const std::string& state = "staged",
@@ -1769,6 +1846,38 @@ void TestUtimes() {
                 "/" + std::string(Common::kRenameNoReplaceTempBindingMaxSize, 'a')),
         "optional metadata directory identity parses as a complete group and legacy records "
         "remain valid");
+  const auto parse_invalid_utf8_metadata = [](const std::string& destination,
+                                               const std::string& source,
+                                               const std::string& claim) {
+    std::string metadata = "kyty-rename-v2\nstate=staged\n";
+    if (!claim.empty()) {
+      metadata += "backup_claim=" + claim + "\n";
+    }
+    metadata += "destination_length=" + std::to_string(destination.size()) +
+                "\nsource_length=" + std::to_string(source.size()) + "\n" +
+                destination + source;
+    return Common::ParseRenameRecoveryMetadata(metadata);
+  };
+  const std::string invalid_utf8_destination =
+      std::string("d") + static_cast<char>(0xFF);
+  const std::string invalid_utf8_source = std::string("s") + static_cast<char>(0xFF);
+  const std::string invalid_utf8_claim =
+      std::string(".kyty-rename-0.meta.tmp-") + static_cast<char>(0xFF);
+  const std::string invalid_utf8_binding =
+      std::string("/tmp/") + static_cast<char>(0xFF);
+  const std::string invalid_utf8_pointer =
+      std::string(Common::kRenamePointerMagic) + "1\n/tmp/" + static_cast<char>(0xFF);
+  const std::string overlong_utf8 = std::string("/tmp/") + static_cast<char>(0xC0) +
+                                    static_cast<char>(0xAF);
+  Check(!parse_invalid_utf8_metadata(invalid_utf8_destination, "s", "") &&
+            !parse_invalid_utf8_metadata("d", invalid_utf8_source, "") &&
+            !parse_invalid_utf8_metadata("d", "s", invalid_utf8_claim) &&
+            !Common::ParseRenamePointer(invalid_utf8_pointer) &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(invalid_utf8_binding) &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(overlong_utf8) &&
+            Common::ParseRenamePointer(
+                std::string(Common::kRenamePointerMagic) + "1\n/tmp/valid.meta"),
+        "recovery parsing rejects invalid UTF-8 before converting paths to filesystem paths");
   {
     std::error_code relative_ec;
     const auto      relative_cwd = std::filesystem::current_path(relative_ec);
