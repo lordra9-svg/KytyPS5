@@ -2155,7 +2155,7 @@ void TestUtimes() {
   const auto binding_orphan_rmdir_dir = mount_root / "utimes-binding-orphan-rmdir";
   std::filesystem::create_directories(binding_orphan_rmdir_dir / "child");
   const auto binding_orphan_rmdir =
-      binding_orphan_rmdir_dir /
+      binding_orphan_rmdir_dir / "child" /
       ".kyty-rename-noreplace-3132333435363738393a3b3c3d3e3f40.meta.tmp-fallback.dest";
   const auto binding_orphan_rmdir_bound = binding_orphan_rmdir_dir / "bound.dat";
   Common::File binding_orphan_rmdir_file;
@@ -2171,7 +2171,11 @@ void TestUtimes() {
                                   static_cast<uint32_t>(binding_orphan_rmdir_contents.size()),
                                   &binding_orphan_rmdir_written);
   binding_orphan_rmdir_file.Close();
-  Check(FileSystem::KernelRmdir("/savedata0/utimes-binding-orphan-rmdir/child") == OK &&
+  Check(std::filesystem::is_regular_file(binding_orphan_rmdir_dir / "child" /
+                                             ".kyty-rename-noreplace-"
+                                             "3132333435363738393a3b3c3d3e3f40.meta.tmp-fallback"
+                                             ".dest") &&
+            FileSystem::KernelRmdir("/savedata0/utimes-binding-orphan-rmdir/child") == OK &&
             !std::filesystem::exists(binding_orphan_rmdir_dir / "child") &&
             !std::filesystem::exists(binding_orphan_rmdir) &&
             std::filesystem::is_regular_file(binding_orphan_rmdir_bound),
@@ -2208,6 +2212,116 @@ void TestUtimes() {
         "a foreign orphan binding with invalid contents is preserved and does not block "
         "mutation");
   std::filesystem::remove_all(binding_foreign_dir);
+
+  // A stale binding to a different destination does not block replay when the temp's other
+  // hard link is a restored source name in the same directory: the duplicate temp and its
+  // binding are retired while the restored source and the bound destination are preserved.
+  {
+    const auto stale_same_dir = mount_root / "utimes-binding-stale-same-dir";
+    const auto stale_bound_dir = mount_root / "utimes-binding-stale-bound";
+    std::filesystem::create_directories(stale_same_dir);
+    std::filesystem::create_directories(stale_bound_dir);
+    const auto stale_temp =
+        stale_same_dir /
+        ".kyty-rename-noreplace-5152535455565758595a5b5c5d5e5f60.meta.tmp-fallback";
+    const auto stale_binding =
+        Common::PathFromUtf8(Common::PathToString(stale_temp) + ".dest");
+    const auto stale_source = stale_same_dir / "source";
+    const auto stale_bound = stale_bound_dir / "destination.dat";
+    Common::File stale_file;
+    Common::File stale_bound_file;
+    Check(stale_file.Create(stale_temp) && stale_bound_file.Create(stale_bound),
+          "create stale-binding same-directory replay fixtures");
+    uint32_t stale_written = 0;
+    stale_file.Write("restored", 8, &stale_written);
+    stale_file.Close();
+    stale_bound_file.Write("other", 5, &stale_written);
+    stale_bound_file.Close();
+    std::error_code stale_link_error;
+    std::filesystem::create_hard_link(stale_temp, stale_source, stale_link_error);
+    const std::string stale_contents = Common::PathToString(stale_bound);
+    Common::File stale_binding_file;
+    Check(stale_binding_file.Create(stale_binding),
+          "create stale-binding sidecar fixture");
+    stale_binding_file.Write(stale_contents.data(),
+                             static_cast<uint32_t>(stale_contents.size()),
+                             &stale_written);
+    stale_binding_file.Close();
+    sys_file_identity_t stale_temp_identity {};
+    sys_file_identity_t stale_bound_identity {};
+    const bool stale_ready =
+        !stale_link_error &&
+        SysFileGetEntryIdentity(stale_temp, stale_temp_identity) &&
+        SysFileGetEntryIdentity(stale_bound, stale_bound_identity);
+    const int stale_fd = FileSystem::KernelOpen(
+        "/savedata0/utimes-binding-stale-same-dir/created.dat", 0x202, 0666);
+    sys_file_identity_t stale_source_after {};
+    sys_file_identity_t stale_bound_after {};
+    Check(stale_ready && stale_fd >= 3 && FileSystem::KernelClose(stale_fd) == OK &&
+              !std::filesystem::exists(stale_temp) &&
+              !std::filesystem::exists(stale_binding) &&
+              std::filesystem::is_regular_file(stale_source) &&
+              std::filesystem::file_size(stale_source) == 8 &&
+              SysFileGetEntryIdentity(stale_source, stale_source_after) &&
+              stale_source_after.device == stale_temp_identity.device &&
+              stale_source_after.inode == stale_temp_identity.inode &&
+              std::filesystem::is_regular_file(stale_bound) &&
+              std::filesystem::file_size(stale_bound) == 5 &&
+              SysFileGetEntryIdentity(stale_bound, stale_bound_after) &&
+              stale_bound_after.device == stale_bound_identity.device &&
+              stale_bound_after.inode == stale_bound_identity.inode &&
+              std::filesystem::is_regular_file(stale_same_dir / "created.dat") &&
+              has_rename_recovery_artifact(stale_same_dir) == false,
+          "replay retires a temp with a stale binding when its restored source shares the "
+          "same directory, preserving source and destination");
+    std::filesystem::remove_all(stale_same_dir);
+    std::filesystem::remove_all(stale_bound_dir);
+  }
+
+  // An orphan binding whose bound destination lies outside any writable mount is preserved
+  // without reporting an unresolved record, so unrelated source-directory mutations proceed.
+  {
+    const auto orphan_unauth_dir = mount_root / "utimes-binding-orphan-unauth";
+    std::filesystem::create_directories(orphan_unauth_dir);
+    const auto orphan_unauth_binding =
+        orphan_unauth_dir /
+        ".kyty-rename-noreplace-6162636465666768696a6b6c6d6e6f70.meta.tmp-fallback.dest";
+    const auto orphan_unauth_outside =
+        mount_root.parent_path() / "utimes-binding-orphan-unauth-outside.dat";
+    {
+      Common::File outside_file;
+      Check(outside_file.Create(orphan_unauth_outside),
+            "create orphan unauthorized-binding outside fixture");
+      outside_file.Close();
+    }
+    const std::string orphan_unauth_contents =
+        Common::PathToString(orphan_unauth_outside);
+    Common::File orphan_unauth_file;
+    Check(orphan_unauth_file.Create(orphan_unauth_binding),
+          "create orphan unauthorized binding fixture");
+    uint32_t orphan_unauth_written = 0;
+    orphan_unauth_file.Write(orphan_unauth_contents.data(),
+                             static_cast<uint32_t>(orphan_unauth_contents.size()),
+                             &orphan_unauth_written);
+    orphan_unauth_file.Close();
+    {
+      Common::File unrelated;
+      Check(unrelated.Create(orphan_unauth_dir / "unrelated.dat"),
+            "create orphan unauthorized binding mutation target");
+      unrelated.Close();
+    }
+    Check(FileSystem::KernelRename("/savedata0/utimes-binding-orphan-unauth/unrelated.dat",
+                                   "/savedata0/utimes-binding-orphan-unauth/renamed.dat") ==
+              OK &&
+              std::filesystem::is_regular_file(orphan_unauth_dir / "renamed.dat") &&
+              !std::filesystem::exists(orphan_unauth_dir / "unrelated.dat") &&
+              std::filesystem::is_regular_file(orphan_unauth_binding) &&
+              std::filesystem::is_regular_file(orphan_unauth_outside),
+          "an orphan binding to an unauthorized destination is preserved without blocking "
+          "unrelated mutations");
+    std::filesystem::remove_all(orphan_unauth_dir);
+    std::filesystem::remove(orphan_unauth_outside);
+  }
 
   const auto stale_device_recovery_dir = mount_root / "utimes-stale-device-recovery";
   Check(create_interrupted_rename_fixture(stale_device_recovery_dir,
@@ -3285,9 +3399,10 @@ void TestUtimes() {
         "source path");
   // The sibling path must not traverse the vacant source component: ".." after a missing
   // component is ENOENT by POSIX resolution rules, independent of the recovery record.
-  Check(FileSystem::KernelOpen(
-            "/savedata0/utimes-rolling-back-vacant-source/unrelated.dat", 0x202,
-            0666) != Libs::LibKernel::KERNEL_ERROR_EIO &&
+  const int rolling_back_vacant_sibling_fd = FileSystem::KernelOpen(
+      "/savedata0/utimes-rolling-back-vacant-source/unrelated.dat", 0x202, 0666);
+  Check(rolling_back_vacant_sibling_fd >= 3 &&
+            FileSystem::KernelClose(rolling_back_vacant_sibling_fd) == OK &&
             std::filesystem::is_regular_file(
                 rolling_back_vacant_source_dir / "unrelated.dat"),
         "entries beside the unresolved source path stay mutable");

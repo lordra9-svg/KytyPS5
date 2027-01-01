@@ -2037,6 +2037,10 @@ static bool RenameRecoveryHasSameDirectoryLink(const std::filesystem::path& dire
 	return false;
 }
 
+static bool RetireRenameNoReplaceTempWithStaleBinding(
+    const std::filesystem::path& path, const std::filesystem::path& binding_path,
+    const sys_file_identity_t& binding_identity);
+
 // Reconcile a private temp entry left by the link-then-rename no-replace fallback. A crash can
 // leave the entry the fallback detached from the source name. When the entry still has another
 // hard link (typically the destination names the same contents) the hidden duplicate can be
@@ -2095,7 +2099,13 @@ static void ReconcileRenameNoReplaceTempEntry(
 		    !SysFileGetEntryIdentity(bound, bound_identity) ||
 		    !SameRenameIdentity(bound_identity, identity, false)) {
 			// The bound destination is missing, cannot be read, or no longer identifies the
-			// temp entry: preserve the temp and binding instead of retiring them.
+			// temp entry. A restored replacement can still be reachable at a same-directory
+			// source name with this stale binding; retire the duplicate only under that proof.
+			if (RetireRenameNoReplaceTempWithStaleBinding(path, binding_path,
+			                                              binding_identity)) {
+				return;
+			}
+			// Otherwise preserve the temp and binding instead of retiring them.
 			unresolved.push_back({path, {}, {}});
 			return;
 		}
@@ -2167,14 +2177,53 @@ static void ReconcileRenameNoReplaceTempEntry(
 	}
 }
 
+// Retire a no-replace fallback temp whose valid binding is stale (the bound destination no
+// longer names the temp or is missing) when the temp's other hard link is the restored source
+// name in the same directory. A crash between restoring the replacement at the source name and
+// rewriting the binding leaves exactly this shape. Any failure or unconfirmed same-directory
+// link preserves the temp and binding. Caller holds the mutation lock and has already
+// verified the binding is readable and valid.
+static bool RetireRenameNoReplaceTempWithStaleBinding(
+    const std::filesystem::path& path, const std::filesystem::path& binding_path,
+    const sys_file_identity_t& binding_identity) {
+	uint64_t            link_count   = 0;
+	bool                is_directory = false;
+	sys_file_identity_t identity {};
+	if (!RenameRecoveryEntryLinkCount(path, link_count, is_directory) || is_directory ||
+	    link_count < 2 || !SysFileGetEntryIdentity(path, identity)) {
+		return false;
+	}
+	PinnedRenameEntry pinned;
+	if (!OpenPinnedRenameEntry(path, identity, pinned)) {
+		return false;
+	}
+	uint64_t verified_link_count = 0;
+	bool     verified_directory  = false;
+	if (!RenameRecoveryEntryLinkCount(path, verified_link_count, verified_directory) ||
+	    verified_directory || verified_link_count < 2 ||
+	    !RenameRecoveryHasSameDirectoryLink(path.parent_path(), path, identity)) {
+		return false;
+	}
+	PinnedRenameEntry binding_pinned;
+	if (!OpenPinnedRenameEntry(binding_path, binding_identity, binding_pinned) ||
+	    !SyncRenameDirectory(path.parent_path()) ||
+	    !RemovePinnedOwnedEntry(path, identity, pinned) ||
+	    !RemovePinnedOwnedEntry(binding_path, binding_identity, binding_pinned) ||
+	    !SyncRenameDirectory(path.parent_path())) {
+		return false;
+	}
+	return true;
+}
+
 // Reconcile a destination binding sidecar whose private temp name is already gone (a crash
 // between removing the temp and removing its binding, or a failed binding removal). The temp
 // cannot be used to verify the binding's identity any more, so the conservative rule is:
 // remove the binding only when it is a regular, bounded, stable non-symlink file whose contents
 // are a valid normalized absolute destination, that destination's parent is on an authorized
-// writable mount, and the destination state can be queried (present or absent). Otherwise a
-// readable valid binding is preserved and reported unresolved so the directory stays blocked;
-// a file with invalid or foreign contents is not authenticated as ours and is left untouched
+// writable mount, and the destination state can be queried (present or absent). A valid binding
+// whose destination is unusable or outside an authorized mount, or whose state is unknown, is
+// preserved without blocking unrelated mutations (the temp is gone, so no content is at risk).
+// A file with invalid or foreign contents is not authenticated as ours and is left untouched
 // (like any other unauthenticated hidden temp name), and Denied directories are never modified.
 static void ReconcileRenameNoReplaceTempBindingEntry(
     const std::filesystem::path& path, RecoveryPathAuthorization authorization,
@@ -2197,6 +2246,11 @@ static void ReconcileRenameNoReplaceTempBindingEntry(
 	    g_mount_points->IsRecoveryPathWritable(bound_parent) !=
 	        RecoveryPathAuthorization::Allowed ||
 	    QueryPathEntry(bound) == PathEntryState::Unknown) {
+		return;
+	}
+	// Make any earlier unsynced temp unlink durable before its binding is removed, so a crash
+	// cannot leave neither the temp nor the binding. A failed sync keeps the binding.
+	if (!SyncRenameDirectory(path.parent_path())) {
 		unresolved.push_back({path, {}, {}});
 		return;
 	}
@@ -2205,6 +2259,47 @@ static void ReconcileRenameNoReplaceTempBindingEntry(
 	    !RemovePinnedOwnedEntry(path, binding_identity, pinned) ||
 	    !SyncRenameDirectory(path.parent_path())) {
 		unresolved.push_back({path, {}, {}});
+	}
+}
+
+// Retire only retained no-replace fallback artifacts (private temp names and orphan bindings
+// whose temp is confirmed absent) in directory. Unlike a full recovery scan this never
+// replays recovery metadata or pointer records, so a caller that still owns its rename
+// transaction record can finish durable cleanup of a retained fallback temp without replaying
+// its own record. Failures are left for the next scan and never become a mutation blocker;
+// an unauthorized directory or a failed enumeration is skipped quietly.
+static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::path& directory) {
+	if (g_mount_points == nullptr || directory.empty()) {
+		return;
+	}
+	const auto authorization = g_mount_points->IsRecoveryPathWritable(directory);
+	if (authorization != RecoveryPathAuthorization::Allowed) {
+		return;
+	}
+	std::error_code                iterator_error;
+	std::filesystem::directory_iterator iterator(directory, iterator_error);
+	if (iterator_error) {
+		return;
+	}
+	std::vector<UnresolvedRenameRecovery> ignored;
+	for (; iterator != std::filesystem::directory_iterator();
+	     iterator.increment(iterator_error)) {
+		if (iterator_error) {
+			break;
+		}
+		const auto name = Common::PathToString(iterator->path().filename());
+		if (IsRenameNoReplaceTempName(name)) {
+			ReconcileRenameNoReplaceTempEntry(iterator->path(), authorization, ignored);
+			continue;
+		}
+		if (Common::IsRenameNoReplaceTempBindingName(name)) {
+			const auto temp_name =
+			    name.substr(0, name.size() - Common::kRenameNoReplaceTempBindingSuffix.size());
+			if (QueryPathEntry(directory / temp_name) == PathEntryState::Absent) {
+				ReconcileRenameNoReplaceTempBindingEntry(iterator->path(), authorization,
+				                                         ignored);
+			}
+		}
 	}
 }
 
@@ -4942,6 +5037,15 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		if (to_synced && !from_synced) {
 			from_synced = SysFileSyncDir(*dir_sync.from);
 		}
+	}
+	if (from_synced && to_synced) {
+		// The rename is durable and the caller still owns any recovery record of this
+		// transaction. A link-fallback move can have retained its duplicate temp (and binding)
+		// when a directory sync failed mid-move even though it reported success; finish that
+		// targeted cleanup now so a completed rename does not leave the sole duplicate temp
+		// behind. Only fallback artifacts are reconciled: a full scan could replay this
+		// transaction's own cross-directory pointer before the Committed/cleanup steps below.
+		ReconcileRenameNoReplaceFallbackArtifacts(real_from.parent_path());
 	}
 	if (!from_synced || !to_synced) {
 		LOGF("\tKernelRename: failed to sync renamed directories\n");

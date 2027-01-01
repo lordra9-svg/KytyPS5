@@ -1003,18 +1003,57 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 	    RenameFallbackSameIdentity(source_check, temp_identity);
 	if (temp_still_matches &&
 	    linkat(AT_FDCWD, temp_path.c_str(), AT_FDCWD, real_src.c_str(), 0) == 0) {
-		// The replacement is reachable at the source name again; the destination link is
-		// what the temp was detached from, so make the destination parent durable before
-		// retiring the private temp duplicate. On sync failure preserve the temp and binding
-		// for recovery.
-		if (SyncRenameFallbackDirectory(real_dst.parent_path()) &&
-		    RemoveRenameFallbackTemp(temp_path, temp_identity)) {
-			if (binding_created) {
-				RemoveRenameFallbackBinding(binding_path, binding_identity);
+		// The replacement is reachable at the source name again. Its other hard link is now
+		// the restored source name in the temp's own directory, not the destination, so the
+		// binding must be re-pointed at the restored source before the duplicate temp can be
+		// retired; otherwise a surviving temp would still name the destination inode and
+		// replay could not resolve it. Remove the stale binding (verified by identity) and
+		// create the new one exclusively so the contents are never a partial overwrite.
+		bool binding_ready = true;
+		if (binding_created) {
+			RemoveRenameFallbackBinding(binding_path, binding_identity);
+			binding_created  = false;
+			binding_identity = {};
+			struct stat stale_binding {};
+			const bool  stale_gone = lstat(binding_path.c_str(), &stale_binding) != 0 &&
+			                         errno == ENOENT;
+			binding_ready =
+			    stale_gone && WriteRenameFallbackBinding(binding_path, real_src,
+			                                             binding_identity);
+			if (binding_ready) {
+				binding_created = true;
+			} else {
+				// Preserve the temp with no binding (or with the unremoved stale binding,
+				// which replay resolves through the confirmed same-directory link) instead
+				// of acting on an unverified sidecar name.
+				binding_path.clear();
+				binding_identity = {};
 			}
-		} else {
+		}
+		if (!binding_ready) {
 			printf("rename fallback: left replacement temp %s for recovery\n",
 			       temp_path.string().c_str());
+		} else {
+			// Make the restored source durable before retiring the private temp duplicate,
+			// and confirm the source name still identifies the replacement first. The temp
+			// and the restored source live in the same directory, so one sync covers both.
+			const bool restored_source_intact =
+			    SysFileGetEntryIdentity(real_src, source_check) &&
+			    RenameFallbackSameIdentity(source_check, temp_identity);
+			if (!restored_source_intact ||
+			    !SyncRenameFallbackDirectory(real_src.parent_path())) {
+				printf("rename fallback: left replacement temp %s for recovery\n",
+				       temp_path.string().c_str());
+			} else if (!RemoveRenameFallbackTemp(temp_path, temp_identity)) {
+				printf("rename fallback: left replacement temp %s for recovery\n",
+				       temp_path.string().c_str());
+			} else {
+				if (binding_created) {
+					RemoveRenameFallbackBinding(binding_path, binding_identity);
+				}
+				// Make the temp and binding removals durable.
+				SyncRenameFallbackDirectory(real_src.parent_path());
+			}
 		}
 	} else {
 		// The source name was recreated concurrently or the replacement cannot be linked back
