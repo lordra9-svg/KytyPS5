@@ -1014,6 +1014,11 @@ static bool DetachRenameSourceEntry(const std::filesystem::path& source_path,
 			// The binding could not be written; do not move the source without it.
 			return false;
 		}
+		if (binding_expected && !SyncRenameDirectory(directory)) {
+			// The binding entry must be durable before the source name moves.
+			RemoveRenameTempBinding(candidate_binding, binding_identity);
+			return false;
+		}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (!SysFileRenameNoReplace(source_path, candidate)) {
 			RemoveRenameTempBinding(candidate_binding, binding_identity);
@@ -1031,6 +1036,8 @@ static bool DetachRenameSourceEntry(const std::filesystem::path& source_path,
 	}
 	return false;
 }
+
+static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::path& directory);
 
 // Move a backup entry to a fresh hidden name in the same directory without replacing any
 // existing entry, then verify that the moved entry still owns the recorded backup identity.
@@ -1069,6 +1076,11 @@ static RenameBackupClaimResult ClaimRenameBackup(const std::filesystem::path& ba
 			     Common::PathToString(backup_path).c_str());
 			return RenameBackupClaimResult::Failed;
 		}
+		// A link-fallback claim move can retain a private temp (and its binding to the claim)
+		// even though it reported success; retire it now while the claim still names its
+		// other link, so deleting the claim later cannot leave an unresolved sole-link temp.
+		// The helper never touches recovery metadata or pointers.
+		ReconcileRenameNoReplaceFallbackArtifacts(directory);
 		claimed_path = candidate;
 		break;
 	}
@@ -1587,9 +1599,12 @@ static void ReconcileRenameRecoveryFileInternal(
 	const auto isolate_backup = [&](std::filesystem::path& claimed_path,
 	                                PinnedRenameEntry& pinned) {
 		if (effective_backup_path != backup_path) {
-			// The backup is already isolated at the recorded claim name; pin a no-follow
-			// handle and verify it still owns the recorded identity without moving it or
-			// rewriting the claim location.
+			// The backup is already isolated at the recorded claim name. Retire any retained
+			// fallback temp whose binding still points at the claim while the claim exists so
+			// removing the claim later cannot leave a sole-link temp with an absent binding.
+			ReconcileRenameNoReplaceFallbackArtifacts(directory);
+			// Pin a no-follow handle and verify it still owns the recorded identity without
+			// moving it or rewriting the claim location.
 			if (!OpenPinnedRenameEntry(effective_backup_path, effective_backup_identity,
 			                           pinned)) {
 				return RenameBackupClaimResult::Mismatch;
@@ -1744,8 +1759,15 @@ static void ReconcileRenameRecoveryFileInternal(
 		    source_entry_identity.inode == effective_source_identity.inode;
 		if (source_holds_recorded_identity) {
 			// A no-replace rollback move on the link fallback can stop after linking the
-			// destination name while source_path still holds the source inode. Remove only the
-			// verified duplicate destination link, then restore the old destination backup.
+			// destination name while source_path still holds the source inode. The source name
+			// may come from an unsynced link; make it durable before removing the duplicate
+			// destination link so a crash cannot leave the inode with no durable name. Remove
+			// only the verified duplicate destination link, then restore the old destination
+			// backup.
+			if (!SyncRenameDirectory(source_directory)) {
+				report_unresolved();
+				return;
+			}
 			std::filesystem::path claimed_backup;
 			PinnedRenameEntry     pinned_backup;
 			if (isolate_backup(claimed_backup, pinned_backup) !=
@@ -5183,10 +5205,19 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			};
 			if (RetireOwnedBackup(backup, destination_identity, isolate_backup,
 			                      /*allow_unstable_identity=*/true)) {
-				std::error_code remove_error;
-				std::filesystem::remove(backup_meta, remove_error);
-				if (pointer_created) {
-					std::filesystem::remove(backup_pointer, remove_error);
+				// Make the claim removal durable before deleting the recovery record so a
+				// retained record never refers to an absent claim and a removed record never
+				// leaves an unreclaimable hidden claim behind.
+				if (!SysFileSyncDir(*dir_sync.to)) {
+					LOGF("\tKernelRename: retaining recovery record after claim sync "
+					     "failure\n");
+				} else {
+					ReconcileRenameNoReplaceFallbackArtifacts(real_to.parent_path());
+					std::error_code remove_error;
+					std::filesystem::remove(backup_meta, remove_error);
+					if (pointer_created) {
+						std::filesystem::remove(backup_pointer, remove_error);
+					}
 				}
 			} else {
 				// The rename already succeeded. Keep any substituted or unconfirmed backup and

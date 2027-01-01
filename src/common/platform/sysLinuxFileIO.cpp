@@ -912,6 +912,11 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 			                                binding_identity)) {
 				break;
 			}
+			if (!SyncRenameFallbackDirectory(real_src.parent_path())) {
+				// The binding entry must be durable before the source name is detached.
+				RemoveRenameFallbackBinding(candidate_binding, binding_identity);
+				break;
+			}
 			binding_path    = candidate_binding;
 			binding_created = true;
 		}

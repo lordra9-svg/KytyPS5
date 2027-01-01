@@ -2750,6 +2750,47 @@ void TestUtimes() {
         "installed recovery retires a backup recorded at an interrupted claim name");
   std::filesystem::remove_all(claimed_installed_dir);
 
+  // A link-fallback claim move can retain a private temp whose binding names the recorded
+  // claim. Replay must retire that temp (and its binding) while the claim still exists,
+  // before the claim and metadata are deleted, so no sole-link temp is left behind.
+  {
+    const auto claimed_temp_dir = mount_root / "utimes-claimed-retained-temp";
+    const std::string claimed_temp_claim = ".kyty-rename-0.meta.tmp-retire-11";
+    Check(create_interrupted_rename_fixture(claimed_temp_dir, "destination.dat",
+                                            "installed", {}, {}, true, claimed_temp_claim),
+          "create installed claimed-backup retained-temp fixture");
+    const auto claimed_temp_claim_path = claimed_temp_dir / claimed_temp_claim;
+    const auto claimed_temp =
+        claimed_temp_dir /
+        ".kyty-rename-noreplace-7172737475767778797a7b7c7d7e7f80.meta.tmp-fallback";
+    const auto claimed_temp_binding =
+        Common::PathFromUtf8(Common::PathToString(claimed_temp) + ".dest");
+    std::error_code claimed_temp_link_error;
+    std::filesystem::create_hard_link(claimed_temp_claim_path, claimed_temp,
+                                      claimed_temp_link_error);
+    Common::File claimed_temp_binding_file;
+    const std::string claimed_temp_contents = Common::PathToString(claimed_temp_claim_path);
+    uint32_t          claimed_temp_written = 0;
+    Check(!claimed_temp_link_error &&
+              claimed_temp_binding_file.Create(claimed_temp_binding),
+          "link retained no-replace temp to the recorded claim and create its binding");
+    claimed_temp_binding_file.Write(claimed_temp_contents.data(),
+                                    static_cast<uint32_t>(claimed_temp_contents.size()),
+                                    &claimed_temp_written);
+    claimed_temp_binding_file.Close();
+    Check(FileSystem::KernelStat("/savedata0/utimes-claimed-retained-temp/destination.dat",
+                                 &recovered_stat) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              !std::filesystem::exists(claimed_temp) &&
+              !std::filesystem::exists(claimed_temp_binding) &&
+              !std::filesystem::exists(claimed_temp_claim_path) &&
+              !std::filesystem::exists(claimed_temp_dir / ".kyty-rename-0") &&
+              !std::filesystem::exists(claimed_temp_dir / ".kyty-rename-0.meta") &&
+              has_rename_recovery_artifact(claimed_temp_dir) == false,
+          "replay retires a retained no-replace temp bound to a recorded claim before "
+          "deleting the claim and recovery record");
+    std::filesystem::remove_all(claimed_temp_dir);
+  }
+
   const auto claimed_mismatch_dir = mount_root / "utimes-claimed-mismatch-recovery";
   const std::string claimed_mismatch_name = ".kyty-rename-0.meta.tmp-retire-3";
   Check(create_interrupted_rename_fixture(claimed_mismatch_dir,
