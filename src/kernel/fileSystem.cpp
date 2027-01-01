@@ -2435,8 +2435,10 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupAncestorsCollectLocked(
 	if (path.empty() || mount_root.empty() || g_mount_points == nullptr) {
 		return result;
 	}
-	const auto root   = StripTrailingSeparators(mount_root);
-	const auto parent = StripTrailingSeparators(path.parent_path());
+	// Missing relative components resolve through a "./" prefix that must not defeat the
+	// lexical containment check against a relative mount root.
+	const auto root   = StripTrailingSeparators(mount_root.lexically_normal());
+	const auto parent = StripTrailingSeparators(path.parent_path().lexically_normal());
 	if (root.empty() || parent.empty() || !IsHostPathLexicallyWithin(parent, root)) {
 		return result;
 	}
@@ -2544,10 +2546,13 @@ static void ReconcileRenameBackupsForPath(const std::filesystem::path& path) {
 static bool UnresolvedRecoveryAffectsTarget(
     const std::vector<UnresolvedRenameRecovery>& unresolved,
     const std::filesystem::path&                 directory, const std::filesystem::path& target) {
-	if (target.empty()) {
+	if (target.empty() || unresolved.empty()) {
 		return false;
 	}
-	const auto normalized_target = StripTrailingSeparators(target);
+	const auto normalized_target = Common::ResolveRenameBindingDestination(target);
+	if (normalized_target.empty()) {
+		return true;
+	}
 	for (const auto& record: unresolved) {
 		if (record.destination_name.empty() && record.source_path.empty()) {
 			// The record's target could not be read; treat the whole directory as affected.
@@ -2556,8 +2561,11 @@ static bool UnresolvedRecoveryAffectsTarget(
 		if (!record.destination_name.empty()) {
 			const auto record_directory =
 			    record.meta_path.empty() ? directory : record.meta_path.parent_path();
-			const auto destination =
-			    StripTrailingSeparators(record_directory / record.destination_name);
+			const auto destination = Common::ResolveRenameBindingDestination(
+			    record_directory / record.destination_name);
+			if (destination.empty()) {
+				return true;
+			}
 			// A mutation beneath the unresolved destination could create or replace entries
 			// inside it before the record restores the staged entry, so descendants count too.
 			if (SameHostPath(destination, normalized_target) ||
@@ -2565,13 +2573,19 @@ static bool UnresolvedRecoveryAffectsTarget(
 				return true;
 			}
 		}
-		if (!record.source_path.empty() &&
-		    (SameHostPath(record.source_path, normalized_target) ||
-		     IsHostPathLexicallyWithin(record.source_path, normalized_target) ||
-		     IsHostPathLexicallyWithin(normalized_target, record.source_path))) {
-			// A mutation beneath the unresolved source could create a directory at the
-			// source path before the record restores its rollback, so descendants count too.
-			return true;
+		if (!record.source_path.empty()) {
+			const auto source =
+			    Common::ResolveRenameBindingDestination(record.source_path);
+			if (source.empty()) {
+				return true;
+			}
+			if (SameHostPath(source, normalized_target) ||
+			    IsHostPathLexicallyWithin(source, normalized_target) ||
+			    IsHostPathLexicallyWithin(normalized_target, source)) {
+				// A mutation beneath the unresolved source could create a directory at the
+				// source path before the record restores its rollback, so descendants count too.
+				return true;
+			}
 		}
 	}
 	return false;

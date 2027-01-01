@@ -577,10 +577,19 @@ void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
   Check(destination_fd >= 3 && FileSystem::KernelWrite(destination_fd, "old", 3) == 3 &&
             FileSystem::KernelClose(destination_fd) == OK,
         "create relative mount rename destination");
+  const auto read_contents = [](const std::filesystem::path &path) {
+    Common::File file(path, Common::File::Mode::Read);
+    if (file.IsInvalid()) {
+      return std::string();
+    }
+    const auto data = file.ReadWholeBuffer();
+    return std::string(data.begin(), data.end());
+  };
   Check(FileSystem::KernelRename("/utimesrel/source", "/utimesrel/destination") == OK &&
             !std::filesystem::exists(mount_dir / "source") &&
             std::filesystem::is_regular_file(mount_dir / "destination") &&
-            std::filesystem::file_size(mount_dir / "destination") == 3,
+            std::filesystem::file_size(mount_dir / "destination") == 3 &&
+            read_contents(mount_dir / "destination") == "new",
         "staged overwrite rename succeeds through a relative mount path");
 
   const int cross_source_fd =
@@ -593,10 +602,100 @@ void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
                 OK &&
             !std::filesystem::exists(mount_dir / "sub" / "source") &&
             std::filesystem::is_regular_file(mount_dir / "destination") &&
-            std::filesystem::file_size(mount_dir / "destination") == 5,
+            std::filesystem::file_size(mount_dir / "destination") == 5 &&
+            read_contents(mount_dir / "destination") == "cross",
         "cross-directory staged rename succeeds through a relative mount path");
   Check(!has_recovery_name(mount_dir) && !has_recovery_name(mount_dir / "sub"),
         "relative mount staged renames leave no recovery artifacts");
+
+  const auto unresolved_dir = mount_dir / "unresolved";
+  std::filesystem::create_directories(unresolved_dir);
+  const auto unresolved_source = unresolved_dir / "source";
+  const auto unresolved_destination = unresolved_dir / "destination.dat";
+  const auto unresolved_backup = unresolved_dir / ".kyty-rename-0";
+  const auto unresolved_meta = unresolved_dir / ".kyty-rename-0.meta";
+  Common::File unresolved_source_file;
+  Common::File unresolved_backup_file;
+  Check(unresolved_source_file.Create(unresolved_source) &&
+            unresolved_backup_file.Create(unresolved_backup),
+        "create unresolved rolling-back relative mount fixtures");
+  uint32_t unresolved_written = 0;
+  unresolved_backup_file.Write("old", 3, &unresolved_written);
+  unresolved_backup_file.Close();
+  unresolved_source_file.Close();
+  sys_file_identity_t unresolved_source_identity {};
+  sys_file_identity_t unresolved_backup_identity {};
+  const bool unresolved_ready =
+      SysFileGetEntryIdentity(unresolved_source, unresolved_source_identity) &&
+      SysFileGetEntryIdentity(unresolved_backup, unresolved_backup_identity);
+  const auto unresolved_recorded_source = Common::ResolveRenameBindingDestination(
+      std::filesystem::path("relmount") / "unresolved" / "source");
+  Check(unresolved_ready && !unresolved_recorded_source.empty() &&
+            unresolved_recorded_source.is_absolute(),
+        "resolve unresolved relative mount source path");
+  const std::string unresolved_destination_name = "destination.dat";
+  const std::string unresolved_source_string =
+      Common::PathToString(unresolved_recorded_source);
+  const std::string unresolved_meta_contents =
+      "kyty-rename-v2\nstate=rolling_back\nsource_identity=1\nsource_device=" +
+      std::to_string(unresolved_source_identity.device) + "\nsource_inode=" +
+      std::to_string(unresolved_source_identity.inode) +
+      "\nbackup_identity=1\nbackup_device=" +
+      std::to_string(unresolved_backup_identity.device) + "\nbackup_inode=" +
+      std::to_string(unresolved_backup_identity.inode) + "\ndestination_length=" +
+      std::to_string(unresolved_destination_name.size()) + "\nsource_length=" +
+      std::to_string(unresolved_source_string.size()) + "\n" +
+      unresolved_destination_name + unresolved_source_string;
+  Common::File unresolved_meta_file;
+  Check(unresolved_meta_file.Create(unresolved_meta),
+        "create unresolved rolling-back relative mount metadata");
+  unresolved_meta_file.Write(unresolved_meta_contents.data(),
+                             static_cast<uint32_t>(unresolved_meta_contents.size()),
+                             &unresolved_written);
+  unresolved_meta_file.Close();
+  {
+    Common::File unresolved_foreign;
+    uint32_t foreign_written = 0;
+    const bool foreign_created =
+        unresolved_foreign.Create(unresolved_dir / "foreign.staging");
+    if (foreign_created) {
+      unresolved_foreign.Write("xy", 2, &foreign_written);
+    }
+    Check(foreign_created && foreign_written == 2,
+          "create foreign destination entry for unresolved rolling-back fixture");
+    unresolved_foreign.Close();
+  }
+  sys_file_identity_t unresolved_foreign_identity {};
+  Check(SysFileGetEntryIdentity(unresolved_dir / "foreign.staging",
+                                unresolved_foreign_identity),
+        "read foreign destination identity for unresolved rolling-back fixture");
+  std::filesystem::remove(unresolved_source);
+  std::error_code unresolved_rename_error;
+  std::filesystem::rename(unresolved_dir / "foreign.staging", unresolved_destination,
+                          unresolved_rename_error);
+  Check(!unresolved_rename_error,
+        "move foreign destination entry into place for unresolved rolling-back fixture");
+  const int unresolved_source_fd =
+      FileSystem::KernelOpen("/utimesrel/unresolved/source", 0x202, 0666);
+  Check(unresolved_source_fd == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(unresolved_source),
+        "an absolute rolling-back source blocks mutations through a relative mount path");
+  const int unresolved_child_fd =
+      FileSystem::KernelOpen("/utimesrel/unresolved/source/child", 0x202, 0666);
+  Check(unresolved_child_fd == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(unresolved_dir / "source" / "child"),
+        "an absolute rolling-back source blocks descendant creation through a relative "
+        "mount path");
+  const int unresolved_sibling_fd = FileSystem::KernelOpen(
+      "/utimesrel/unresolved/unrelated.dat", 0x202, 0666);
+  Check(unresolved_sibling_fd >= 3 &&
+            FileSystem::KernelClose(unresolved_sibling_fd) == OK &&
+            std::filesystem::is_regular_file(unresolved_dir / "unrelated.dat") &&
+            std::filesystem::is_regular_file(unresolved_backup) &&
+            std::filesystem::exists(unresolved_meta),
+        "unrelated entries stay mutable beside an unresolved rolling-back relative mount "
+        "record");
+  std::filesystem::remove_all(unresolved_dir);
 
   const auto replay_source = replay_dir / "source";
   const auto replay_destination = replay_dir / "destination.dat";
@@ -653,6 +752,7 @@ void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
   Check(FileSystem::KernelStat("/utimesrelreplay/replay/destination.dat", &replay_stat) ==
                 OK &&
             std::filesystem::is_regular_file(replay_destination) &&
+            read_contents(replay_destination) == "new" &&
             !std::filesystem::exists(replay_backup) &&
             !std::filesystem::exists(replay_meta),
         "staged recovery with an absolute source path replays after a working-directory "
