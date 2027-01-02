@@ -729,6 +729,50 @@ void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
   FileSystem::Umount("/utimesdot");
   std::filesystem::remove_all(dot_unresolved_dir);
 
+  const auto symlink_cwd = parent / "cwd";
+  const auto symlink_alias = symlink_cwd / "alias";
+  const auto symlink_real = parent / "real";
+  std::filesystem::create_directories(symlink_cwd);
+  std::filesystem::create_directories(symlink_real / "branch");
+  std::filesystem::create_directories(symlink_real / "mounted");
+  std::error_code symlink_error;
+  std::filesystem::create_directory_symlink(symlink_real / "branch",
+                                            symlink_alias, symlink_error);
+  Check(!symlink_error, "create symlinked mount parent alias");
+  const auto symlink_unresolved_dir = symlink_real / "mounted" / "unresolved";
+  const auto symlink_unresolved_source = symlink_unresolved_dir / "source";
+  const auto symlink_unresolved_backup = symlink_unresolved_dir / ".kyty-rename-0";
+  const auto symlink_unresolved_meta =
+      symlink_unresolved_dir / ".kyty-rename-0.meta";
+  create_unresolved_rolling_back_fixture(
+      symlink_unresolved_dir, symlink_unresolved_source);
+  FileSystem::Mount(
+      std::filesystem::path("cwd") / "alias" / ".." / "mounted",
+      "/utimessymlink");
+  const int symlink_source_fd = FileSystem::KernelOpen(
+      "/utimessymlink/unresolved/source", 0x202, 0666);
+  Check(symlink_source_fd == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(symlink_unresolved_source),
+        "an unresolved rolling-back source blocks mutations through a symlinked mount "
+        "parent");
+  const int symlink_child_fd = FileSystem::KernelOpen(
+      "/utimessymlink/unresolved/source/child", 0x202, 0666);
+  Check(symlink_child_fd == Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(symlink_unresolved_dir / "source" / "child"),
+        "an unresolved rolling-back source blocks descendants through a symlinked mount "
+        "parent");
+  const int symlink_sibling_fd = FileSystem::KernelOpen(
+      "/utimessymlink/unresolved/unrelated.dat", 0x202, 0666);
+  Check(symlink_sibling_fd >= 3 &&
+            FileSystem::KernelClose(symlink_sibling_fd) == OK &&
+            std::filesystem::is_regular_file(symlink_unresolved_dir / "unrelated.dat") &&
+            std::filesystem::is_regular_file(symlink_unresolved_backup) &&
+            std::filesystem::exists(symlink_unresolved_meta),
+        "unrelated entries stay mutable beside an unresolved symlinked-mount record");
+  FileSystem::Umount("/utimessymlink");
+  std::filesystem::remove_all(symlink_cwd);
+  std::filesystem::remove_all(symlink_real);
+
   const auto replay_source = replay_dir / "source";
   const auto replay_destination = replay_dir / "destination.dat";
   const auto replay_backup = replay_dir / ".kyty-rename-0";

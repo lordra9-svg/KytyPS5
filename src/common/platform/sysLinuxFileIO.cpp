@@ -762,18 +762,17 @@ static bool WriteRenameFallbackBinding(const std::filesystem::path& binding_path
 // Fallback used when the host filesystem does not support an atomic no-replace rename
 // primitive. It still preserves the no-overwrite guarantee.
 //
-// The destination link is created first with linkat(..., 0), then the source name is detached
-// by atomically linking it to an unguessable private recovery temp name in the same directory
-// and removing the source name only after verifying it still names the linked source entry.
-// The temp entry is compared with the pinned destination identity: a match removes only the
-// verified duplicate temp name, while a mismatch (the source name was replaced after the
-// initial linkat) restores the replacement to the source name with an atomic no-replace link
-// and leaves the original at the destination. On crash the recovery scan finds the temp name:
-// a temp created before its binding has link_count >= 2 with the same-directory source link
-// and is retired by the no-binding branch; a temp with a binding is verified against the bound
-// destination and retired; a temp left after the source unlink is a normal duplicate and is
-// retired. A sole-link temp entry is preserved and reported unresolved so it is never silently
-// lost.
+// The destination link is created first with linkat(..., 0), then an unguessable bound temp
+// name is reserved with linkat and the source name is detached with one atomic rename into a
+// second unpublished random capture name in the same directory. The capture is classified by
+// identity: the original is a duplicate of the bound temp and is removed, while a concurrent
+// replacement captured instead is restored to the source name with an atomic no-replace link
+// and the original stays at the destination. On crash the recovery scan finds the temp names:
+// a temp created before its binding has link_count >= 2 with a same-directory link and is
+// retired by the no-binding branch; a temp with a binding is verified against the bound
+// destination and retired together with any other same-directory temp entry of that verified
+// identity; a temp left after the source detach is a normal duplicate and is retired. A
+// sole-link temp entry is preserved and reported unresolved so it is never silently lost.
 static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
                                     const std::filesystem::path& real_dst) {
 	struct stat src_info {};
@@ -876,12 +875,14 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		close_dst();
 		return true;
 	}
-	// Atomically detach the source name into an unguessable private temp name in the same
-	// directory by hard-linking it there first and then removing the source name. linkat fails
-	// with EEXIST if another writer created the candidate after the absence check and does not
-	// dereference a source symlink, so a competing entry is never overwritten. A sidecar
-	// binding recording the destination path is made durable before the source is unlinked so
-	// a crash can still find and verify the destination link even when it lives in another
+	// Reserve an unguessable bound temp name with linkat (EEXIST if another writer created it
+	// after the absence check; it does not dereference a source symlink), then detach the
+	// source name with one atomic rename into a second, unpublished random capture name in the
+	// same directory. The rename moves whatever the source name currently holds, so a writer
+	// that replaces the source after the identity check can no longer have its entry deleted:
+	// the capture is classified by identity and a replacement is restored to the source name.
+	// A sidecar binding recording the destination path is made durable before the detach so a
+	// crash can still find and verify the destination link even when it lives in another
 	// directory. A destination whose absolute conversion fails skips the sidecar binding
 	// without aborting the fallback; absolute destination paths behave exactly as before.
 	const auto            binding_destination = ResolveRenameFallbackBindingDestination(real_dst);
@@ -952,38 +953,89 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 				break;
 			}
 		}
-		// Detach the source name only while it still names the linked source entry. If a
-		// concurrent writer replaced or removed the source name, leave it untouched and let
-		// the classification below handle the surviving temp link.
-		sys_file_identity_t source_before {};
-		const auto          source_before_state =
-		    QueryRenameFallbackPathState(real_src, source_before);
-		if (source_before_state == RenameFallbackPathState::Unknown) {
+		// Atomically move whatever the source name currently holds into an unpublished
+		// random capture name in the same directory. One rename removes the source name and
+		// captures the entry that was there (the original A or a concurrent replacement B),
+		// so a check-then-unlink race cannot delete B. The capture name is never published in
+		// a binding, so a competing writer cannot predict it.
+		std::filesystem::path capture_path;
+		int                   capture_error = 0;
+		for (uint64_t capture_attempt = 0; capture_attempt < 1024; ++capture_attempt) {
+			const auto capture_candidate =
+			    real_src.parent_path() /
+			    (std::string(Common::kRenameNoReplaceTempPrefix) + RenameFallbackRandomHex() +
+			     std::string(Common::kRenameNoReplaceTempSuffix));
+			struct stat capture_existing {};
+			if (lstat(capture_candidate.c_str(), &capture_existing) == 0) {
+				continue;
+			}
+			if (errno != ENOENT) {
+				capture_error = errno;
+				break;
+			}
+			if (rename(real_src.string().c_str(), capture_candidate.string().c_str()) != 0) {
+				capture_error = errno;
+				break;
+			}
+			capture_path = capture_candidate;
+			break;
+		}
+		if (capture_path.empty()) {
+			if (capture_error == ENOENT || capture_error == ENOTDIR) {
+				// The source name is already gone; the original is at the destination and the
+				// bound candidate link is its duplicate.
+				temp_path     = candidate;
+				moved_to_temp = true;
+				break;
+			}
+			// The source could not be detached (for example it is unreadable or the capture
+			// name could not be created): clean up only our verified entries and let the
+			// failure path re-check the source state.
 			cleanup_failed_attempt(candidate);
 			break;
 		}
-		if (source_before_state == RenameFallbackPathState::Present &&
-		    RenameFallbackSameIdentity(source_before, src_identity)) {
-			sys_file_t* candidate_handle =
-			    OpenRenameFallbackPinned(candidate, src_identity);
-			sys_file_identity_t candidate_now {};
-			const bool          candidate_still_ours =
-			    candidate_handle != nullptr &&
-			    SysFileGetEntryIdentity(candidate, candidate_now) &&
-			    RenameFallbackSameIdentity(candidate_now, src_identity);
-			if (candidate_handle != nullptr) {
-				SysFileClose(candidate_handle);
-			}
-			if (!candidate_still_ours || unlink(real_src.c_str()) != 0) {
-				// The candidate no longer holds our link, or the source name could not be
-				// removed. Clean up only our verified entries and leave any foreign source or
-				// candidate untouched.
-				cleanup_failed_attempt(candidate);
-				break;
-			}
+		sys_file_identity_t capture_identity {};
+		if (!SysFileGetEntryIdentity(capture_path, capture_identity)) {
+			// The captured entry cannot be classified. Never delete capture, candidate or the
+			// binding; leave them for recovery to classify and report failure.
+			printf("rename fallback: capture identity unknown; left %s for recovery\n",
+			       capture_path.string().c_str());
+			close_dst();
+			return false;
 		}
-		temp_path     = candidate;
-		moved_to_temp = true;
+		if (RenameFallbackSameIdentity(capture_identity, src_identity)) {
+			// The source name still held the original (A); capture is another duplicate link.
+			// Remove it only after identity verification. If removal fails it is a duplicate
+			// of the bound candidate and recovery retires it as a same-directory temp link.
+			if (!RemoveRenameFallbackTemp(capture_path, src_identity)) {
+				printf("rename fallback: left duplicate capture %s for recovery\n",
+				       capture_path.string().c_str());
+			}
+			temp_path     = candidate;
+			moved_to_temp = true;
+			break;
+		}
+		// The source name was replaced by another entry (B) after linkat and that entry was
+		// captured. Restore B to the source name with an atomic no-replace link; the original
+		// (A) stays at the destination.
+		if (linkat(AT_FDCWD, capture_path.c_str(), AT_FDCWD, real_src.c_str(), 0) == 0) {
+			// B is reachable at the source name again. Remove the now-duplicate capture name
+			// only after identity verification; if removal fails it has a same-directory link
+			// at the source name so recovery's no-binding branch can retire it.
+			if (!RemoveRenameFallbackTemp(capture_path, capture_identity)) {
+				printf("rename fallback: left restored capture %s for recovery\n",
+				       capture_path.string().c_str());
+			}
+			temp_path     = candidate;
+			moved_to_temp = true;
+			break;
+		}
+		// The source name was recreated concurrently (or B cannot be linked back). Preserve
+		// capture (it holds B) and keep the candidate binding, then classify capture through
+		// the mismatch/preserve handling below without letting it delete B.
+		binding_created = false;
+		temp_path       = capture_path;
+		moved_to_temp   = true;
 		break;
 	}
 	if (!moved_to_temp) {

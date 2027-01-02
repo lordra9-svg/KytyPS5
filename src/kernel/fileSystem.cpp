@@ -978,6 +978,41 @@ static std::string RenameSourceDetachRandomHex() {
 	return buffer;
 }
 
+// Retire retained no-replace fallback artifacts in directory while preserving an excluded
+// caller-owned temp (and its binding). When excluded_temp is empty every fallback artifact is
+// reconciled.
+static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::path& directory,
+                                                      const std::filesystem::path& excluded_temp = {});
+
+// True when directory holds any no-replace fallback temp or binding artifact other than the
+// caller's own detached candidate and its binding. A failed enumeration is treated as present
+// so the caller preserves its recovery evidence instead of assuming the directory is clean.
+static bool RenameNoReplaceFallbackArtifactsPresent(const std::filesystem::path& directory,
+                                                    const std::filesystem::path& candidate) {
+	const auto      candidate_binding = Common::RenameNoReplaceTempBindingPath(candidate);
+	std::error_code iterator_error;
+	std::filesystem::directory_iterator iterator(directory, iterator_error);
+	if (iterator_error) {
+		return true;
+	}
+	for (; iterator != std::filesystem::directory_iterator();
+	     iterator.increment(iterator_error)) {
+		if (iterator_error) {
+			return true;
+		}
+		const auto path = iterator->path();
+		if (SameHostPath(path, candidate) || SameHostPath(path, candidate_binding)) {
+			continue;
+		}
+		const auto name = Common::PathToString(path.filename());
+		if (IsRenameNoReplaceTempName(name) ||
+		    Common::IsRenameNoReplaceTempBindingName(name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Atomically move an interrupted source name to a fresh unguessable private temp name in the
 // same directory, so a concurrent writer that replaces the source name can never redirect a
 // later removal onto its entry. The move uses SysFileRenameNoReplace on every platform so a
@@ -1020,7 +1055,21 @@ static bool DetachRenameSourceEntry(const std::filesystem::path& source_path,
 			return false;
 		}
 		if (!SysFileRenameNoReplace(source_path, candidate)) {
-			RemoveRenameTempBinding(candidate_binding, binding_identity);
+			// A link fallback can leave an internal temp (and possibly candidate itself) when
+			// it fails; remove the candidate binding only when the candidate name is confirmed
+			// absent so a retained temp is never stranded without its recovery binding.
+			if (binding_expected && QueryPathEntry(candidate) == PathEntryState::Absent) {
+				RemoveRenameTempBinding(candidate_binding, binding_identity);
+			}
+			return false;
+		}
+		// A link fallback can report success while retaining an internal temp bound to
+		// candidate; retire it now while candidate still exists. The caller-owned candidate
+		// and its binding are excluded from this targeted cleanup.
+		ReconcileRenameNoReplaceFallbackArtifacts(directory, candidate);
+		if (RenameNoReplaceFallbackArtifactsPresent(directory, candidate)) {
+			// Fallback artifacts remain (for example a preserved replacement temp). Do not
+			// report a detached path; keep the candidate binding so a later scan can finish.
 			return false;
 		}
 		detached_path    = candidate;
@@ -1029,8 +1078,6 @@ static bool DetachRenameSourceEntry(const std::filesystem::path& source_path,
 	}
 	return false;
 }
-
-static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::path& directory);
 
 // Move a backup entry to a fresh hidden name in the same directory without replacing any
 // existing entry, then verify that the moved entry still owns the recorded backup identity.
@@ -2059,6 +2106,71 @@ static bool RenameRecoveryHasSameDirectoryLink(const std::filesystem::path& dire
 	return false;
 }
 
+// Retire any other private no-replace temp entries in directory that still name the verified
+// duplicate identity (for example the unpublished capture name left by the two-name atomic
+// detach when a crash happened after the source name moved). The bound destination is
+// re-verified before every removal and only an entry whose identity matches and whose link
+// count is at least two is removed; a foreign or unconfirmed entry is never touched.
+static bool RetireRenameNoReplaceDuplicateTemps(const std::filesystem::path& directory,
+                                                const std::filesystem::path& bound,
+                                                const std::filesystem::path& excluded,
+                                                const sys_file_identity_t&   identity,
+                                                RecoveryPathAuthorization authorization) {
+	if (authorization != RecoveryPathAuthorization::Allowed) {
+		return false;
+	}
+	std::error_code                iterator_error;
+	std::filesystem::directory_iterator iterator(directory, iterator_error);
+	if (iterator_error) {
+		return false;
+	}
+	bool ok = true;
+	for (; iterator != std::filesystem::directory_iterator();
+	     iterator.increment(iterator_error)) {
+		if (iterator_error) {
+			return false;
+		}
+		const auto entry_path = iterator->path();
+		if (SameHostPath(entry_path, excluded)) {
+			continue;
+		}
+		if (!IsRenameNoReplaceTempName(Common::PathToString(entry_path.filename()))) {
+			continue;
+		}
+		uint64_t            link_count   = 0;
+		bool                is_directory = false;
+		sys_file_identity_t entry_identity {};
+		if (!RenameRecoveryEntryLinkCount(entry_path, link_count, is_directory) ||
+		    is_directory || link_count < 2 ||
+		    !SysFileGetEntryIdentity(entry_path, entry_identity) ||
+		    !SameRenameIdentity(entry_identity, identity, false)) {
+			continue;
+		}
+		sys_file_identity_t bound_identity {};
+		if (!SysFileGetEntryIdentity(bound, bound_identity) ||
+		    !SameRenameIdentity(bound_identity, identity, false)) {
+			ok = false;
+			break;
+		}
+		PinnedRenameEntry pinned;
+		if (!OpenPinnedRenameEntry(entry_path, identity, pinned)) {
+			ok = false;
+			continue;
+		}
+		uint64_t verified_link_count   = 0;
+		bool     verified_is_directory = false;
+		if (!RenameRecoveryEntryLinkCount(entry_path, verified_link_count,
+		                                  verified_is_directory) ||
+		    verified_is_directory || verified_link_count < 2 ||
+		    !RemovePinnedOwnedEntry(entry_path, identity, pinned) ||
+		    !SyncRenameDirectory(directory)) {
+			ok = false;
+			continue;
+		}
+	}
+	return ok;
+}
+
 static bool RetireRenameNoReplaceTempWithStaleBinding(
     const std::filesystem::path& path, const std::filesystem::path& binding_path,
     const sys_file_identity_t& binding_identity);
@@ -2149,8 +2261,18 @@ static void ReconcileRenameNoReplaceTempEntry(
 		}
 		if (!SyncRenameDirectory(bound_parent) ||
 		    !RemovePinnedOwnedEntry(path, identity, pinned) ||
-		    !SyncRenameDirectory(path.parent_path()) ||
-		    !RemoveRenameTempBinding(binding_path, binding_identity) ||
+		    !SyncRenameDirectory(path.parent_path())) {
+			unresolved.push_back({path, {}, {}});
+			return;
+		}
+		if (!RetireRenameNoReplaceDuplicateTemps(path.parent_path(), bound, path, identity,
+		                                         authorization)) {
+			// Another same-directory duplicate could not be confirmed or retired; keep the
+			// binding for a later scan and block mutations.
+			unresolved.push_back({path, {}, {}});
+			return;
+		}
+		if (!RemoveRenameTempBinding(binding_path, binding_identity) ||
 		    !SyncRenameDirectory(path.parent_path())) {
 			unresolved.push_back({path, {}, {}});
 		}
@@ -2290,9 +2412,11 @@ static void ReconcileRenameNoReplaceTempBindingEntry(
 // whose temp is confirmed absent) in directory. Unlike a full recovery scan this never
 // replays recovery metadata or pointer records, so a caller that still owns its rename
 // transaction record can finish durable cleanup of a retained fallback temp without replaying
-// its own record. Failures are left for the next scan and never become a mutation blocker;
-// an unauthorized directory or a failed enumeration is skipped quietly.
-static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::path& directory) {
+// its own record. A non-empty excluded_temp names a caller-owned temp (and its binding) that
+// must not be reconciled. Failures are left for the next scan and never become a mutation
+// blocker; an unauthorized directory or a failed enumeration is skipped quietly.
+static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::path& directory,
+                                                      const std::filesystem::path& excluded_temp) {
 	if (g_mount_points == nullptr || directory.empty()) {
 		return;
 	}
@@ -2313,6 +2437,10 @@ static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::pat
 		}
 		const auto name = Common::PathToString(iterator->path().filename());
 		if (IsRenameNoReplaceTempName(name)) {
+			if (!excluded_temp.empty() &&
+			    SameHostPath(iterator->path(), excluded_temp)) {
+				continue;
+			}
 			ReconcileRenameNoReplaceTempEntry(iterator->path(), authorization, ignored);
 			continue;
 		}
@@ -2422,9 +2550,12 @@ static bool SameHostPath(const std::filesystem::path& a, const std::filesystem::
 #endif
 }
 
-// Convert a host path to an absolute lexical path without resolving symlinks so relative
-// mount roots (including ".") and paths share one namespace for containment checks.
-static std::filesystem::path AbsoluteLexicalHostPath(const std::filesystem::path& path) {
+// Convert a host path to an absolute path with the existing prefix canonicalized (resolving
+// symlinks in parent components) while missing tail components stay lexical, so relative
+// mount roots (including ".") and paths share one namespace for containment checks. Only
+// directories (a mount root and a mutation parent) are passed here, so a pending destination
+// entry is never followed.
+static std::filesystem::path AbsoluteCanonicalHostPath(const std::filesystem::path& path) {
 	if (path.empty()) {
 		return {};
 	}
@@ -2433,13 +2564,17 @@ static std::filesystem::path AbsoluteLexicalHostPath(const std::filesystem::path
 	if (error || result.empty()) {
 		return {};
 	}
-	return result.lexically_normal();
+	result = std::filesystem::weakly_canonical(result, error);
+	if (error || result.empty()) {
+		return {};
+	}
+	return result;
 }
 
 // Reconcile every existing ancestor directory of path inside mount_root (from mount_root down
 // to the parent) and collect the records that remain unresolved. Callers hold
 // g_file_mutation_mutex; this helper never locks. Missing or non-directory ancestors are
-// skipped like ReconcileRenameBackupAncestorsLocked, and lexical containment keeps the scan
+// skipped like ReconcileRenameBackupAncestorsLocked, and canonical containment keeps the scan
 // inside the governing mount. An ancestor whose state cannot be determined marks the scan
 // failed so callers refuse the mutation instead of treating it as empty.
 static ReconcileRenameBackupsResult ReconcileRenameBackupAncestorsCollectLocked(
@@ -2448,8 +2583,8 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupAncestorsCollectLocked(
 	if (path.empty() || mount_root.empty() || g_mount_points == nullptr) {
 		return result;
 	}
-	const auto root   = StripTrailingSeparators(AbsoluteLexicalHostPath(mount_root));
-	const auto parent = StripTrailingSeparators(AbsoluteLexicalHostPath(path.parent_path()));
+	const auto root   = StripTrailingSeparators(AbsoluteCanonicalHostPath(mount_root));
+	const auto parent = StripTrailingSeparators(AbsoluteCanonicalHostPath(path.parent_path()));
 	if (root.empty() || parent.empty()) {
 		result.scan_failed = true;
 		return result;
@@ -2505,8 +2640,8 @@ static void ReconcileRenameBackupAncestorsLocked(
 	if (path.empty() || mount_root.empty() || g_mount_points == nullptr) {
 		return;
 	}
-	const auto root   = StripTrailingSeparators(AbsoluteLexicalHostPath(mount_root));
-	const auto parent = StripTrailingSeparators(AbsoluteLexicalHostPath(path.parent_path()));
+	const auto root   = StripTrailingSeparators(AbsoluteCanonicalHostPath(mount_root));
+	const auto parent = StripTrailingSeparators(AbsoluteCanonicalHostPath(path.parent_path()));
 	if (root.empty() || parent.empty() || !IsHostPathLexicallyWithin(parent, root)) {
 		return;
 	}
