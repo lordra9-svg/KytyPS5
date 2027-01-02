@@ -1381,6 +1381,162 @@ void TestUtimes() {
         "sceKernelUtimes rejects traversal outside the guest namespace");
   Check(utimes("/savedata0/utimes-save.dat/.", times) == Kernel::KERNEL_ERROR_ENOENT,
         "sceKernelUtimes rejects a terminal dot on a regular file");
+  const auto parse_recovery_with_claim = [](const std::string& claim_line) {
+    const std::string metadata = "kyty-rename-v2\nstate=staged\n" + claim_line +
+                                 "destination_length=1\nsource_length=1\nds";
+    return Common::ParseRenameRecoveryMetadata(metadata);
+  };
+  const auto legacy_recovery_record = parse_recovery_with_claim("");
+  const auto valid_claim_record =
+      parse_recovery_with_claim("backup_claim=.kyty-rename-0.meta.tmp-retire-0\n");
+  Check(legacy_recovery_record && legacy_recovery_record->backup_claim_path.empty() &&
+            valid_claim_record &&
+            Common::PathToString(valid_claim_record->backup_claim_path) ==
+                ".kyty-rename-0.meta.tmp-retire-0" &&
+            !parse_recovery_with_claim("backup_claim=\n") &&
+            !parse_recovery_with_claim("backup_claim=.\n") &&
+            !parse_recovery_with_claim("backup_claim=..\n") &&
+            !parse_recovery_with_claim("backup_claim=../escape\n") &&
+            !parse_recovery_with_claim("backup_claim=dir/file\n") &&
+            !parse_recovery_with_claim("backup_claim=dir\\file\n") &&
+            !parse_recovery_with_claim("backup_claim=.kyty-rename-0\n") &&
+            !parse_recovery_with_claim("backup_claim=other.meta.tmp-0\n")
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+            && !parse_recovery_with_claim(
+                "backup_claim=.kyty-rename-0:alt.meta.tmp-retire-0\n")
+#endif
+        ,
+        "rename recovery metadata parses legacy and valid backup claims and rejects unsafe "
+        "claim names");
+  Check(Common::IsRenameNoReplaceTempName(
+            ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta.tmp-fallback") &&
+            !Common::IsRenameNoReplaceTempName(
+                ".kyty-rename-0.meta.tmp-fallback") &&
+            !Common::IsRenameNoReplaceTempName(
+                ".kyty-rename-noreplace-short.meta.tmp-fallback") &&
+            !Common::IsRenameNoReplaceTempName(
+                ".kyty-rename-noreplace-0123456789abcdef0123456789abcdeg.meta.tmp-fallback") &&
+            !Common::IsRenameNoReplaceTempName(
+                ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta"),
+        "only the fixed-width hex no-replace fallback temp name is recognized for "
+        "recovery");
+  const std::string binding_temp_name =
+      ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta.tmp-fallback";
+  const std::string binding_file_name = binding_temp_name + ".dest";
+  Check(!Common::IsRenameNoReplaceTempName(binding_file_name) &&
+            Common::IsRenameNoReplaceTempBindingName(binding_file_name) &&
+            !Common::IsRenameNoReplaceTempBindingName(binding_temp_name) &&
+            !Common::IsRenameNoReplaceTempBindingName(".kyty-rename-0.meta.tmp-fallback.dest") &&
+            !Common::IsRenameNoReplaceTempBindingName(
+                ".kyty-rename-noreplace-short.meta.tmp-fallback.dest") &&
+            Common::IsRenameTempName(binding_file_name) &&
+            Common::PathToString(Common::RenameNoReplaceTempBindingPath(binding_temp_name)) ==
+                binding_file_name,
+        "the destination binding sidecar is recognized as a hidden non-temp recovery name");
+  const auto parse_dir_identity = [](const std::string& dir_lines) {
+    const std::string metadata =
+        "kyty-rename-v2\nstate=staged\nsource_identity=1\nsource_device=10\n"
+        "source_inode=11\nbackup_identity=1\nbackup_device=12\nbackup_inode=13\n" +
+        dir_lines + "destination_length=1\nsource_length=1\nds";
+    return Common::ParseRenameRecoveryMetadata(metadata);
+  };
+  const auto legacy_dir_identity_record = parse_dir_identity("");
+  const auto valid_dir_identity_record =
+      parse_dir_identity("dir_identity=1\ndir_device=14\ndir_inode=15\n");
+  Check(legacy_dir_identity_record && !legacy_dir_identity_record->dir_identity_known &&
+            legacy_dir_identity_record->dir_identity.device == 0 &&
+            legacy_dir_identity_record->dir_identity.inode == 0 &&
+            valid_dir_identity_record && valid_dir_identity_record->dir_identity_known &&
+            valid_dir_identity_record->dir_identity.device == 14 &&
+            valid_dir_identity_record->dir_identity.inode == 15 &&
+            !parse_dir_identity("dir_identity=1\n") &&
+            !parse_dir_identity("dir_identity=1\ndir_device=14\n") &&
+            !parse_dir_identity("dir_identity=1\ndir_inode=15\n") &&
+            !parse_dir_identity("dir_device=14\ndir_inode=15\n") &&
+            !parse_dir_identity("dir_identity=2\ndir_device=14\ndir_inode=15\n") &&
+            !parse_dir_identity("dir_identity=1\ndir_device=x\ndir_inode=15\n") &&
+            Common::IsValidRenameNoReplaceTempBindingDestination("/tmp/dir/file") &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination("") &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination("relative/file") &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination("/tmp/dir/../file") &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(
+                std::string("/tmp/file\0extra", 15)) &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(
+                "/" + std::string(Common::kRenameNoReplaceTempBindingMaxSize, 'a')),
+        "optional metadata directory identity parses as a complete group and legacy records "
+        "remain valid");
+  const auto parse_invalid_utf8_metadata = [](const std::string& destination,
+                                               const std::string& source,
+                                               const std::string& claim) {
+    std::string metadata = "kyty-rename-v2\nstate=staged\n";
+    if (!claim.empty()) {
+      metadata += "backup_claim=" + claim + "\n";
+    }
+    metadata += "destination_length=" + std::to_string(destination.size()) +
+                "\nsource_length=" + std::to_string(source.size()) + "\n" +
+                destination + source;
+    return Common::ParseRenameRecoveryMetadata(metadata);
+  };
+  const std::string invalid_utf8_destination =
+      std::string("d") + static_cast<char>(0xFF);
+  const std::string invalid_utf8_source = std::string("s") + static_cast<char>(0xFF);
+  const std::string invalid_utf8_claim =
+      std::string(".kyty-rename-0.meta.tmp-") + static_cast<char>(0xFF);
+  const std::string invalid_utf8_binding =
+      std::string("/tmp/") + static_cast<char>(0xFF);
+  const std::string invalid_utf8_pointer =
+      std::string(Common::kRenamePointerMagic) + "1\n/tmp/" + static_cast<char>(0xFF);
+  const std::string overlong_utf8 = std::string("/tmp/") + static_cast<char>(0xC0) +
+                                    static_cast<char>(0xAF);
+  Check(!parse_invalid_utf8_metadata(invalid_utf8_destination, "s", "") &&
+            !parse_invalid_utf8_metadata("d", invalid_utf8_source, "") &&
+            !parse_invalid_utf8_metadata("d", "s", invalid_utf8_claim) &&
+            !Common::ParseRenamePointer(invalid_utf8_pointer) &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(invalid_utf8_binding) &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(overlong_utf8) &&
+            Common::ParseRenamePointer(
+                std::string(Common::kRenamePointerMagic) + "1\n/tmp/valid.meta"),
+        "recovery parsing rejects invalid UTF-8 before converting paths to filesystem paths");
+  const std::string nul_destination = std::string("d") + '\0' + "x";
+  const std::string nul_source = std::string("s") + '\0' + "x";
+  const std::string nul_claim = std::string(".kyty-rename-0.meta.tmp-") + '\0' + "0";
+  const std::string nul_pointer =
+      std::string(Common::kRenamePointerMagic) + "1\n/tmp/valid" + '\0' + ".meta";
+  Check(!parse_invalid_utf8_metadata(nul_destination, "s", "") &&
+            !parse_invalid_utf8_metadata("d", nul_source, "") &&
+            !parse_invalid_utf8_metadata("d", "s", nul_claim) &&
+            !Common::ParseRenamePointer(nul_pointer),
+        "recovery parsing rejects NUL bytes in destination, source, claim and pointer paths");
+  const auto parse_destination_name = [](const std::string& destination) {
+    const std::string metadata = "kyty-rename-v2\nstate=staged\ndestination_length=" +
+                                 std::to_string(destination.size()) +
+                                 "\nsource_length=1\n" + destination + "s";
+    return Common::ParseRenameRecoveryMetadata(metadata);
+  };
+  const auto single_component_destination = parse_destination_name("restored.dat");
+  Check(single_component_destination &&
+            Common::PathToString(single_component_destination->destination_name) ==
+                "restored.dat"
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+            && !parse_destination_name("c:restored.dat")
+#endif
+        ,
+        "recovery destination names must be a single filename component");
+  {
+    std::error_code relative_ec;
+    const auto      relative_cwd = std::filesystem::current_path(relative_ec);
+    const auto      normalized =
+        Common::ResolveRenameBindingDestination(std::filesystem::path("./dst"));
+    Check(!relative_ec && !normalized.empty() && normalized.is_absolute() &&
+              Common::IsValidRenameNoReplaceTempBindingDestination(
+                  Common::PathToString(normalized)) &&
+              normalized.filename() == "dst" &&
+              Common::PathToString(normalized) ==
+                  Common::PathToString(
+                      std::filesystem::weakly_canonical(relative_cwd, relative_ec) / "dst"),
+          "relative binding destination is normalized to a valid absolute path");
+  }
+
 #ifndef _WIN32
   const auto outside_link = mount_root / "utimes-outside-link";
   std::error_code link_error;
@@ -1845,162 +2001,6 @@ void TestUtimes() {
     }
     return result;
   };
-  const auto parse_recovery_with_claim = [](const std::string& claim_line) {
-    const std::string metadata = "kyty-rename-v2\nstate=staged\n" + claim_line +
-                                 "destination_length=1\nsource_length=1\nds";
-    return Common::ParseRenameRecoveryMetadata(metadata);
-  };
-  const auto legacy_recovery_record = parse_recovery_with_claim("");
-  const auto valid_claim_record =
-      parse_recovery_with_claim("backup_claim=.kyty-rename-0.meta.tmp-retire-0\n");
-  Check(legacy_recovery_record && legacy_recovery_record->backup_claim_path.empty() &&
-            valid_claim_record &&
-            Common::PathToString(valid_claim_record->backup_claim_path) ==
-                ".kyty-rename-0.meta.tmp-retire-0" &&
-            !parse_recovery_with_claim("backup_claim=\n") &&
-            !parse_recovery_with_claim("backup_claim=.\n") &&
-            !parse_recovery_with_claim("backup_claim=..\n") &&
-            !parse_recovery_with_claim("backup_claim=../escape\n") &&
-            !parse_recovery_with_claim("backup_claim=dir/file\n") &&
-            !parse_recovery_with_claim("backup_claim=dir\\file\n") &&
-            !parse_recovery_with_claim("backup_claim=.kyty-rename-0\n") &&
-            !parse_recovery_with_claim("backup_claim=other.meta.tmp-0\n")
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-            && !parse_recovery_with_claim(
-                "backup_claim=.kyty-rename-0:alt.meta.tmp-retire-0\n")
-#endif
-        ,
-        "rename recovery metadata parses legacy and valid backup claims and rejects unsafe "
-        "claim names");
-  Check(Common::IsRenameNoReplaceTempName(
-            ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta.tmp-fallback") &&
-            !Common::IsRenameNoReplaceTempName(
-                ".kyty-rename-0.meta.tmp-fallback") &&
-            !Common::IsRenameNoReplaceTempName(
-                ".kyty-rename-noreplace-short.meta.tmp-fallback") &&
-            !Common::IsRenameNoReplaceTempName(
-                ".kyty-rename-noreplace-0123456789abcdef0123456789abcdeg.meta.tmp-fallback") &&
-            !Common::IsRenameNoReplaceTempName(
-                ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta"),
-        "only the fixed-width hex no-replace fallback temp name is recognized for "
-        "recovery");
-  const std::string binding_temp_name =
-      ".kyty-rename-noreplace-0123456789abcdef0123456789abcdef.meta.tmp-fallback";
-  const std::string binding_file_name = binding_temp_name + ".dest";
-  Check(!Common::IsRenameNoReplaceTempName(binding_file_name) &&
-            Common::IsRenameNoReplaceTempBindingName(binding_file_name) &&
-            !Common::IsRenameNoReplaceTempBindingName(binding_temp_name) &&
-            !Common::IsRenameNoReplaceTempBindingName(".kyty-rename-0.meta.tmp-fallback.dest") &&
-            !Common::IsRenameNoReplaceTempBindingName(
-                ".kyty-rename-noreplace-short.meta.tmp-fallback.dest") &&
-            Common::IsRenameTempName(binding_file_name) &&
-            Common::PathToString(Common::RenameNoReplaceTempBindingPath(binding_temp_name)) ==
-                binding_file_name,
-        "the destination binding sidecar is recognized as a hidden non-temp recovery name");
-  const auto parse_dir_identity = [](const std::string& dir_lines) {
-    const std::string metadata =
-        "kyty-rename-v2\nstate=staged\nsource_identity=1\nsource_device=10\n"
-        "source_inode=11\nbackup_identity=1\nbackup_device=12\nbackup_inode=13\n" +
-        dir_lines + "destination_length=1\nsource_length=1\nds";
-    return Common::ParseRenameRecoveryMetadata(metadata);
-  };
-  const auto legacy_dir_identity_record = parse_dir_identity("");
-  const auto valid_dir_identity_record =
-      parse_dir_identity("dir_identity=1\ndir_device=14\ndir_inode=15\n");
-  Check(legacy_dir_identity_record && !legacy_dir_identity_record->dir_identity_known &&
-            legacy_dir_identity_record->dir_identity.device == 0 &&
-            legacy_dir_identity_record->dir_identity.inode == 0 &&
-            valid_dir_identity_record && valid_dir_identity_record->dir_identity_known &&
-            valid_dir_identity_record->dir_identity.device == 14 &&
-            valid_dir_identity_record->dir_identity.inode == 15 &&
-            !parse_dir_identity("dir_identity=1\n") &&
-            !parse_dir_identity("dir_identity=1\ndir_device=14\n") &&
-            !parse_dir_identity("dir_identity=1\ndir_inode=15\n") &&
-            !parse_dir_identity("dir_device=14\ndir_inode=15\n") &&
-            !parse_dir_identity("dir_identity=2\ndir_device=14\ndir_inode=15\n") &&
-            !parse_dir_identity("dir_identity=1\ndir_device=x\ndir_inode=15\n") &&
-            Common::IsValidRenameNoReplaceTempBindingDestination("/tmp/dir/file") &&
-            !Common::IsValidRenameNoReplaceTempBindingDestination("") &&
-            !Common::IsValidRenameNoReplaceTempBindingDestination("relative/file") &&
-            !Common::IsValidRenameNoReplaceTempBindingDestination("/tmp/dir/../file") &&
-            !Common::IsValidRenameNoReplaceTempBindingDestination(
-                std::string("/tmp/file\0extra", 15)) &&
-            !Common::IsValidRenameNoReplaceTempBindingDestination(
-                "/" + std::string(Common::kRenameNoReplaceTempBindingMaxSize, 'a')),
-        "optional metadata directory identity parses as a complete group and legacy records "
-        "remain valid");
-  const auto parse_invalid_utf8_metadata = [](const std::string& destination,
-                                               const std::string& source,
-                                               const std::string& claim) {
-    std::string metadata = "kyty-rename-v2\nstate=staged\n";
-    if (!claim.empty()) {
-      metadata += "backup_claim=" + claim + "\n";
-    }
-    metadata += "destination_length=" + std::to_string(destination.size()) +
-                "\nsource_length=" + std::to_string(source.size()) + "\n" +
-                destination + source;
-    return Common::ParseRenameRecoveryMetadata(metadata);
-  };
-  const std::string invalid_utf8_destination =
-      std::string("d") + static_cast<char>(0xFF);
-  const std::string invalid_utf8_source = std::string("s") + static_cast<char>(0xFF);
-  const std::string invalid_utf8_claim =
-      std::string(".kyty-rename-0.meta.tmp-") + static_cast<char>(0xFF);
-  const std::string invalid_utf8_binding =
-      std::string("/tmp/") + static_cast<char>(0xFF);
-  const std::string invalid_utf8_pointer =
-      std::string(Common::kRenamePointerMagic) + "1\n/tmp/" + static_cast<char>(0xFF);
-  const std::string overlong_utf8 = std::string("/tmp/") + static_cast<char>(0xC0) +
-                                    static_cast<char>(0xAF);
-  Check(!parse_invalid_utf8_metadata(invalid_utf8_destination, "s", "") &&
-            !parse_invalid_utf8_metadata("d", invalid_utf8_source, "") &&
-            !parse_invalid_utf8_metadata("d", "s", invalid_utf8_claim) &&
-            !Common::ParseRenamePointer(invalid_utf8_pointer) &&
-            !Common::IsValidRenameNoReplaceTempBindingDestination(invalid_utf8_binding) &&
-            !Common::IsValidRenameNoReplaceTempBindingDestination(overlong_utf8) &&
-            Common::ParseRenamePointer(
-                std::string(Common::kRenamePointerMagic) + "1\n/tmp/valid.meta"),
-        "recovery parsing rejects invalid UTF-8 before converting paths to filesystem paths");
-  const std::string nul_destination = std::string("d") + '\0' + "x";
-  const std::string nul_source = std::string("s") + '\0' + "x";
-  const std::string nul_claim = std::string(".kyty-rename-0.meta.tmp-") + '\0' + "0";
-  const std::string nul_pointer =
-      std::string(Common::kRenamePointerMagic) + "1\n/tmp/valid" + '\0' + ".meta";
-  Check(!parse_invalid_utf8_metadata(nul_destination, "s", "") &&
-            !parse_invalid_utf8_metadata("d", nul_source, "") &&
-            !parse_invalid_utf8_metadata("d", "s", nul_claim) &&
-            !Common::ParseRenamePointer(nul_pointer),
-        "recovery parsing rejects NUL bytes in destination, source, claim and pointer paths");
-  const auto parse_destination_name = [](const std::string& destination) {
-    const std::string metadata = "kyty-rename-v2\nstate=staged\ndestination_length=" +
-                                 std::to_string(destination.size()) +
-                                 "\nsource_length=1\n" + destination + "s";
-    return Common::ParseRenameRecoveryMetadata(metadata);
-  };
-  const auto single_component_destination = parse_destination_name("restored.dat");
-  Check(single_component_destination &&
-            Common::PathToString(single_component_destination->destination_name) ==
-                "restored.dat"
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-            && !parse_destination_name("c:restored.dat")
-#endif
-        ,
-        "recovery destination names must be a single filename component");
-  {
-    std::error_code relative_ec;
-    const auto      relative_cwd = std::filesystem::current_path(relative_ec);
-    const auto      normalized =
-        Common::ResolveRenameBindingDestination(std::filesystem::path("./dst"));
-    Check(!relative_ec && !normalized.empty() && normalized.is_absolute() &&
-              Common::IsValidRenameNoReplaceTempBindingDestination(
-                  Common::PathToString(normalized)) &&
-              normalized.filename() == "dst" &&
-              Common::PathToString(normalized) ==
-                  Common::PathToString(
-                      std::filesystem::weakly_canonical(relative_cwd, relative_ec) / "dst"),
-          "relative binding destination is normalized to a valid absolute path");
-  }
-
 #if defined(__linux__)
   if (geteuid() != 0) {
     const auto unreadable_scan_dir = mount_root / "utimes-unreadable-scan";
