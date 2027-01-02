@@ -364,7 +364,18 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 	    !IsValidUtf8(destination_name) || !IsValidUtf8(source_name)) {
 		return {};
 	}
-	record.destination_name = PathFromUtf8(destination_name);
+	const auto parsed_destination = PathFromUtf8(destination_name);
+	if (parsed_destination.has_root_name() || parsed_destination.has_root_directory() ||
+	    parsed_destination.has_parent_path() ||
+	    parsed_destination.filename() != parsed_destination) {
+		return {};
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (destination_name.find(':') != std::string_view::npos) {
+		return {};
+	}
+#endif
+	record.destination_name = parsed_destination;
 	record.source_path      = PathFromUtf8(source_name);
 	return record;
 }

@@ -1966,6 +1966,21 @@ void TestUtimes() {
             !parse_invalid_utf8_metadata("d", "s", nul_claim) &&
             !Common::ParseRenamePointer(nul_pointer),
         "recovery parsing rejects NUL bytes in destination, source, claim and pointer paths");
+  const auto parse_destination_name = [](const std::string& destination) {
+    const std::string metadata = "kyty-rename-v2\nstate=staged\ndestination_length=" +
+                                 std::to_string(destination.size()) +
+                                 "\nsource_length=1\n" + destination + "s";
+    return Common::ParseRenameRecoveryMetadata(metadata);
+  };
+  const auto single_component_destination = parse_destination_name("restored.dat");
+  Check(single_component_destination &&
+            Common::PathToString(single_component_destination->destination_name) ==
+                "restored.dat"
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+            && !parse_destination_name("c:restored.dat")
+#endif
+        ,
+        "recovery destination names must be a single filename component");
   {
     std::error_code relative_ec;
     const auto      relative_cwd = std::filesystem::current_path(relative_ec);
@@ -2072,6 +2087,65 @@ void TestUtimes() {
           "directory scan fails");
     std::filesystem::remove_all(unreadable_mutation_dir);
     std::filesystem::remove(unreadable_mutation_outside);
+  }
+#endif
+#if defined(__linux__)
+  if (geteuid() != 0) {
+    const auto unknown_source_dest_dir =
+        mount_root / "utimes-installing-unknown-source-dest";
+    const auto unknown_source_dir = mount_root / "utimes-installing-unknown-source-src";
+    const auto unknown_source_path = unknown_source_dir / "source";
+    const auto unknown_destination = unknown_source_dest_dir / "destination.dat";
+    std::filesystem::create_directories(unknown_source_dir);
+    Check(create_interrupted_rename_fixture(unknown_source_dest_dir, "destination.dat",
+                                            "installing", {}, unknown_source_path),
+          "create installing unknown-source recovery fixture");
+    std::error_code unknown_error;
+    std::filesystem::rename(unknown_source_dest_dir / "source", unknown_source_path,
+                            unknown_error);
+    std::error_code unknown_link_error;
+    if (!unknown_error) {
+      std::filesystem::create_hard_link(unknown_source_path, unknown_destination,
+                                        unknown_link_error);
+    }
+    std::filesystem::permissions(unknown_source_dir, std::filesystem::perms::owner_read,
+                                 std::filesystem::perm_options::replace, unknown_error);
+    const bool unknown_permissions_ready = !unknown_error && !unknown_link_error;
+    FileSystem::FileStat unknown_stat {};
+    const int unknown_stat_result =
+        unknown_permissions_ready
+            ? FileSystem::KernelStat(
+                  "/savedata0/utimes-installing-unknown-source-dest/destination.dat",
+                  &unknown_stat)
+            : Libs::LibKernel::KERNEL_ERROR_EIO;
+    const bool unknown_unlink_blocked =
+        unknown_permissions_ready &&
+        FileSystem::KernelUnlink(
+            "/savedata0/utimes-installing-unknown-source-dest/destination.dat") ==
+            Libs::LibKernel::KERNEL_ERROR_EIO;
+    const bool unknown_retained =
+        unknown_permissions_ready &&
+        std::filesystem::is_regular_file(unknown_source_dest_dir / ".kyty-rename-0") &&
+        std::filesystem::exists(unknown_source_dest_dir / ".kyty-rename-0.meta") &&
+        std::filesystem::is_regular_file(unknown_destination);
+    std::filesystem::permissions(unknown_source_dir, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, unknown_error);
+    const int unknown_stat_after =
+        FileSystem::KernelStat(
+            "/savedata0/utimes-installing-unknown-source-dest/destination.dat",
+            &unknown_stat);
+    const bool unknown_resolved =
+        unknown_stat_after == OK &&
+        std::filesystem::is_regular_file(unknown_destination) &&
+        !std::filesystem::exists(unknown_source_path) &&
+        !std::filesystem::exists(unknown_source_dest_dir / ".kyty-rename-0") &&
+        !std::filesystem::exists(unknown_source_dest_dir / ".kyty-rename-0.meta");
+    Check(unknown_permissions_ready && unknown_stat_result == OK && unknown_unlink_blocked &&
+              unknown_retained && unknown_resolved,
+          "installing replay retains recovery evidence when the source identity query is "
+          "denied");
+    std::filesystem::remove_all(unknown_source_dest_dir);
+    std::filesystem::remove_all(unknown_source_dir);
   }
 #endif
   const auto open_recovery_dir = mount_root / "utimes-open-recovery";
@@ -4551,6 +4625,7 @@ void TestUtimes() {
     std::error_code reset_error;
     std::filesystem::remove_all(staged_ops_dir, reset_error);
     std::filesystem::create_directories(staged_ops_target / "subdir");
+    std::filesystem::create_directories(staged_ops_target / "empty");
     Common::File child_file;
     if (!child_file.Create(staged_ops_target / "child")) {
       return false;
@@ -4579,6 +4654,17 @@ void TestUtimes() {
             std::filesystem::is_symlink(staged_ops_dir / "alias") &&
             has_rename_recovery_artifact(staged_ops_dir) == false,
         "rmdir reconciles a staged ancestor directory symlink before removing the directory");
+  Check(reset_staged_ops_fixture() &&
+            FileSystem::KernelRmdir("/savedata0/utimes-staged-ancestor-ops/alias/empty/") == OK &&
+            !std::filesystem::exists(staged_ops_target / "empty") &&
+            std::filesystem::is_symlink(staged_ops_dir / "alias") &&
+            has_rename_recovery_artifact(staged_ops_dir) == false,
+        "rmdir reconciles a staged ancestor for a directory-qualified path");
+  Check(reset_staged_ops_fixture() &&
+            FileSystem::KernelRmdir("/savedata0/utimes-staged-ancestor-ops/alias/missing-dir/") ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(staged_ops_target / "missing-dir"),
+        "a genuinely missing directory-qualified rmdir target still reports ENOENT");
   std::filesystem::remove_all(staged_ops_dir);
 
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
@@ -5282,6 +5368,32 @@ void TestUtimes() {
               std::filesystem::file_size(dotdot_nested_victim) == 0,
           "a symlink target resolves directory symlinks before applying parent traversal");
     std::filesystem::remove_all(dotdot_dir);
+  }
+  {
+    const auto canceled_dir = mount_root / "utimes-symlink-canceled";
+    const auto canceled_alias = canceled_dir / "alias";
+    const auto canceled_victim = canceled_dir / "victim";
+    std::filesystem::create_directories(canceled_dir);
+    std::error_code canceled_error;
+    std::filesystem::create_symlink(std::filesystem::path("missing") / ".." / "victim",
+                                    canceled_alias, canceled_error);
+    Common::File canceled_file;
+    Check(!canceled_error && canceled_file.Create(canceled_victim),
+          "create symlink canceled-component fixture");
+    uint32_t canceled_written = 0;
+    canceled_file.Write("keep", 4, &canceled_written);
+    canceled_file.Close();
+    Check(FileSystem::KernelOpen("/savedata0/utimes-symlink-canceled/alias", 0x401, 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::file_size(canceled_victim) == 4,
+          "a symlink target cannot cancel a missing component before parent traversal");
+    std::filesystem::create_directories(canceled_dir / "missing");
+    const int canceled_fd =
+        FileSystem::KernelOpen("/savedata0/utimes-symlink-canceled/alias", 0x401, 0777);
+    Check(canceled_fd >= 3 && FileSystem::KernelClose(canceled_fd) == OK &&
+              std::filesystem::file_size(canceled_victim) == 0,
+          "a symlink target with an existing parent traversal component resolves normally");
+    std::filesystem::remove_all(canceled_dir);
   }
 #endif
 

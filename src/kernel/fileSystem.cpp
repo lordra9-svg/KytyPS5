@@ -582,6 +582,43 @@ static bool GuestPathEndsWithSeparatorAndNamedTarget(std::string_view mounted_na
 	return last != "." && last != "..";
 }
 
+// A symlink target cannot cancel a missing component with "..": native lookup fails at the
+// missing component before applying the parent traversal. Validate each ".." against the real
+// directory state of the components seen so far.
+static bool ValidateSymlinkTargetComponents(const std::filesystem::path& combined) {
+	const auto            root_name = combined.root_name();
+	const auto            root_dir  = combined.root_directory();
+	std::filesystem::path current;
+	for (const auto& component: combined) {
+		if (!root_name.empty() && component == root_name) {
+			current = component;
+			continue;
+		}
+		if (!root_dir.empty() && component == root_dir) {
+			current = combined.root_path();
+			continue;
+		}
+		if (component == ".") {
+			continue;
+		}
+		if (component == "..") {
+			std::error_code canonical_error;
+			const auto      canonical =
+			    std::filesystem::weakly_canonical(current, canonical_error);
+			std::error_code directory_error;
+			if (canonical_error ||
+			    !std::filesystem::is_directory(canonical, directory_error) ||
+			    directory_error) {
+				return false;
+			}
+			current = canonical.parent_path();
+			continue;
+		}
+		current /= component;
+	}
+	return true;
+}
+
 static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::path& path) {
 	constexpr int   kMaxSymlinkDepth = 40;
 	std::error_code error;
@@ -604,6 +641,7 @@ static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::pat
 		if (status_error) {
 			return {};
 		}
+		std::filesystem::path combined;
 		if (target.is_relative()) {
 			auto            parent = current.parent_path();
 			std::error_code parent_error;
@@ -612,10 +650,14 @@ static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::pat
 			}
 			const auto resolved_parent =
 			    std::filesystem::weakly_canonical(parent, parent_error);
-			current = (parent_error ? parent : resolved_parent) / target;
+			combined = (parent_error ? parent : resolved_parent) / target;
 		} else {
-			current = target;
+			combined = target;
 		}
+		if (!ValidateSymlinkTargetComponents(combined)) {
+			return {};
+		}
+		current = combined;
 	}
 	if (depth == kMaxSymlinkDepth) {
 		return {};
@@ -1995,83 +2037,96 @@ static void ReconcileRenameRecoveryFileInternal(
 				// inode. Finish that interrupted source move before retiring the record so the
 				// duplicate source name is removed only when it still holds the recorded source
 				// identity; a foreign or absent source name is left untouched.
-				sys_file_identity_t source_entry_identity {};
-				const bool          source_holds_recorded_identity =
-				    record->source_identity_known &&
+				const bool source_path_differs =
 				    StripTrailingSeparators(record->source_path) !=
-				        StripTrailingSeparators(destination) &&
-				    SysFileGetEntryIdentity(record->source_path, source_entry_identity) &&
-				    source_entry_identity.device == effective_source_identity.device &&
-				    source_entry_identity.inode == effective_source_identity.inode;
-				if (source_holds_recorded_identity) {
-					if (g_mount_points->IsRecoveryPathWritable(source_directory) !=
-					    RecoveryPathAuthorization::Allowed) {
-						// Source replay must not remove an entry from a directory that is no
-						// longer writable through an authorized mount; retain the recovery
-						// record for a later authorized replay.
+				    StripTrailingSeparators(destination);
+				if (record->source_identity_known && source_path_differs) {
+					sys_file_identity_t source_entry_identity {};
+					if (SysFileGetEntryIdentity(record->source_path, source_entry_identity)) {
+						const bool source_holds_recorded_identity =
+						    source_entry_identity.device == effective_source_identity.device &&
+						    source_entry_identity.inode == effective_source_identity.inode;
+						if (source_holds_recorded_identity) {
+							if (g_mount_points->IsRecoveryPathWritable(source_directory) !=
+							    RecoveryPathAuthorization::Allowed) {
+								// Source replay must not remove an entry from a directory that
+								// is no longer writable through an authorized mount; retain the
+								// recovery record for a later authorized replay.
+								report_unresolved();
+								return;
+							}
+							// Detach the source name to a private temp name before checking or
+							// deleting it: a check-then-pathname-remove pair would delete a
+							// foreign entry that a concurrent writer renamed onto the source
+							// name. The detach records a destination binding sidecar so recovery
+							// can verify the destination link even when it lives in another
+							// directory.
+							std::filesystem::path detached_source;
+							std::filesystem::path detached_binding;
+							sys_file_identity_t   detached_binding_identity {};
+							if (!DetachRenameSourceEntry(record->source_path, destination,
+							                             detached_source, detached_binding,
+							                             detached_binding_identity)) {
+								report_unresolved();
+								return;
+							}
+							sys_file_identity_t detached_identity {};
+							if (!SysFileGetEntryIdentity(detached_source, detached_identity)) {
+								// The detached entry cannot be classified; never delete it and
+								// keep the destination binding with it at the private temp name
+								// for a later replay.
+								report_unresolved();
+								return;
+							}
+							if (SameRenameIdentity(detached_identity,
+							                       effective_source_identity, false)) {
+								// The detached entry is the duplicate source link. Confirm the
+								// destination directory first: POSIX directory sync does not
+								// order across directories, so the destination entry must be
+								// durable before the source name is removed.
+								if (!SyncRenameDirectory(directory)) {
+									report_unresolved();
+									return;
+								}
+								PinnedRenameEntry pinned_source;
+								if (!OpenPinnedRenameEntry(detached_source,
+								                           effective_source_identity,
+								                           pinned_source) ||
+								    !RemovePinnedOwnedEntry(detached_source,
+								                            effective_source_identity,
+								                            pinned_source) ||
+								    !SyncRenameDirectory(source_directory) ||
+								    !RemoveRenameTempBinding(detached_binding,
+								                             detached_binding_identity) ||
+								    !SyncRenameDirectory(source_directory)) {
+									report_unresolved();
+									return;
+								}
+							} else {
+								// A different entry replaced the source name and was detached.
+								// Never delete it: restore it to the source name with an atomic
+								// no-replace move. If the source name was recreated concurrently,
+								// keep the replacement at the private temp name with its binding
+								// and retain the record.
+								if (!Common::File::RenameFileNoReplace(detached_source,
+								                                       record->source_path) ||
+								    !RemoveRenameTempBinding(detached_binding,
+								                             detached_binding_identity) ||
+								    !SyncRenameDirectory(source_directory)) {
+									report_unresolved();
+									return;
+								}
+							}
+						}
+						// A foreign source entry is left untouched and the record can retire.
+					} else if (QueryPathEntry(record->source_path) != PathEntryState::Absent) {
+						// The source identity query failed but the source name is present or
+						// cannot be confirmed absent: retain the backup and metadata for a later
+						// retry instead of discarding evidence for a possible duplicate link.
 						report_unresolved();
 						return;
 					}
-					// Detach the source name to a private temp name before checking or
-					// deleting it: a check-then-pathname-remove pair would delete a foreign
-					// entry that a concurrent writer renamed onto the source name. The detach
-					// records a destination binding sidecar so recovery can verify the
-					// destination link even when it lives in another directory.
-					std::filesystem::path detached_source;
-					std::filesystem::path detached_binding;
-					sys_file_identity_t   detached_binding_identity {};
-					if (!DetachRenameSourceEntry(record->source_path, destination,
-					                             detached_source, detached_binding,
-					                             detached_binding_identity)) {
-						report_unresolved();
-						return;
-					}
-					sys_file_identity_t detached_identity {};
-					if (!SysFileGetEntryIdentity(detached_source, detached_identity)) {
-						// The detached entry cannot be classified; never delete it and keep
-						// the destination binding with it at the private temp name for a
-						// later replay.
-						report_unresolved();
-						return;
-					}
-					if (SameRenameIdentity(detached_identity, effective_source_identity,
-					                       false)) {
-						// The detached entry is the duplicate source link. Confirm the
-						// destination directory first: POSIX directory sync does not order
-						// across directories, so the destination entry must be durable
-						// before the source name is removed.
-						if (!SyncRenameDirectory(directory)) {
-							report_unresolved();
-							return;
-						}
-						PinnedRenameEntry pinned_source;
-						if (!OpenPinnedRenameEntry(detached_source, effective_source_identity,
-						                           pinned_source) ||
-						    !RemovePinnedOwnedEntry(detached_source,
-						                            effective_source_identity,
-						                            pinned_source) ||
-						    !SyncRenameDirectory(source_directory) ||
-						    !RemoveRenameTempBinding(detached_binding,
-						                             detached_binding_identity) ||
-						    !SyncRenameDirectory(source_directory)) {
-							report_unresolved();
-							return;
-						}
-					} else {
-						// A different entry replaced the source name and was detached. Never
-						// delete it: restore it to the source name with an atomic no-replace
-						// move. If the source name was recreated concurrently, keep the
-						// replacement at the private temp name with its binding and retain
-						// the record.
-						if (!Common::File::RenameFileNoReplace(detached_source,
-						                                       record->source_path) ||
-						    !RemoveRenameTempBinding(detached_binding,
-						                             detached_binding_identity) ||
-						    !SyncRenameDirectory(source_directory)) {
-							report_unresolved();
-							return;
-						}
-					}
+					// A confirmed absent source name lets the record retire.
 				}
 				remove_backup_and_meta();
 			} else if (entry_matches_record(destination)) {
@@ -6042,8 +6097,13 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 	bool       read_only = false;
 	std::filesystem::path mount_root;
 	std::shared_ptr<Common::ArchiveReader> archive_reader;
-	auto real_name = g_mount_points->ResolvePath(path, &read_only, false, &mount_root,
+	auto real_name = g_mount_points->ResolvePath(path, &read_only, true, &mount_root,
 	                                               false, nullptr, &archive_reader);
+	if (real_name.empty()) {
+		ReconcileRenameBackupsForGuestPath(path, {});
+		real_name = g_mount_points->ResolvePath(path, &read_only, true, &mount_root, false,
+		                                         nullptr, &archive_reader);
+	}
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}

@@ -1188,10 +1188,16 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		// captured. Restore B to the source name with an atomic no-replace link; the original
 		// (A) stays at the destination.
 		if (linkat(AT_FDCWD, capture_path.c_str(), AT_FDCWD, real_src.c_str(), 0) == 0) {
-			// B is reachable at the source name again. Remove the now-duplicate capture name
-			// only after identity verification; if removal fails it has a same-directory link
-			// at the source name so recovery's no-binding branch can retire it.
-			if (!RemoveRenameFallbackTemp(capture_path, capture_identity)) {
+			// B is reachable at the source name again. Make the restored source durable before
+			// removing the duplicate capture name; a crash persisting the unlink but not the
+			// new link would otherwise leave B with no name. If the sync fails, keep capture for
+			// recovery: it shares a same-directory link with the restored source, so recovery's
+			// no-binding branch can retire it later.
+			if (!SyncRenameFallbackDirectory(real_src.parent_path())) {
+				printf("rename fallback: source directory sync failed; left restored capture %s "
+				       "for recovery\n",
+				       capture_path.string().c_str());
+			} else if (!RemoveRenameFallbackTemp(capture_path, capture_identity)) {
 				printf("rename fallback: left restored capture %s for recovery\n",
 				       capture_path.string().c_str());
 			}
