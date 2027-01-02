@@ -46,6 +46,7 @@ struct sys_dir_sync_t {
 	int         fd;
 	bool        sync_filesystem;
 	std::string sync_path;
+	bool        optional;
 };
 
 // Darwin uses BSD timestamp member names.
@@ -472,7 +473,7 @@ static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
 	auto real_path = get_internal_name(path);
 	int  fd = open(real_path.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (fd >= 0) {
-		return new sys_dir_sync_t {fd, false, {}};
+		return new sys_dir_sync_t {fd, false, {}, false};
 	}
 	if (errno != EACCES && errno != EPERM) {
 		return nullptr;
@@ -481,7 +482,7 @@ static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
 	// A caller can rename in a directory without read permission. sync_volume_np reports
 	// volume writeback errors for the filesystem containing the path without requiring a
 	// readable directory handle or listing the directory.
-	return new sys_dir_sync_t {-1, true, real_path.string()};
+	return new sys_dir_sync_t {-1, true, real_path.string(), false};
 #else
 	// A caller can rename in a directory without read permission. Open an unnamed file in that
 	// directory so syncfs can report filesystem writeback errors without requiring a readable
@@ -492,7 +493,7 @@ static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
 		int tmp_fd = openat(dir_fd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
 		close(dir_fd);
 		if (tmp_fd >= 0) {
-			return new sys_dir_sync_t {tmp_fd, true, {}};
+			return new sys_dir_sync_t {tmp_fd, true, {}, false};
 		}
 	}
 #endif
@@ -517,7 +518,7 @@ static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
 				    fstat(ancestor_fd, &ancestor_stat) == 0 &&
 				    ancestor_stat.st_dev == target_stat.st_dev;
 				if (same_filesystem) {
-					return new sys_dir_sync_t {ancestor_fd, true, {}};
+					return new sys_dir_sync_t {ancestor_fd, true, {}, false};
 				}
 				close(ancestor_fd);
 			} else if (errno != EACCES && errno != EPERM) {
@@ -539,11 +540,19 @@ sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path) {
 }
 
 sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path) {
-	return OpenDirSync(path);
+	auto* sync = OpenDirSync(path);
+	if (sync != nullptr) {
+		sync->optional = true;
+	}
+	return sync;
 }
 
 bool SysFileDirSyncEnumerable(const sys_dir_sync_t& sync) {
 	return sync.fd >= 0 && !sync.sync_filesystem;
+}
+
+static bool IsDirSyncUnsupportedError(int error) {
+	return error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS;
 }
 
 bool SysFileSyncDir(sys_dir_sync_t& sync) {
@@ -560,14 +569,31 @@ bool SysFileSyncDir(sys_dir_sync_t& sync) {
 				result = errno;
 			}
 		}
-		return result == 0;
+		if (result == 0) {
+			return true;
+		}
+		return sync.optional && IsDirSyncUnsupportedError(result);
 #elif defined(SYS_syncfs)
-		return sync.fd >= 0 && syscall(SYS_syncfs, sync.fd) == 0;
+		if (sync.fd < 0) {
+			return false;
+		}
+		if (syscall(SYS_syncfs, sync.fd) == 0) {
+			return true;
+		}
+		const int error = errno;
+		return sync.optional && IsDirSyncUnsupportedError(error);
 #else
 		return false;
 #endif
 	}
-	return sync.fd >= 0 && fsync(sync.fd) == 0;
+	if (sync.fd < 0) {
+		return false;
+	}
+	if (fsync(sync.fd) == 0) {
+		return true;
+	}
+	const int error = errno;
+	return sync.optional && IsDirSyncUnsupportedError(error);
 }
 
 void SysFileCloseDirSync(sys_dir_sync_t* sync) {

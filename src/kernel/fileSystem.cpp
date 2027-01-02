@@ -33,6 +33,7 @@
 #include <random>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -84,6 +85,49 @@ enum class RecoveryPathAuthorization {
 
 static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::path& path);
 static std::filesystem::path StripTrailingSeparators(std::filesystem::path path);
+static std::filesystem::path AbsoluteCanonicalHostPath(const std::filesystem::path& path);
+
+// Directories confirmed clean by read-only lookup scans since the last mount change. The map
+// is guarded by g_file_mutation_mutex; each entry records the mount generation it was cached
+// in so mount changes clear stale entries on next access.
+static std::unordered_map<std::string, uint64_t> g_clean_recovery_directories;
+static std::atomic<uint64_t>                     g_mount_change_generation {0};
+static uint64_t                                  g_recovery_cache_generation = 0;
+
+static void PruneRenameRecoveryCacheGeneration() {
+	const auto generation = g_mount_change_generation.load(std::memory_order_acquire);
+	if (g_recovery_cache_generation != generation) {
+		g_clean_recovery_directories.clear();
+		g_recovery_cache_generation = generation;
+	}
+}
+
+static std::string RenameRecoveryDirectoryCacheKey(const std::filesystem::path& directory) {
+	const auto canonical = StripTrailingSeparators(AbsoluteCanonicalHostPath(directory));
+	if (canonical.empty()) {
+		return {};
+	}
+	sys_file_identity_t identity {};
+	if (!SysFileGetIdentity(canonical, identity)) {
+		return {};
+	}
+	// Include the directory identity so a removed and recreated directory path is not treated
+	// as the previously cached clean directory.
+	return Common::PathToString(canonical) + "\n" + std::to_string(identity.device) + ":" +
+	       std::to_string(identity.inode);
+}
+
+// Drop a directory from the read-only lookup scan cache. Callers hold g_file_mutation_mutex.
+static void InvalidateRenameRecoveryDirectory(const std::filesystem::path& directory) {
+	if (directory.empty()) {
+		return;
+	}
+	PruneRenameRecoveryCacheGeneration();
+	const auto key = RenameRecoveryDirectoryCacheKey(directory);
+	if (!key.empty()) {
+		g_clean_recovery_directories.erase(key);
+	}
+}
 
 class MountPoints {
 public:
@@ -367,6 +411,7 @@ void FileDescriptors::CloseAll() {
 void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point,
                         bool read_only) {
 	Common::LockGuard lock(m_mutex);
+	g_mount_change_generation.fetch_add(1, std::memory_order_acq_rel);
 
 	auto point_str  = Common::FixDirectorySlash(point);
 
@@ -385,6 +430,7 @@ void MountPoints::Mount(const std::filesystem::path& folder, const std::string& 
 
 void MountPoints::Umount(const std::string& folder_or_point) {
 	Common::LockGuard lock(m_mutex);
+	g_mount_change_generation.fetch_add(1, std::memory_order_acq_rel);
 
 	auto folder_or_point_str = Common::FixDirectorySlash(folder_or_point);
 
@@ -537,8 +583,44 @@ static bool GuestPathEndsWithSeparatorAndNamedTarget(std::string_view mounted_na
 }
 
 static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::path& path) {
+	constexpr int   kMaxSymlinkDepth = 40;
 	std::error_code error;
-	auto            canonical = std::filesystem::weakly_canonical(path, error);
+	auto            current = path;
+	int             depth   = 0;
+	for (; depth < kMaxSymlinkDepth; ++depth) {
+		std::error_code    status_error;
+		const auto         status = std::filesystem::symlink_status(current, status_error);
+		if (status_error) {
+			if (status_error == std::errc::no_such_file_or_directory ||
+			    status_error == std::errc::not_a_directory) {
+				break;
+			}
+			return {};
+		}
+		if (!std::filesystem::is_symlink(status)) {
+			break;
+		}
+		const auto target = std::filesystem::read_symlink(current, status_error);
+		if (status_error) {
+			return {};
+		}
+		if (target.is_relative()) {
+			auto            parent = current.parent_path();
+			std::error_code parent_error;
+			if (parent.empty()) {
+				parent = std::filesystem::path(".");
+			}
+			const auto resolved_parent =
+			    std::filesystem::weakly_canonical(parent, parent_error);
+			current = ((parent_error ? parent : resolved_parent) / target).lexically_normal();
+		} else {
+			current = target.lexically_normal();
+		}
+	}
+	if (depth == kMaxSymlinkDepth) {
+		return {};
+	}
+	auto canonical = std::filesystem::weakly_canonical(current, error);
 	if (error) {
 		return {};
 	}
@@ -662,6 +744,7 @@ struct RenameDirSync {
 static bool WriteRenameRecoveryMetadata(const std::filesystem::path& meta_path,
                                         const std::string&           contents,
                                         sys_dir_sync_t&              dir_sync) {
+	InvalidateRenameRecoveryDirectory(meta_path.parent_path());
 	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
 		const auto temp_path = Common::PathFromUtf8(Common::PathToString(meta_path) +
 		                                            ".tmp-" + std::to_string(attempt));
@@ -882,6 +965,7 @@ static std::filesystem::path ResolveRenameTempBindingDestination(
 static bool WriteRenameTempBinding(const std::filesystem::path& binding_path,
                                    const std::filesystem::path& destination,
                                    sys_file_identity_t&         binding_identity) {
+	InvalidateRenameRecoveryDirectory(binding_path.parent_path());
 	const auto resolved_destination = ResolveRenameTempBindingDestination(destination);
 	if (resolved_destination.empty()) {
 		return false;
@@ -920,6 +1004,7 @@ static bool RemoveRenameTempBinding(const std::filesystem::path& binding_path,
 		// path; there is nothing to remove.
 		return true;
 	}
+	InvalidateRenameRecoveryDirectory(binding_path.parent_path());
 	PinnedRenameEntry pinned;
 	return OpenPinnedRenameEntry(binding_path, binding_identity, pinned) &&
 	       RemovePinnedOwnedEntry(binding_path, binding_identity, pinned);
@@ -1036,6 +1121,7 @@ static bool DetachRenameSourceEntry(const std::filesystem::path& source_path,
 	const auto            binding_destination = ResolveRenameTempBindingDestination(destination_path);
 	const bool            binding_expected    = !binding_destination.empty();
 	const auto directory = source_path.parent_path();
+	InvalidateRenameRecoveryDirectory(directory);
 	for (uint64_t attempt = 0; attempt < 1024; ++attempt) {
 		const auto candidate =
 		    directory /
@@ -1392,18 +1478,11 @@ static void ReconcileRenameRecoveryFileInternal(
     int                                    depth,
     std::vector<UnresolvedRenameRecovery>& unresolved) {
 	const auto directory = meta_path.parent_path();
+	InvalidateRenameRecoveryDirectory(directory);
 	if (g_mount_points == nullptr ||
 	    g_mount_points->IsRecoveryPathWritable(directory) !=
 	        RecoveryPathAuthorization::Allowed) {
-		if (const auto record = [&]() -> std::optional<RenameRecoveryRecord> {
-			    std::string ignored;
-			    if (!ReadRenameRecoveryFile(meta_path, ignored)) {
-				    return std::nullopt;
-			    }
-			    return ParseRenameRecoveryMetadata(ignored);
-		    }()) {
-			unresolved.push_back({meta_path, record->destination_name, record->source_path});
-		}
+		InspectRenameRecoveryFileReadOnly(meta_path, depth, unresolved);
 		return;
 	}
 	std::string contents;
@@ -1504,6 +1583,7 @@ static void ReconcileRenameRecoveryFileInternal(
 	const auto backup_path = directory / backup_name;
 	const auto destination = directory / record->destination_name;
 	const auto source_directory = record->source_path.parent_path();
+	InvalidateRenameRecoveryDirectory(source_directory);
 	const bool cross_directory =
 	    StripTrailingSeparators(source_directory) != StripTrailingSeparators(directory);
 	const auto sync_recovery_directories = [&]() {
@@ -2122,6 +2202,7 @@ static bool RetireRenameNoReplaceDuplicateTemps(
 	if (authorization != RecoveryPathAuthorization::Allowed) {
 		return false;
 	}
+	InvalidateRenameRecoveryDirectory(directory);
 	std::error_code                iterator_error;
 	std::filesystem::directory_iterator iterator(directory, iterator_error);
 	if (iterator_error) {
@@ -2210,6 +2291,7 @@ static void ReconcileRenameNoReplaceTempEntry(
 	if (QueryPathEntry(path) == PathEntryState::Absent) {
 		return;
 	}
+	InvalidateRenameRecoveryDirectory(path.parent_path());
 	const auto binding_path  = Common::RenameNoReplaceTempBindingPath(path);
 	const auto binding_state = QueryPathEntry(binding_path);
 	if (binding_state == PathEntryState::Unknown) {
@@ -2235,6 +2317,7 @@ static void ReconcileRenameNoReplaceTempEntry(
 		}
 		const auto bound        = Common::PathFromUtf8(binding_contents);
 		const auto bound_parent = bound.parent_path();
+		InvalidateRenameRecoveryDirectory(bound_parent);
 		const auto temp_name    = Common::PathToString(path.filename());
 		if (bound_parent.empty() ||
 		    (SameHostPath(bound_parent, path.parent_path()) &&
@@ -2402,6 +2485,7 @@ static void ReconcileRenameNoReplaceTempBindingEntry(
 	if (authorization != RecoveryPathAuthorization::Allowed) {
 		return;
 	}
+	InvalidateRenameRecoveryDirectory(path.parent_path());
 	std::string         binding_contents;
 	sys_file_identity_t binding_identity {};
 	if (!ReadRenameTempBinding(path, binding_contents, binding_identity) ||
@@ -2410,6 +2494,7 @@ static void ReconcileRenameNoReplaceTempBindingEntry(
 	}
 	const auto bound        = Common::PathFromUtf8(binding_contents);
 	const auto bound_parent = bound.parent_path();
+	InvalidateRenameRecoveryDirectory(bound_parent);
 	const auto temp_path    = Common::PathFromUtf8(Common::PathToString(path).substr(
 	    0, Common::PathToString(path).size() -
 	           Common::kRenameNoReplaceTempBindingSuffix.size()));
@@ -2445,6 +2530,7 @@ static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::pat
 	if (g_mount_points == nullptr || directory.empty()) {
 		return;
 	}
+	InvalidateRenameRecoveryDirectory(directory);
 	const auto authorization = g_mount_points->IsRecoveryPathWritable(directory);
 	if (authorization != RecoveryPathAuthorization::Allowed) {
 		return;
@@ -2493,16 +2579,19 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
 	ReconcileRenameBackupsResult result;
 	if (g_mount_points == nullptr) {
 		result.scan_failed = true;
+		InvalidateRenameRecoveryDirectory(directory);
 		return result;
 	}
 	const auto authorization = g_mount_points->IsRecoveryPathWritable(directory);
 	if (authorization == RecoveryPathAuthorization::Unknown) {
 		result.scan_failed = true;
+		InvalidateRenameRecoveryDirectory(directory);
 		return result;
 	}
 	const auto directory_state = QueryPathEntry(directory);
 	if (directory_state == PathEntryState::Unknown) {
 		result.scan_failed = true;
+		InvalidateRenameRecoveryDirectory(directory);
 		return result;
 	}
 	if (directory_state == PathEntryState::Absent) {
@@ -2515,6 +2604,7 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
 	std::filesystem::directory_iterator iterator(directory, iterator_error);
 	if (iterator_error) {
 		result.scan_failed = true;
+		InvalidateRenameRecoveryDirectory(directory);
 		return result;
 	}
 	for (; iterator != std::filesystem::directory_iterator();
@@ -2561,6 +2651,9 @@ static ReconcileRenameBackupsResult ReconcileRenameBackupsCollect(
 	}
 	if (iterator_error) {
 		result.scan_failed = true;
+	}
+	if (result.scan_failed || !result.unresolved.empty()) {
+		InvalidateRenameRecoveryDirectory(directory);
 	}
 	return result;
 }
@@ -2701,7 +2794,20 @@ static void ReconcileRenameBackupAncestorsLocked(
 		if (visited != nullptr) {
 			visited->push_back(directory);
 		}
-		ReconcileRenameBackups(directory);
+		PruneRenameRecoveryCacheGeneration();
+		const auto cache_key = RenameRecoveryDirectoryCacheKey(directory);
+		if (!cache_key.empty() && g_clean_recovery_directories.contains(cache_key)) {
+			continue;
+		}
+		auto scan = ReconcileRenameBackupsCollect(directory);
+		if (!cache_key.empty()) {
+			if (!scan.scan_failed && scan.unresolved.empty()) {
+				g_clean_recovery_directories.insert_or_assign(cache_key,
+				                                              g_recovery_cache_generation);
+			} else {
+				g_clean_recovery_directories.erase(cache_key);
+			}
+		}
 	}
 }
 
@@ -2775,7 +2881,20 @@ static void ReconcileRenameBackupsForDirectory(const std::filesystem::path& dire
 		return;
 	}
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
-	ReconcileRenameBackups(directory);
+	PruneRenameRecoveryCacheGeneration();
+	const auto cache_key = RenameRecoveryDirectoryCacheKey(directory);
+	if (!cache_key.empty() && g_clean_recovery_directories.contains(cache_key)) {
+		return;
+	}
+	auto scan = ReconcileRenameBackupsCollect(directory);
+	if (!cache_key.empty()) {
+		if (!scan.scan_failed && scan.unresolved.empty()) {
+			g_clean_recovery_directories.insert_or_assign(cache_key,
+			                                              g_recovery_cache_generation);
+		} else {
+			g_clean_recovery_directories.erase(cache_key);
+		}
+	}
 }
 
 // Reconcile pending recovery records in the existing ancestor directories of a guest path
@@ -4878,6 +4997,8 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 
 	// Serialize guest filesystem mutations and destination backup through cleanup.
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
+	InvalidateRenameRecoveryDirectory(real_from.parent_path());
+	InvalidateRenameRecoveryDirectory(real_to.parent_path());
 	// Reconcile both governing mounts (all existing ancestors up to each mount root) and
 	// refuse to move or overwrite a target whose unresolved recovery record could not reach a
 	// terminal state: renaming the destination away or another entry onto it would destroy the

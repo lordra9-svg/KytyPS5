@@ -5082,6 +5082,37 @@ void TestUtimes() {
           "untouched");
     std::filesystem::remove(f2_outside_link, f2_link_error);
     std::filesystem::remove(f2_outside, f2_link_error);
+#ifndef _WIN32
+    const auto f2_outside_dangling =
+        mount_root.parent_path() /
+        (mount_root.filename().string() + "-utimes-open-outside-dangling.dat");
+    std::filesystem::remove(f2_outside_dangling, f2_link_error);
+    const auto f2_outside_dangling_link = f2_flags_dir / "outward-dangling";
+    std::filesystem::create_symlink(f2_outside_dangling, f2_outside_dangling_link,
+                                    f2_link_error);
+    Check(!f2_link_error &&
+              FileSystem::KernelOpen("/savedata0/utimes-f2-open-flags/outward-dangling",
+                                     0x202, 0666) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+              !std::filesystem::exists(f2_outside_dangling) &&
+              std::filesystem::is_symlink(f2_outside_dangling_link),
+          "O_CREAT through an outward dangling symlink is rejected and creates nothing");
+    std::filesystem::remove(f2_outside_dangling_link, f2_link_error);
+
+    const auto f2_inside_dangling_target = f2_flags_dir / "created-via-dangling.dat";
+    const auto f2_inside_dangling_link = f2_flags_dir / "inward-dangling";
+    std::filesystem::remove(f2_inside_dangling_target, f2_link_error);
+    std::filesystem::create_symlink(f2_inside_dangling_target, f2_inside_dangling_link,
+                                    f2_link_error);
+    const int f2_inside_dangling_fd = FileSystem::KernelOpen(
+        "/savedata0/utimes-f2-open-flags/inward-dangling", 0x202, 0666);
+    Check(!f2_link_error && f2_inside_dangling_fd >= 3 &&
+              FileSystem::KernelClose(f2_inside_dangling_fd) == OK &&
+              std::filesystem::is_regular_file(f2_inside_dangling_target) &&
+              std::filesystem::is_symlink(f2_inside_dangling_link),
+          "O_CREAT through an inward dangling symlink creates the inside target");
+    std::filesystem::remove(f2_inside_dangling_link, f2_link_error);
+    std::filesystem::remove(f2_inside_dangling_target, f2_link_error);
+#endif
     std::filesystem::remove_all(f2_flags_dir);
 
     const auto f2_recover_dir = mount_root / "utimes-f2-open-recovery";
@@ -5112,6 +5143,33 @@ void TestUtimes() {
               !std::filesystem::exists(f2_alias_dir / ".kyty-rename-0.meta"),
           "O_CREAT open reconciles a staged directory symlink and creates in its target");
     std::filesystem::remove_all(f2_alias_dir);
+  }
+
+  // A read-only lookup caches clean directories, but a mutation guard must still full-scan
+  // and block recovery evidence created later by another host process.
+  {
+    const auto cache_dir = mount_root / "utimes-clean-cache-dir";
+    std::filesystem::create_directories(cache_dir);
+    const auto cache_existing = cache_dir / "existing.dat";
+    {
+      Common::File existing;
+      Check(existing.Create(cache_existing), "create clean-cache lookup fixture");
+      existing.Close();
+    }
+    const int cache_lookup_fd =
+        FileSystem::KernelOpen("/savedata0/utimes-clean-cache-dir/existing.dat", 0, 0);
+    Check(cache_lookup_fd >= 3 && FileSystem::KernelClose(cache_lookup_fd) == OK,
+          "clean lookup populates the recovery directory cache");
+    Check(create_interrupted_rename_fixture(cache_dir, "blocked-dir", "rolling_back"),
+          "create later host recovery fixture in cached clean directory");
+    std::filesystem::create_directories(cache_dir / "blocked-dir");
+    Check(FileSystem::KernelOpen("/savedata0/utimes-clean-cache-dir/blocked-dir/created.dat",
+                                 0x202, 0666) == Libs::LibKernel::KERNEL_ERROR_EIO &&
+              !std::filesystem::exists(cache_dir / "blocked-dir" / "created.dat") &&
+              std::filesystem::is_regular_file(cache_dir / ".kyty-rename-0") &&
+              std::filesystem::exists(cache_dir / ".kyty-rename-0.meta"),
+          "mutation guard full-scans despite a cached-clean lookup and creates nothing");
+    std::filesystem::remove_all(cache_dir);
   }
 
   // A longer symlink spelling of the same backing directory must not decide mount
