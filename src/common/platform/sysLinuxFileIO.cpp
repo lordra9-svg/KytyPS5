@@ -1003,13 +1003,54 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 			close_dst();
 			return false;
 		}
+		struct stat capture_info {};
+		if (lstat(capture_path.c_str(), &capture_info) != 0) {
+			// The captured entry state cannot be confirmed. Preserve capture, candidate and
+			// binding for recovery and report failure.
+			printf("rename fallback: capture state unknown; left %s for recovery\n",
+			       capture_path.string().c_str());
+			close_dst();
+			return false;
+		}
+		if (S_ISDIR(capture_info.st_mode)) {
+			// A directory replacement cannot be hard-linked back, and this host has no atomic
+			// no-replace directory move. Restore the captured directory with rename() only
+			// after lstat confirms the source name is absent; a source name present at the
+			// check is never overwritten, though a writer that recreates it in the
+			// check-to-rename window can still be replaced. When the source name is present
+			// or the rename fails, preserve the captured directory at its private name with
+			// the candidate binding and report failure instead of claiming success.
+			struct stat source_present {};
+			if (lstat(real_src.c_str(), &source_present) == 0 || errno != ENOENT) {
+				printf("rename fallback: source name present; left captured directory %s "
+				       "for recovery\n",
+				       capture_path.string().c_str());
+				close_dst();
+				return false;
+			}
+			if (rename(capture_path.string().c_str(), real_src.string().c_str()) != 0) {
+				printf("rename fallback: failed to restore captured directory %s\n",
+				       capture_path.string().c_str());
+				close_dst();
+				return false;
+			}
+			// The replacement directory is back at the source name; the original (A) at the
+			// bound candidate is a duplicate of the destination and the classification below
+			// retires it.
+			temp_path     = candidate;
+			moved_to_temp = true;
+			break;
+		}
 		if (RenameFallbackSameIdentity(capture_identity, src_identity)) {
 			// The source name still held the original (A); capture is another duplicate link.
-			// Remove it only after identity verification. If removal fails it is a duplicate
-			// of the bound candidate and recovery retires it as a same-directory temp link.
+			// Remove it only after identity verification. If removal fails, keep the bound
+			// candidate and its binding so recovery retires the capture duplicate first
+			// through its same-directory link to candidate and then the bound candidate.
 			if (!RemoveRenameFallbackTemp(capture_path, src_identity)) {
 				printf("rename fallback: left duplicate capture %s for recovery\n",
 				       capture_path.string().c_str());
+				close_dst();
+				return true;
 			}
 			temp_path     = candidate;
 			moved_to_temp = true;

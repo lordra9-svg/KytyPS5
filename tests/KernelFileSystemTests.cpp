@@ -729,6 +729,7 @@ void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
   FileSystem::Umount("/utimesdot");
   std::filesystem::remove_all(dot_unresolved_dir);
 
+#ifndef _WIN32
   const auto symlink_cwd = parent / "cwd";
   const auto symlink_alias = symlink_cwd / "alias";
   const auto symlink_real = parent / "real";
@@ -772,6 +773,7 @@ void TestRelativeMountRenameStaging(const std::filesystem::path &root) {
   FileSystem::Umount("/utimessymlink");
   std::filesystem::remove_all(symlink_cwd);
   std::filesystem::remove_all(symlink_real);
+#endif
 
   const auto replay_source = replay_dir / "source";
   const auto replay_destination = replay_dir / "destination.dat";

@@ -1010,6 +1010,9 @@ static bool RenameNoReplaceFallbackArtifactsPresent(const std::filesystem::path&
 			return true;
 		}
 	}
+	if (iterator_error) {
+		return true;
+	}
 	return false;
 }
 
@@ -2108,14 +2111,14 @@ static bool RenameRecoveryHasSameDirectoryLink(const std::filesystem::path& dire
 
 // Retire any other private no-replace temp entries in directory that still name the verified
 // duplicate identity (for example the unpublished capture name left by the two-name atomic
-// detach when a crash happened after the source name moved). The bound destination is
-// re-verified before every removal and only an entry whose identity matches and whose link
-// count is at least two is removed; a foreign or unconfirmed entry is never touched.
-static bool RetireRenameNoReplaceDuplicateTemps(const std::filesystem::path& directory,
-                                                const std::filesystem::path& bound,
-                                                const std::filesystem::path& excluded,
-                                                const sys_file_identity_t&   identity,
-                                                RecoveryPathAuthorization authorization) {
+// detach when a crash happened after the source name moved). The bound destination and the
+// caller-owned exclusion are never removed, the bound destination is re-verified before every
+// removal, and only an entry whose identity matches and whose link count is at least two is
+// removed; a foreign or unconfirmed entry is never touched.
+static bool RetireRenameNoReplaceDuplicateTemps(
+    const std::filesystem::path& directory, const std::filesystem::path& bound,
+    const std::filesystem::path& excluded, const std::filesystem::path& caller_excluded,
+    const sys_file_identity_t& identity, RecoveryPathAuthorization authorization) {
 	if (authorization != RecoveryPathAuthorization::Allowed) {
 		return false;
 	}
@@ -2131,7 +2134,9 @@ static bool RetireRenameNoReplaceDuplicateTemps(const std::filesystem::path& dir
 			return false;
 		}
 		const auto entry_path = iterator->path();
-		if (SameHostPath(entry_path, excluded)) {
+		if (SameHostPath(entry_path, bound) || SameHostPath(entry_path, excluded) ||
+		    (!caller_excluded.empty() &&
+		     SameHostPath(entry_path, caller_excluded))) {
 			continue;
 		}
 		if (!IsRenameNoReplaceTempName(Common::PathToString(entry_path.filename()))) {
@@ -2168,6 +2173,9 @@ static bool RetireRenameNoReplaceDuplicateTemps(const std::filesystem::path& dir
 			continue;
 		}
 	}
+	if (iterator_error) {
+		return false;
+	}
 	return ok;
 }
 
@@ -2184,7 +2192,8 @@ static bool RetireRenameNoReplaceTempWithStaleBinding(
 // delete anything.
 static void ReconcileRenameNoReplaceTempEntry(
     const std::filesystem::path& path, RecoveryPathAuthorization authorization,
-    std::vector<UnresolvedRenameRecovery>& unresolved) {
+    std::vector<UnresolvedRenameRecovery>& unresolved,
+    const std::filesystem::path& excluded = {}) {
 	if (QueryPathEntry(path) == PathEntryState::Absent) {
 		return;
 	}
@@ -2259,20 +2268,23 @@ static void ReconcileRenameNoReplaceTempEntry(
 			unresolved.push_back({path, {}, {}});
 			return;
 		}
-		if (!SyncRenameDirectory(bound_parent) ||
-		    !RemovePinnedOwnedEntry(path, identity, pinned) ||
-		    !SyncRenameDirectory(path.parent_path())) {
+		if (!SyncRenameDirectory(bound_parent)) {
 			unresolved.push_back({path, {}, {}});
 			return;
 		}
-		if (!RetireRenameNoReplaceDuplicateTemps(path.parent_path(), bound, path, identity,
-		                                         authorization)) {
+		// Retire other same-directory duplicates while the bound temp and its binding still
+		// exist: a duplicate capture can then be confirmed through the bound temp link, and a
+		// failed cleanup keeps both entries associated for a later scan.
+		if (!RetireRenameNoReplaceDuplicateTemps(path.parent_path(), bound, path, excluded,
+		                                         identity, authorization)) {
 			// Another same-directory duplicate could not be confirmed or retired; keep the
-			// binding for a later scan and block mutations.
+			// bound temp and its binding for a later scan and block mutations.
 			unresolved.push_back({path, {}, {}});
 			return;
 		}
-		if (!RemoveRenameTempBinding(binding_path, binding_identity) ||
+		if (!RemovePinnedOwnedEntry(path, identity, pinned) ||
+		    !SyncRenameDirectory(path.parent_path()) ||
+		    !RemoveRenameTempBinding(binding_path, binding_identity) ||
 		    !SyncRenameDirectory(path.parent_path())) {
 			unresolved.push_back({path, {}, {}});
 		}
@@ -2441,7 +2453,8 @@ static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::pat
 			    SameHostPath(iterator->path(), excluded_temp)) {
 				continue;
 			}
-			ReconcileRenameNoReplaceTempEntry(iterator->path(), authorization, ignored);
+			ReconcileRenameNoReplaceTempEntry(iterator->path(), authorization, ignored,
+			                                  excluded_temp);
 			continue;
 		}
 		if (Common::IsRenameNoReplaceTempBindingName(name)) {
@@ -2452,6 +2465,9 @@ static void ReconcileRenameNoReplaceFallbackArtifacts(const std::filesystem::pat
 				                                         ignored);
 			}
 		}
+	}
+	if (iterator_error) {
+		return;
 	}
 }
 
