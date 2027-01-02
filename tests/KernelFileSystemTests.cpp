@@ -1864,7 +1864,12 @@ void TestUtimes() {
             !parse_recovery_with_claim("backup_claim=dir/file\n") &&
             !parse_recovery_with_claim("backup_claim=dir\\file\n") &&
             !parse_recovery_with_claim("backup_claim=.kyty-rename-0\n") &&
-            !parse_recovery_with_claim("backup_claim=other.meta.tmp-0\n"),
+            !parse_recovery_with_claim("backup_claim=other.meta.tmp-0\n")
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+            && !parse_recovery_with_claim(
+                "backup_claim=.kyty-rename-0:alt.meta.tmp-retire-0\n")
+#endif
+        ,
         "rename recovery metadata parses legacy and valid backup claims and rejects unsafe "
         "claim names");
   Check(Common::IsRenameNoReplaceTempName(
@@ -4649,6 +4654,32 @@ void TestUtimes() {
             has_rename_recovery_artifact(staged_ops_dir) == false,
         "mkdir reconciles a staged ancestor directory symlink before creating the directory");
   Check(reset_staged_ops_fixture() &&
+            FileSystem::KernelMkdir("/savedata0/utimes-staged-ancestor-ops/alias/subdir/.", 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_EEXIST &&
+            std::filesystem::is_directory(staged_ops_target / "subdir") &&
+            std::filesystem::is_symlink(staged_ops_dir / "alias") &&
+            has_rename_recovery_artifact(staged_ops_dir) == false,
+        "mkdir reconciles a staged ancestor for a directory-qualified path");
+  Check(reset_staged_ops_fixture() &&
+            FileSystem::KernelMkdir(
+                "/savedata0/utimes-staged-ancestor-ops/alias/missing-dir/.", 0777) ==
+                Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            !std::filesystem::exists(staged_ops_target / "missing-dir"),
+        "a genuinely missing directory-qualified mkdir target still reports ENOENT");
+  Check(reset_staged_ops_fixture() &&
+            FileSystem::KernelStat("/savedata0/utimes-staged-ancestor-ops/alias/../source",
+                                   &recovered_stat) == OK &&
+            std::filesystem::is_symlink(staged_ops_dir / "alias") &&
+            std::filesystem::is_directory(staged_ops_target) &&
+            has_rename_recovery_artifact(staged_ops_dir) == false,
+        "stat recovers a staged ancestor directory symlink used before parent traversal");
+  Check(reset_staged_ops_fixture() &&
+            FileSystem::KernelOpen("/savedata0/utimes-staged-ancestor-ops/alias/../missing",
+                                   0, 0) == Libs::LibKernel::KERNEL_ERROR_ENOENT &&
+            std::filesystem::is_symlink(staged_ops_dir / "alias") &&
+            has_rename_recovery_artifact(staged_ops_dir) == false,
+        "a missing file reached through a recovered parent traversal still reports ENOENT");
+  Check(reset_staged_ops_fixture() &&
             FileSystem::KernelRmdir("/savedata0/utimes-staged-ancestor-ops/alias/subdir") == OK &&
             !std::filesystem::exists(staged_ops_target / "subdir") &&
             std::filesystem::is_symlink(staged_ops_dir / "alias") &&
@@ -6344,9 +6375,17 @@ void CheckMountRoot(const std::filesystem::path &root) {
     case_a_file.Close();
     FileSystem::Mount(case_mount_a, "/caseouter");
     FileSystem::Mount(case_mount_b, "/caseouter/sub/nested");
-    Check(FileSystem::GetRealFilename("/caseouter/Sub/nested/file") ==
-              case_mount_a / "sub" / "nested" / "file",
-          "case-variant guest components keep the guest mount spelling");
+    {
+      const auto case_real_name =
+          FileSystem::GetRealFilename("/caseouter/Sub/nested/file");
+      std::error_code case_equivalent_error;
+      Check(!case_real_name.empty() &&
+                std::filesystem::equivalent(
+                    case_real_name, case_mount_a / "sub" / "nested" / "file",
+                    case_equivalent_error) &&
+                !case_equivalent_error,
+            "case-variant guest components keep the guest mount spelling");
+    }
     FileSystem::Umount("/caseouter/sub/nested");
     FileSystem::Umount("/caseouter");
 

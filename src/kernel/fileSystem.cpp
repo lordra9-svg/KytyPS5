@@ -3261,7 +3261,40 @@ std::filesystem::path MountPoints::ResolvePathInternal(
 			    Common::IsArchivePath(current_mount->dir) && current_mount->archive != nullptr
 			        ? Common::GetArchiveInfo(current_mount->archive, current_host)
 			        : Common::File::GetInfo(current_host);
-			if (!info || info->is_file) {
+			if (!info) {
+				// A missing component before ".." fails resolution, but the walk still knows
+				// its governing mount and deepest existing directory, so a staged ancestor
+				// directory symlink can be replayed before the caller retries.
+				if (trace != nullptr && current_mount != nullptr) {
+					trace->mount = current_mount;
+					trace->deepest_existing_dir = [&]() -> std::filesystem::path {
+						const auto root = StripTrailingSeparators(current_mount->dir);
+						if (!root.empty() && !Common::IsArchivePath(current_mount->dir)) {
+							auto current = StripTrailingSeparators(current_host);
+							while (!current.empty() &&
+							       IsHostPathLexicallyWithin(current, root)) {
+								std::error_code directory_error;
+								if (std::filesystem::is_directory(current, directory_error) &&
+								    !directory_error) {
+									return current;
+								}
+								if (SameHostPath(current, root) ||
+								    !current.has_parent_path()) {
+									break;
+								}
+								const auto parent = current.parent_path();
+								if (parent == current) {
+									break;
+								}
+								current = parent;
+							}
+						}
+						return {};
+					}();
+				}
+				return {};
+			}
+			if (info->is_file) {
 				return abort_walk();
 			}
 			bool at_mount_root = false;
@@ -6002,6 +6035,11 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 	auto real_name =
 	    g_mount_points->ResolvePath(path, &read_only, true, &mount_root, false, nullptr,
 	                                &archive_reader);
+	if (real_name.empty()) {
+		ReconcileRenameBackupsForGuestPath(path, {});
+		real_name = g_mount_points->ResolvePath(path, &read_only, true, &mount_root, false,
+		                                         nullptr, &archive_reader);
+	}
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}

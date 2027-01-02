@@ -314,6 +314,9 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 			if (value.empty() || value == "." || value == ".." ||
 			    value.find('\0') != std::string_view::npos ||
 			    value.find_first_of("/\\") != std::string_view::npos ||
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			    value.find(':') != std::string_view::npos ||
+#endif
 			    !IsRenameRecoveryName(value) || !IsRenameTempName(value) ||
 			    !IsValidUtf8(value)) {
 				return {};
