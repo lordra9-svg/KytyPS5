@@ -1526,7 +1526,7 @@ static void ReconcileRenameRecoveryFileInternal(
 	sys_file_identity_t effective_backup_identity = record->backup_identity;
 	if (record->dir_identity_known) {
 		sys_file_identity_t current_dir_identity {};
-		if (SysFileGetEntryIdentity(directory, current_dir_identity) &&
+		if (SysFileGetIdentity(directory, current_dir_identity) &&
 		    current_dir_identity.inode == record->dir_identity.inode &&
 		    current_dir_identity.device != record->dir_identity.device) {
 			const auto translate_device = [&](sys_file_identity_t& identity) {
@@ -1626,7 +1626,7 @@ static void ReconcileRenameRecoveryFileInternal(
 		// on this replay stays consistent for a later replay after another remount.
 		sys_file_identity_t current_dir_identity {};
 		const bool current_dir_identity_known =
-		    SysFileGetEntryIdentity(directory, current_dir_identity);
+		    SysFileGetIdentity(directory, current_dir_identity);
 		const std::string claim_metadata = SerializeRenameRecoveryMetadata(
 		    Common::PathToString(record->destination_name),
 		    Common::PathToString(record->source_path), record->state,
@@ -5058,10 +5058,11 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	                                                 RenameRecoveryState state,
 	                                                 std::string_view    backup_claim = {}) {
 		// The recovery metadata lives in the destination directory; record that directory's
-		// identity so a later replay can translate a changed host st_dev.
+		// identity so a later replay can translate a changed host st_dev. Follow a symlink
+		// mount root so the real metadata directory identity is recorded.
 		sys_file_identity_t dir_identity {};
 		const bool dir_identity_known =
-		    SysFileGetEntryIdentity(real_to.parent_path(), dir_identity);
+		    SysFileGetIdentity(real_to.parent_path(), dir_identity);
 		return SerializeRenameRecoveryMetadata(
 		    destination_name, source_path_string, state, source_identity_known, source_identity,
 		    destination_identity_known, destination_identity, transaction_id, backup_claim,

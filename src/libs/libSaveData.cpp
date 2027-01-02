@@ -463,8 +463,14 @@ static int64_t newest_save_time(const std::filesystem::path& directory) {
 			error.clear();
 			continue;
 		}
-		if (it->is_regular_file(error) && !error &&
-		    !is_hidden_rename_recovery_file(it->path())) {
+		if (is_hidden_rename_recovery_file(it->path())) {
+			// Hidden recovery entries (including a captured recovery directory) never
+			// contribute save times and must not be descended into.
+			it.disable_recursion_pending();
+			error.clear();
+			continue;
+		}
+		if (it->is_regular_file(error) && !error) {
 			if (const auto times = Common::File::GetTimes(it->path())) {
 				mtime = std::max(mtime, times->write_ns / 1000000000);
 			}

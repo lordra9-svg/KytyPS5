@@ -2675,7 +2675,9 @@ void TestUtimes() {
         orphan_unauth_dir /
         ".kyty-rename-noreplace-6162636465666768696a6b6c6d6e6f70.meta.tmp-fallback.dest";
     const auto orphan_unauth_outside =
-        mount_root.parent_path() / "utimes-binding-orphan-unauth-outside.dat";
+        mount_root.parent_path() /
+        ("utimes-binding-orphan-unauth-outside-" +
+         Common::PathToString(mount_root.filename()) + ".dat");
     {
       Common::File outside_file;
       Check(outside_file.Create(orphan_unauth_outside),
@@ -2750,6 +2752,47 @@ void TestUtimes() {
         "a record whose current directory inode differs from the recorded directory inode "
         "never translates devices and stays unresolved");
   std::filesystem::remove_all(stale_device_mismatch_dir);
+
+#ifndef _WIN32
+  {
+    const auto symlink_device_target = mount_root / "utimes-symlink-device-target";
+    const auto symlink_device_root = mount_root / "utimes-symlink-device-root";
+    std::filesystem::create_directories(symlink_device_target);
+    std::error_code symlink_device_error;
+    std::filesystem::create_directory_symlink(symlink_device_target, symlink_device_root,
+                                              symlink_device_error);
+    Check(!symlink_device_error, "create symlink-backed mount root fixture");
+    if (!symlink_device_error) {
+      sys_file_identity_t real_dir_identity {};
+      Check(SysFileGetIdentity(symlink_device_root, real_dir_identity),
+            "read symlink-backed mount root real directory identity");
+      Check(create_interrupted_rename_fixture(
+                symlink_device_target, "symlink-restored.dat", "staged", {}, {}, true, {},
+                uint64_t {900003}, uint64_t {900003}, uint64_t {900003},
+                real_dir_identity.inode),
+            "create symlink-backed stale-device directory-identity fixture");
+      Common::File symlink_unrelated;
+      Check(symlink_unrelated.Create(symlink_device_target / "unrelated.dat"),
+            "create symlink-backed mount root unrelated target");
+      symlink_unrelated.Close();
+      FileSystem::Mount(symlink_device_root, "/utimessymlinkdevice");
+      const auto symlink_device_destination =
+          symlink_device_target / "symlink-restored.dat";
+      Check(FileSystem::KernelUnlink("/utimessymlinkdevice/unrelated.dat") == OK &&
+                !std::filesystem::exists(symlink_device_target / "unrelated.dat") &&
+                std::filesystem::is_regular_file(symlink_device_destination) &&
+                std::filesystem::file_size(symlink_device_destination) == 1 &&
+                !std::filesystem::exists(symlink_device_target / ".kyty-rename-0") &&
+                !std::filesystem::exists(symlink_device_target / ".kyty-rename-0.meta") &&
+                has_rename_recovery_artifact(symlink_device_target) == false,
+            "a symlink-backed mount root replays a stale-device record using the real "
+            "directory identity");
+      FileSystem::Umount("/utimessymlinkdevice");
+    }
+    std::filesystem::remove_all(symlink_device_root);
+    std::filesystem::remove_all(symlink_device_target);
+  }
+#endif
 
   const auto rmdir_unresolved_parent_dir =
       mount_root / "utimes-rmdir-unresolved-parent";

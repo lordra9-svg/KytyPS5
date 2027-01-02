@@ -497,10 +497,18 @@ static sys_dir_sync_t* OpenDirSync(const std::filesystem::path& path) {
 	}
 #endif
 	// If the filesystem cannot create an unnamed file, use any readable ancestor directory on
-	// the same filesystem as the syncfs target.
+	// the same filesystem as the syncfs target. Resolve a relative path to absolute first so
+	// the ancestor walk can reach readable absolute ancestors instead of stopping at ".".
+	std::error_code absolute_error;
+	const auto      absolute_path = real_path.is_absolute()
+	                                    ? real_path
+	                                    : std::filesystem::absolute(real_path, absolute_error);
+	if (absolute_error) {
+		return nullptr;
+	}
 	struct stat target_stat {};
-	if (stat(real_path.string().c_str(), &target_stat) == 0) {
-		for (auto ancestor = real_path.parent_path(); !ancestor.empty();) {
+	if (stat(absolute_path.string().c_str(), &target_stat) == 0) {
+		for (auto ancestor = absolute_path.parent_path(); !ancestor.empty();) {
 			int ancestor_fd =
 			    open(ancestor.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 			if (ancestor_fd >= 0) {
