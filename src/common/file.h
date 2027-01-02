@@ -98,7 +98,8 @@ public:
 	std::optional<std::vector<DirEntry>> GetDirEntries() const;
 	static bool RenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
 	static bool RenameFileNoReplace(const std::filesystem::path& src,
-	                                const std::filesystem::path& dst);
+	                                const std::filesystem::path& dst,
+	                                bool* atomic_primitive_unsupported = nullptr);
 	static bool RenameFileReplace(const std::filesystem::path& src,
 	                              const std::filesystem::path& dst);
 

@@ -71,8 +71,11 @@ bool SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 // NOLINTNEXTLINE(google-runtime-references)
 bool SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out);
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
-bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst);
+bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst,
+                            bool* atomic_primitive_unsupported = nullptr);
 bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst);
+// Test-only fault injection for the no-replace rename path; 0 disables a fault.
+void SysFileInjectRenameNoReplaceFaultForTests(int native_error, int link_error);
 struct sys_dir_sync_t; // NOLINT(readability-identifier-naming)
 sys_dir_sync_t* SysFileOpenDirSync(const std::filesystem::path& path);
 sys_dir_sync_t* SysFileOpenDirSyncOptional(const std::filesystem::path& path);

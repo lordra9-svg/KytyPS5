@@ -394,9 +394,15 @@ bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::
 	return MoveFileExW(src_wide.c_str(), dst_wide.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
 }
 
-bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst,
+                            bool* atomic_primitive_unsupported) {
+	if (atomic_primitive_unsupported != nullptr) {
+		*atomic_primitive_unsupported = false;
+	}
 	return SysFileRenameFile(src, dst);
 }
+
+void SysFileInjectRenameNoReplaceFaultForTests(int /*native_error*/, int /*link_error*/) {}
 
 bool SysFileRenameReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
 	auto src_wide = src.wstring();

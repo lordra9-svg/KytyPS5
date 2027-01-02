@@ -7,6 +7,7 @@
 #include "common/platform/sysFileIO.h"
 #include "common/renameRecovery.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -17,12 +18,22 @@
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <stdio.h>
+#include <strings.h>
+#include <sys/mount.h>
 #else
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #endif
 #include <string>
 #include <system_error>
 #include <unistd.h>
+
+#ifndef MSDOS_SUPER_MAGIC
+#define MSDOS_SUPER_MAGIC 0x4d44
+#endif
+#ifndef EXFAT_SUPER_MAGIC
+#define EXFAT_SUPER_MAGIC 0x2011BAB0
+#endif
 
 #if defined(__APPLE__)
 #ifndef SYNC_VOLUME_FULLSYNC
@@ -189,6 +200,58 @@ uint64_t SysFileSize(sys_file_t& f) {
 	return (size < 0 ? 0 : static_cast<uint64_t>(size));
 }
 
+// FAT/exFAT inode numbers are assigned at inode build time on Linux (and file IDs may change
+// across a rename on Windows), so staging cannot record stable identities there. If the
+// filesystem query fails, keep the conservative stable=true behavior.
+#if defined(__linux__)
+static bool IsUnstableIdentityFilesystemType(uint64_t type) {
+	return type == static_cast<uint64_t>(MSDOS_SUPER_MAGIC) ||
+	       type == static_cast<uint64_t>(EXFAT_SUPER_MAGIC);
+}
+#endif
+
+#if defined(__APPLE__)
+static bool IsUnstableIdentityFilesystemName(const char* name) {
+	return name != nullptr &&
+	       (strcasecmp(name, "msdos") == 0 || strcasecmp(name, "exfat") == 0 ||
+	        strcasecmp(name, "fat") == 0);
+}
+#endif
+
+static bool PathHasUnstableIdentityFilesystem(const std::string& path) {
+#if defined(__linux__) || defined(__APPLE__)
+	struct statfs info {};
+	if (statfs(path.c_str(), &info) != 0) {
+		return false;
+	}
+#if defined(__linux__)
+	return IsUnstableIdentityFilesystemType(static_cast<uint64_t>(info.f_type));
+#else
+	return IsUnstableIdentityFilesystemName(info.f_fstypename);
+#endif
+#else
+	(void)path;
+	return false;
+#endif
+}
+
+static bool FdHasUnstableIdentityFilesystem(int fd) {
+#if defined(__linux__) || defined(__APPLE__)
+	struct statfs info {};
+	if (fstatfs(fd, &info) != 0) {
+		return false;
+	}
+#if defined(__linux__)
+	return IsUnstableIdentityFilesystemType(static_cast<uint64_t>(info.f_type));
+#else
+	return IsUnstableIdentityFilesystemName(info.f_fstypename);
+#endif
+#else
+	(void)fd;
+	return false;
+#endif
+}
+
 bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& out) {
 	const auto real_name = get_internal_name(path).string();
 	struct stat s {};
@@ -197,7 +260,7 @@ bool SysFileGetIdentity(const std::filesystem::path& path, sys_file_identity_t& 
 	}
 	out.device = static_cast<uint64_t>(s.st_dev);
 	out.inode  = static_cast<uint64_t>(s.st_ino);
-	out.stable = true;
+	out.stable = !PathHasUnstableIdentityFilesystem(real_name);
 	return true;
 }
 
@@ -209,7 +272,7 @@ bool SysFileGetEntryIdentity(const std::filesystem::path& path, sys_file_identit
 	}
 	out.device = static_cast<uint64_t>(s.st_dev);
 	out.inode  = static_cast<uint64_t>(s.st_ino);
-	out.stable = true;
+	out.stable = !PathHasUnstableIdentityFilesystem(real_name);
 	return true;
 }
 
@@ -224,7 +287,7 @@ bool SysFileGetIdentity(sys_file_t& f, sys_file_identity_t& out) {
 	}
 	out.device = static_cast<uint64_t>(s.st_dev);
 	out.inode  = static_cast<uint64_t>(s.st_ino);
-	out.stable = true;
+	out.stable = !FdHasUnstableIdentityFilesystem(sys_file_fd(f));
 	return true;
 }
 
@@ -621,6 +684,19 @@ static bool IsRenameNoReplaceUnsupportedError(int error) {
 	return false;
 }
 
+static std::atomic<int> g_rename_no_replace_native_fault {0};
+static std::atomic<int> g_rename_no_replace_link_fault {0};
+
+void SysFileInjectRenameNoReplaceFaultForTests(int native_error, int link_error) {
+	g_rename_no_replace_native_fault.store(native_error, std::memory_order_relaxed);
+	g_rename_no_replace_link_fault.store(link_error, std::memory_order_relaxed);
+}
+
+static bool IsLinkUnsupportedError(int error) {
+	return error == EOPNOTSUPP || error == ENOTSUP || error == EINVAL || error == ENOSYS ||
+	       error == EPERM;
+}
+
 // Compare two entry identities strictly. The fallback never accepts an unstable host ID.
 static bool RenameFallbackSameIdentity(const sys_file_identity_t& a, const sys_file_identity_t& b) {
 	return a.device == b.device && a.inode == b.inode;
@@ -808,7 +884,8 @@ static bool WriteRenameFallbackBinding(const std::filesystem::path& binding_path
 // identity; a temp left after the source detach is a normal duplicate and is retired. A
 // sole-link temp entry is preserved and reported unresolved so it is never silently lost.
 static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
-                                    const std::filesystem::path& real_dst) {
+                                    const std::filesystem::path& real_dst,
+                                    bool* atomic_primitive_unsupported) {
 	struct stat src_info {};
 	if (lstat(real_src.c_str(), &src_info) != 0) {
 		return false;
@@ -817,7 +894,11 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 		// No atomic no-replace directory rename is available here. Creating a placeholder
 		// and then calling replace-capable rename() would let another writer remove the
 		// placeholder and substitute its own empty directory that rename() then replaces.
-		// Refuse the directory move without creating anything.
+		// Refuse the directory move without creating anything, reporting that no atomic
+		// no-replace primitive exists for a directory on this host.
+		if (atomic_primitive_unsupported != nullptr) {
+			*atomic_primitive_unsupported = true;
+		}
 		return false;
 	}
 	// Identity of the entry we link. A destination that does not carry this identity was
@@ -828,9 +909,22 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 	src_identity.stable = true;
 	// Non-directory (regular file or symlink): linkat with flags 0 creates the destination
 	// atomically and fails EEXIST if occupied; it does not dereference a source symlink.
-	// If the filesystem does not support hard links (linkat fails) there is no atomic
-	// no-replace primitive available and the rename fails without clobbering anything.
-	if (linkat(AT_FDCWD, real_src.c_str(), AT_FDCWD, real_dst.c_str(), 0) != 0) {
+	// If the filesystem does not support hard links (linkat fails with an unsupported error)
+	// there is no atomic no-replace primitive available and the caller may use a checked
+	// replace path; the fallback itself fails without clobbering anything.
+	const int link_fault = g_rename_no_replace_link_fault.load(std::memory_order_relaxed);
+	int       link_result = 0;
+	if (link_fault != 0) {
+		errno       = link_fault;
+		link_result = -1;
+	} else {
+		link_result = linkat(AT_FDCWD, real_src.c_str(), AT_FDCWD, real_dst.c_str(), 0);
+	}
+	if (link_result != 0) {
+		const int link_error = errno;
+		if (IsLinkUnsupportedError(link_error) && atomic_primitive_unsupported != nullptr) {
+			*atomic_primitive_unsupported = true;
+		}
 		return false;
 	}
 	// Pin the destination entry created by linkat. Without a pinned identity the destination
@@ -1265,28 +1359,38 @@ static bool RenameNoReplaceFallback(const std::filesystem::path& real_src,
 	return true;
 }
 
-bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst) {
+bool SysFileRenameNoReplace(const std::filesystem::path& src, const std::filesystem::path& dst,
+                            bool* atomic_primitive_unsupported) {
+	if (atomic_primitive_unsupported != nullptr) {
+		*atomic_primitive_unsupported = false;
+	}
 	auto real_src = get_internal_name(src);
 	auto real_dst = get_internal_name(dst);
+	const int native_fault = g_rename_no_replace_native_fault.load(std::memory_order_relaxed);
 #if defined(__APPLE__)
-	if (renamex_np(real_src.string().c_str(), real_dst.string().c_str(), RENAME_EXCL) == 0) {
+	if (native_fault != 0) {
+		errno = native_fault;
+	} else if (renamex_np(real_src.string().c_str(), real_dst.string().c_str(), RENAME_EXCL) == 0) {
 		return true;
 	}
 	if (!IsRenameNoReplaceUnsupportedError(errno)) {
 		return false;
 	}
-	return RenameNoReplaceFallback(real_src, real_dst);
+	return RenameNoReplaceFallback(real_src, real_dst, atomic_primitive_unsupported);
 #elif defined(SYS_renameat2)
-	if (syscall(SYS_renameat2, AT_FDCWD, real_src.string().c_str(), AT_FDCWD,
-	            real_dst.string().c_str(), 1u) == 0) {
+	if (native_fault != 0) {
+		errno = native_fault;
+	} else if (syscall(SYS_renameat2, AT_FDCWD, real_src.string().c_str(), AT_FDCWD,
+	                   real_dst.string().c_str(), 1u) == 0) {
 		return true;
 	}
 	if (!IsRenameNoReplaceUnsupportedError(errno)) {
 		return false;
 	}
-	return RenameNoReplaceFallback(real_src, real_dst);
+	return RenameNoReplaceFallback(real_src, real_dst, atomic_primitive_unsupported);
 #else
-	return RenameNoReplaceFallback(real_src, real_dst);
+	(void)native_fault;
+	return RenameNoReplaceFallback(real_src, real_dst, atomic_primitive_unsupported);
 #endif
 }
 

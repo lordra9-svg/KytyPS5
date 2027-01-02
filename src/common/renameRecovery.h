@@ -312,6 +312,7 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 		} else if (line.starts_with("backup_claim=")) {
 			const auto value = line.substr(13);
 			if (value.empty() || value == "." || value == ".." ||
+			    value.find('\0') != std::string_view::npos ||
 			    value.find_first_of("/\\") != std::string_view::npos ||
 			    !IsRenameRecoveryName(value) || !IsRenameTempName(value) ||
 			    !IsValidUtf8(value)) {
@@ -353,12 +354,14 @@ inline std::optional<RenameRecoveryRecord> ParseRenameRecoveryMetadata(
 		return {};
 	}
 	const auto destination_name = contents.substr(pos, destination_length);
-	if (destination_name.find_first_of("/\\") != std::string_view::npos ||
+	if (destination_name.find('\0') != std::string_view::npos ||
+	    destination_name.find_first_of("/\\") != std::string_view::npos ||
 	    destination_name == "." || destination_name == "..") {
 		return {};
 	}
 	const auto source_name = contents.substr(pos + destination_length, source_length);
-	if (!IsValidUtf8(destination_name) || !IsValidUtf8(source_name)) {
+	if (source_name.find('\0') != std::string_view::npos ||
+	    !IsValidUtf8(destination_name) || !IsValidUtf8(source_name)) {
 		return {};
 	}
 	record.destination_name = PathFromUtf8(destination_name);
@@ -388,7 +391,8 @@ inline std::optional<RenamePointer> ParseRenamePointer(std::string_view contents
 		return {};
 	}
 	const auto target = rest.substr(line_end + 1);
-	if (target.empty() || !IsValidUtf8(target)) {
+	if (target.empty() || target.find('\0') != std::string_view::npos ||
+	    !IsValidUtf8(target)) {
 		return {};
 	}
 	return RenamePointer {transaction_id, PathFromUtf8(target)};

@@ -512,11 +512,15 @@ bool File::RenameFile(const std::filesystem::path& src,
 }
 
 bool File::RenameFileNoReplace(const std::filesystem::path& src,
-                               const std::filesystem::path& dst) {
+                               const std::filesystem::path& dst,
+                               bool* atomic_primitive_unsupported) {
+	if (atomic_primitive_unsupported != nullptr) {
+		*atomic_primitive_unsupported = false;
+	}
 	if (IsArchivePath(src) || IsArchivePath(dst)) {
 		return false;
 	}
-	return SysFileRenameNoReplace(src, dst);
+	return SysFileRenameNoReplace(src, dst, atomic_primitive_unsupported);
 }
 
 bool File::RenameFileReplace(const std::filesystem::path& src,

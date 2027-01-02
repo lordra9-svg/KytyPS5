@@ -612,9 +612,9 @@ static std::filesystem::path ResolveCanonicalHostPath(const std::filesystem::pat
 			}
 			const auto resolved_parent =
 			    std::filesystem::weakly_canonical(parent, parent_error);
-			current = ((parent_error ? parent : resolved_parent) / target).lexically_normal();
+			current = (parent_error ? parent : resolved_parent) / target;
 		} else {
-			current = target.lexically_normal();
+			current = target;
 		}
 	}
 	if (depth == kMaxSymlinkDepth) {
@@ -4903,6 +4903,14 @@ int KYTY_SYSV_ABI KernelFsync(int d) {
 	return OK;
 }
 
+static ReconcileRenameBackupsResult CollectRenameRecoveryForMutation(
+    const std::filesystem::path& target, const std::filesystem::path& mount_root) {
+	if (!target.empty() && !mount_root.empty()) {
+		return ReconcileRenameBackupAncestorsCollectLocked(target, mount_root);
+	}
+	return ReconcileRenameBackupsCollect(target.parent_path());
+}
+
 int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 	PRINT_NAME();
 
@@ -4920,12 +4928,36 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 	}
 
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
-	// Reconcile first, then refuse to remove a target whose unresolved recovery record would
-	// lose its completion evidence (e.g. a lingering Installing record whose destination
-	// would otherwise stay absent instead of being restored).
-	const auto recovery_scan = ReconcileRenameBackupsCollect(real_file_name.parent_path());
-	if (!CheckUnresolvedRecoveryForMutation(recovery_scan, real_file_name.parent_path(),
-	                                        real_file_name)) {
+	// Reconcile ancestors under the held lock and refresh the resolution if a staged ancestor
+	// directory symlink replay changed it; at most three scans before giving up. Also refuse to
+	// remove a target whose unresolved recovery record would lose its completion evidence.
+	bool resolved_ready = false;
+	for (int attempt = 0; attempt < 3 && !resolved_ready; ++attempt) {
+		const auto recovery_scan = CollectRenameRecoveryForMutation(real_file_name, mount_root);
+		if (!CheckUnresolvedRecoveryForMutation(recovery_scan, real_file_name.parent_path(),
+		                                        real_file_name)) {
+			return KERNEL_ERROR_EIO;
+		}
+		bool                  refreshed_read_only = false;
+		std::filesystem::path refreshed_mount_root;
+		std::shared_ptr<Common::ArchiveReader> refreshed_archive_reader;
+		auto refreshed_name = g_mount_points->ResolvePath(
+		    path, &refreshed_read_only, false, &refreshed_mount_root, false, nullptr,
+		    &refreshed_archive_reader);
+		if (refreshed_read_only || Common::IsArchivePath(refreshed_name)) {
+			return KERNEL_ERROR_EROFS;
+		}
+		const bool resolution_changed = !SameHostPath(refreshed_name, real_file_name) ||
+		                                !SameHostPath(refreshed_mount_root, mount_root);
+		real_file_name = std::move(refreshed_name);
+		mount_root     = std::move(refreshed_mount_root);
+		read_only      = refreshed_read_only;
+		archive_reader = std::move(refreshed_archive_reader);
+		if (!resolution_changed) {
+			resolved_ready = true;
+		}
+	}
+	if (!resolved_ready) {
 		return KERNEL_ERROR_EIO;
 	}
 
@@ -5153,11 +5185,11 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	// so a restart can find and reconcile the recovery record. When they are not, replace the
 	// destination atomically instead of creating a hidden intermediate state that cannot be
 	// recovered.
-	const bool can_stage = needs_staging && staging_sync_required &&
-	                       !unstable_source_identity && !unstable_destination_identity &&
-	                       SysFileDirSyncEnumerable(*dir_sync.to) &&
-	                       SysFileDirSyncEnumerable(*dir_sync.from);
-	const bool replace_without_staging = needs_staging && !can_stage;
+	bool can_stage = needs_staging && staging_sync_required &&
+	                 !unstable_source_identity && !unstable_destination_identity &&
+	                 SysFileDirSyncEnumerable(*dir_sync.to) &&
+	                 SysFileDirSyncEnumerable(*dir_sync.from);
+	bool replace_without_staging = needs_staging && !can_stage;
 
 	if (can_stage && !source_identity_known) {
 		return KERNEL_ERROR_EIO;
@@ -5208,6 +5240,23 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		if (pointer_created) {
 			Common::File::DeleteFile(backup_pointer);
 		}
+	};
+	const auto rename_no_replace_checked = [&](const std::filesystem::path& src,
+	                                           const std::filesystem::path& dst) {
+		bool unsupported = false;
+		if (Common::File::RenameFileNoReplace(src, dst, &unsupported)) {
+			return true;
+		}
+		if (!unsupported) {
+			return false;
+		}
+		// This host supports neither a native no-replace rename nor hard links (for example
+		// FAT/exFAT). Guest operations are serialized by g_file_mutation_mutex, so only a
+		// concurrent host process can race this absence check before the plain rename.
+		if (PathEntryExists(dst)) {
+			return false;
+		}
+		return Common::File::RenameFileReplace(src, dst);
 	};
 	if (can_stage) {
 		for (uint64_t attempt = 0;; ++attempt) {
@@ -5263,29 +5312,42 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 			}
 			return KERNEL_ERROR_EIO;
 		}
-		if (!Common::File::RenameFileNoReplace(real_to, backup)) {
+		bool stage_unsupported = false;
+		if (!Common::File::RenameFileNoReplace(real_to, backup, &stage_unsupported)) {
 			cleanup_staging_record_unless_artifact();
-			return KERNEL_ERROR_EIO;
-		}
-		sys_file_identity_t backup_identity {};
-		if (!SysFileGetEntryIdentity(backup, backup_identity) ||
-		    !SameRenameIdentity(backup_identity, destination_identity,
-		                        /*allow_unstable_identity=*/true)) {
-			if (Common::File::RenameFileNoReplace(backup, real_to) &&
-			    SysFileSyncDir(*dir_sync.to)) {
-				cleanup_staging_record_unless_artifact();
+			if (!stage_unsupported) {
+				return KERNEL_ERROR_EIO;
 			}
-			LOGF("\tKernelRename: moved backup identity does not match destination\n");
-			return KERNEL_ERROR_EIO;
-		}
-		if (!SysFileSyncDir(*dir_sync.to)) {
-			if (Common::File::RenameFileNoReplace(backup, real_to) &&
-			    SysFileSyncDir(*dir_sync.to)) {
-				cleanup_staging_record_unless_artifact();
+			// No atomic no-replace primitive is available for this entry (for example a
+			// directory rename or a filesystem without hard links). Drop the staging record
+			// with the backup confirmed absent and continue through the checked replace path
+			// below without creating an Installing record.
+			if (QueryPathEntry(backup) != PathEntryState::Absent) {
+				return KERNEL_ERROR_EIO;
 			}
-			return KERNEL_ERROR_EIO;
+			can_stage               = false;
+			replace_without_staging = true;
+		} else {
+			sys_file_identity_t backup_identity {};
+			if (!SysFileGetEntryIdentity(backup, backup_identity) ||
+			    !SameRenameIdentity(backup_identity, destination_identity,
+			                        /*allow_unstable_identity=*/true)) {
+				if (Common::File::RenameFileNoReplace(backup, real_to) &&
+				    SysFileSyncDir(*dir_sync.to)) {
+					cleanup_staging_record_unless_artifact();
+				}
+				LOGF("\tKernelRename: moved backup identity does not match destination\n");
+				return KERNEL_ERROR_EIO;
+			}
+			if (!SysFileSyncDir(*dir_sync.to)) {
+				if (Common::File::RenameFileNoReplace(backup, real_to) &&
+				    SysFileSyncDir(*dir_sync.to)) {
+					cleanup_staging_record_unless_artifact();
+				}
+				return KERNEL_ERROR_EIO;
+			}
+			backup_created = true;
 		}
-		backup_created = true;
 	}
 	if (backup_created) {
 		const std::string installing_meta = serialize_recovery_metadata(
@@ -5316,7 +5378,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 		} else if (!PathEntryExists(real_to)) {
 			// The destination disappeared after classification. Use a no-replace move so a
 			// successor created after this check is not displaced.
-			renamed = Common::File::RenameFileNoReplace(real_from, real_to);
+			renamed = rename_no_replace_checked(real_from, real_to);
 		} else {
 			LOGF("\tKernelRename: unable to identify unstaged destination\n");
 			return KERNEL_ERROR_EIO;
@@ -5335,7 +5397,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 				return KERNEL_ERROR_EIO;
 			}
 		}
-		renamed = Common::File::RenameFileNoReplace(real_from, real_to);
+		renamed = rename_no_replace_checked(real_from, real_to);
 	}
 	if (!renamed) {
 		if (backup_created) {
@@ -5879,10 +5941,11 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 	     "\t mode = %04" PRIx16 "\n",
 	     path, mode);
 
-	bool read_only = false;
+	bool                  read_only = false;
+	std::filesystem::path mount_root;
 	std::shared_ptr<Common::ArchiveReader> archive_reader;
 	auto real_name =
-	    g_mount_points->ResolvePath(path, &read_only, true, nullptr, false, nullptr,
+	    g_mount_points->ResolvePath(path, &read_only, true, &mount_root, false, nullptr,
 	                                &archive_reader);
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
@@ -5896,10 +5959,40 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
 	if (!read_only) {
-		const auto recovery_scan =
-		    ReconcileRenameBackupsCollect(real_name.parent_path());
-		if (!CheckUnresolvedRecoveryForMutation(recovery_scan, real_name.parent_path(),
-		                                        real_name)) {
+		bool resolved_ready = false;
+		for (int attempt = 0; attempt < 3 && !resolved_ready; ++attempt) {
+			const auto recovery_scan =
+			    CollectRenameRecoveryForMutation(real_name, mount_root);
+			if (!CheckUnresolvedRecoveryForMutation(recovery_scan, real_name.parent_path(),
+			                                        real_name)) {
+				return KERNEL_ERROR_EIO;
+			}
+			bool                  refreshed_read_only = false;
+			std::filesystem::path refreshed_mount_root;
+			std::shared_ptr<Common::ArchiveReader> refreshed_archive_reader;
+			auto refreshed_name = g_mount_points->ResolvePath(
+			    path, &refreshed_read_only, true, &refreshed_mount_root, false, nullptr,
+			    &refreshed_archive_reader);
+			if (refreshed_name.empty()) {
+				return KERNEL_ERROR_ENOENT;
+			}
+			if (Common::IsArchivePath(refreshed_name)) {
+				if (GetResolvedInfo(refreshed_name, refreshed_archive_reader)) {
+					return KERNEL_ERROR_EEXIST;
+				}
+				return KERNEL_ERROR_EROFS;
+			}
+			const bool resolution_changed = !SameHostPath(refreshed_name, real_name) ||
+			                                !SameHostPath(refreshed_mount_root, mount_root);
+			real_name      = std::move(refreshed_name);
+			mount_root     = std::move(refreshed_mount_root);
+			read_only      = refreshed_read_only;
+			archive_reader = std::move(refreshed_archive_reader);
+			if (!resolution_changed) {
+				resolved_ready = true;
+			}
+		}
+		if (!resolved_ready) {
 			return KERNEL_ERROR_EIO;
 		}
 	}
@@ -5949,8 +6042,8 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 	bool       read_only = false;
 	std::filesystem::path mount_root;
 	std::shared_ptr<Common::ArchiveReader> archive_reader;
-	const auto real_name = g_mount_points->ResolvePath(path, &read_only, false, &mount_root,
-	                                                   false, nullptr, &archive_reader);
+	auto real_name = g_mount_points->ResolvePath(path, &read_only, false, &mount_root,
+	                                               false, nullptr, &archive_reader);
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
 	}
@@ -5968,11 +6061,45 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 	}
 
 	std::lock_guard<std::mutex> mutation_lock(g_file_mutation_mutex);
-	// Reconcile the parent first and refuse to remove a directory whose unresolved recovery
-	// record would lose its completion evidence (for example a foreign Installing destination
-	// or a sole-link no-replace fallback temp name inside it).
-	const auto recovery_scan = ReconcileRenameBackupsCollect(real_name.parent_path());
-	if (!CheckUnresolvedRecoveryForMutation(recovery_scan, real_name.parent_path(), real_name)) {
+	// Reconcile ancestors under the held lock and refresh the resolution if a staged ancestor
+	// directory symlink replay changed it; at most three scans before giving up. Also refuse to
+	// remove a directory whose unresolved recovery record would lose its completion evidence
+	// (for example a foreign Installing destination or a sole-link no-replace fallback temp
+	// name inside it).
+	bool resolved_ready = false;
+	for (int attempt = 0; attempt < 3 && !resolved_ready; ++attempt) {
+		const auto recovery_scan = CollectRenameRecoveryForMutation(real_name, mount_root);
+		if (!CheckUnresolvedRecoveryForMutation(recovery_scan, real_name.parent_path(),
+		                                        real_name)) {
+			return KERNEL_ERROR_EIO;
+		}
+		bool                  refreshed_read_only = false;
+		std::filesystem::path refreshed_mount_root;
+		std::shared_ptr<Common::ArchiveReader> refreshed_archive_reader;
+		auto refreshed_name = g_mount_points->ResolvePath(
+		    path, &refreshed_read_only, false, &refreshed_mount_root, false, nullptr,
+		    &refreshed_archive_reader);
+		if (refreshed_name.empty()) {
+			return KERNEL_ERROR_ENOENT;
+		}
+		if (!refreshed_mount_root.empty() &&
+		    SameHostPath(refreshed_name, refreshed_mount_root)) {
+			return KERNEL_ERROR_EBUSY;
+		}
+		if (refreshed_read_only || Common::IsArchivePath(refreshed_name)) {
+			return KERNEL_ERROR_EROFS;
+		}
+		const bool resolution_changed = !SameHostPath(refreshed_name, real_name) ||
+		                                !SameHostPath(refreshed_mount_root, mount_root);
+		real_name      = std::move(refreshed_name);
+		mount_root     = std::move(refreshed_mount_root);
+		read_only      = refreshed_read_only;
+		archive_reader = std::move(refreshed_archive_reader);
+		if (!resolution_changed) {
+			resolved_ready = true;
+		}
+	}
+	if (!resolved_ready) {
 		return KERNEL_ERROR_EIO;
 	}
 

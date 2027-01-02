@@ -28,6 +28,7 @@
 #include <array>
 #include <atomic>
 
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -1700,6 +1701,37 @@ void TestUtimes() {
         "malformed UTF-8 recovery metadata blocks mutation and is preserved");
   std::filesystem::remove_all(malformed_utf8_meta_dir);
 
+  const auto nul_claim_meta_dir = mount_root / "utimes-nul-claim-meta";
+  std::filesystem::create_directories(nul_claim_meta_dir);
+  const auto nul_claim_backup = nul_claim_meta_dir / ".kyty-rename-0";
+  const auto nul_claim_meta = nul_claim_meta_dir / ".kyty-rename-0.meta";
+  {
+    Common::File backup_file;
+    Check(backup_file.Create(nul_claim_backup), "create NUL-claim recovery backup fixture");
+    uint32_t backup_written = 0;
+    backup_file.Write("old", 3, &backup_written);
+    backup_file.Close();
+    const std::string destination = "destination.dat";
+    const std::string source = "source";
+    const std::string claim = std::string(".kyty-rename-0.meta.tmp-retire-") + '\0' + "0";
+    const std::string contents =
+        std::string(Common::kRenameBackupMagic) + "state=staged\nbackup_claim=" + claim +
+        "\ndestination_length=" + std::to_string(destination.size()) +
+        "\nsource_length=" + std::to_string(source.size()) + "\n" + destination + source;
+    Common::File meta_file;
+    Check(meta_file.Create(nul_claim_meta), "create NUL-claim recovery metadata fixture");
+    uint32_t meta_written = 0;
+    meta_file.Write(contents.data(), static_cast<uint32_t>(contents.size()), &meta_written);
+    meta_file.Close();
+  }
+  Check(FileSystem::KernelOpen("/savedata0/utimes-nul-claim-meta/created.dat", 0x202, 0666) ==
+                Libs::LibKernel::KERNEL_ERROR_EIO &&
+            !std::filesystem::exists(nul_claim_meta_dir / "created.dat") &&
+            std::filesystem::is_regular_file(nul_claim_backup) &&
+            std::filesystem::exists(nul_claim_meta),
+        "a metadata record with a NUL in backup_claim is preserved and blocks mutations");
+  std::filesystem::remove_all(nul_claim_meta_dir);
+
   const auto malformed_utf8_pointer_dir = mount_root / "utimes-malformed-utf8-pointer";
   std::filesystem::create_directories(malformed_utf8_pointer_dir);
   const auto malformed_utf8_pointer =
@@ -1924,6 +1956,16 @@ void TestUtimes() {
             Common::ParseRenamePointer(
                 std::string(Common::kRenamePointerMagic) + "1\n/tmp/valid.meta"),
         "recovery parsing rejects invalid UTF-8 before converting paths to filesystem paths");
+  const std::string nul_destination = std::string("d") + '\0' + "x";
+  const std::string nul_source = std::string("s") + '\0' + "x";
+  const std::string nul_claim = std::string(".kyty-rename-0.meta.tmp-") + '\0' + "0";
+  const std::string nul_pointer =
+      std::string(Common::kRenamePointerMagic) + "1\n/tmp/valid" + '\0' + ".meta";
+  Check(!parse_invalid_utf8_metadata(nul_destination, "s", "") &&
+            !parse_invalid_utf8_metadata("d", nul_source, "") &&
+            !parse_invalid_utf8_metadata("d", "s", nul_claim) &&
+            !Common::ParseRenamePointer(nul_pointer),
+        "recovery parsing rejects NUL bytes in destination, source, claim and pointer paths");
   {
     std::error_code relative_ec;
     const auto      relative_cwd = std::filesystem::current_path(relative_ec);
@@ -4503,6 +4545,42 @@ void TestUtimes() {
         "case-variant recovery fallback resolves host components case-insensitively");
   std::filesystem::remove_all(alias_pending_dir);
 
+  const auto staged_ops_dir = mount_root / "utimes-staged-ancestor-ops";
+  const auto staged_ops_target = staged_ops_dir / "target-dir";
+  const auto reset_staged_ops_fixture = [&]() {
+    std::error_code reset_error;
+    std::filesystem::remove_all(staged_ops_dir, reset_error);
+    std::filesystem::create_directories(staged_ops_target / "subdir");
+    Common::File child_file;
+    if (!child_file.Create(staged_ops_target / "child")) {
+      return false;
+    }
+    child_file.Close();
+    return create_interrupted_rename_fixture(staged_ops_dir, "alias", "staged",
+                                             staged_ops_target);
+  };
+  Check(reset_staged_ops_fixture() &&
+            FileSystem::KernelUnlink("/savedata0/utimes-staged-ancestor-ops/alias/child") == OK &&
+            !std::filesystem::exists(staged_ops_target / "child") &&
+            std::filesystem::is_symlink(staged_ops_dir / "alias") &&
+            std::filesystem::is_directory(staged_ops_target) &&
+            has_rename_recovery_artifact(staged_ops_dir) == false,
+        "unlink reconciles a staged ancestor directory symlink before removing the child");
+  Check(reset_staged_ops_fixture() &&
+            FileSystem::KernelMkdir("/savedata0/utimes-staged-ancestor-ops/alias/newdir", 0777) ==
+                OK &&
+            std::filesystem::is_directory(staged_ops_target / "newdir") &&
+            std::filesystem::is_symlink(staged_ops_dir / "alias") &&
+            has_rename_recovery_artifact(staged_ops_dir) == false,
+        "mkdir reconciles a staged ancestor directory symlink before creating the directory");
+  Check(reset_staged_ops_fixture() &&
+            FileSystem::KernelRmdir("/savedata0/utimes-staged-ancestor-ops/alias/subdir") == OK &&
+            !std::filesystem::exists(staged_ops_target / "subdir") &&
+            std::filesystem::is_symlink(staged_ops_dir / "alias") &&
+            has_rename_recovery_artifact(staged_ops_dir) == false,
+        "rmdir reconciles a staged ancestor directory symlink before removing the directory");
+  std::filesystem::remove_all(staged_ops_dir);
+
   const auto recovery_escape_dir = mount_root / "utimes-recovery-escape";
   const auto recovery_escape_target =
       mount_root.parent_path() / (mount_root.filename().string() + "-recovery-escape-target.dat");
@@ -5170,6 +5248,87 @@ void TestUtimes() {
               std::filesystem::exists(cache_dir / ".kyty-rename-0.meta"),
           "mutation guard full-scans despite a cached-clean lookup and creates nothing");
     std::filesystem::remove_all(cache_dir);
+  }
+
+#ifndef _WIN32
+  {
+    const auto dotdot_dir = mount_root / "utimes-symlink-dotdot";
+    const auto dotdot_hop = dotdot_dir / "hop";
+    const auto dotdot_alias = dotdot_dir / "alias";
+    const auto dotdot_root_victim = dotdot_dir / "victim";
+    const auto dotdot_nested_victim = dotdot_dir / "sub" / "victim";
+    std::filesystem::create_directories(dotdot_dir / "sub" / "dir");
+    std::error_code dotdot_error;
+    std::filesystem::create_directory_symlink(std::filesystem::path("sub") / "dir",
+                                              dotdot_hop, dotdot_error);
+    if (!dotdot_error) {
+      std::filesystem::create_symlink(std::filesystem::path("hop") / ".." / "victim",
+                                      dotdot_alias, dotdot_error);
+    }
+    Common::File dotdot_root_file;
+    Common::File dotdot_nested_file;
+    Check(!dotdot_error && dotdot_root_file.Create(dotdot_root_victim) &&
+              dotdot_nested_file.Create(dotdot_nested_victim),
+          "create symlink dotdot resolution fixtures");
+    uint32_t dotdot_written = 0;
+    dotdot_root_file.Write("root", 4, &dotdot_written);
+    dotdot_root_file.Close();
+    dotdot_nested_file.Write("nested", 6, &dotdot_written);
+    dotdot_nested_file.Close();
+    const int dotdot_fd =
+        FileSystem::KernelOpen("/savedata0/utimes-symlink-dotdot/alias", 0x401, 0666);
+    Check(dotdot_fd >= 3 && FileSystem::KernelClose(dotdot_fd) == OK &&
+              std::filesystem::file_size(dotdot_root_victim) == 4 &&
+              std::filesystem::file_size(dotdot_nested_victim) == 0,
+          "a symlink target resolves directory symlinks before applying parent traversal");
+    std::filesystem::remove_all(dotdot_dir);
+  }
+#endif
+
+  // A host without no-replace rename and hard links still supports plain rename for new names
+  // and staged overwrites.
+  {
+    const auto fault_dir = mount_root / "utimes-no-atomic-primitive";
+    std::filesystem::create_directories(fault_dir);
+    Common::File fault_source;
+    Check(fault_source.Create(fault_dir / "source.dat"),
+          "create no-atomic-primitive rename source fixture");
+    uint32_t fault_written = 0;
+    fault_source.Write("new-name", 8, &fault_written);
+    fault_source.Close();
+    Common::File fault_destination;
+    Check(fault_destination.Create(fault_dir / "destination.dat"),
+          "create no-atomic-primitive rename destination fixture");
+    fault_destination.Write("old", 3, &fault_written);
+    fault_destination.Close();
+    const auto read_fault_contents = [](const std::filesystem::path& path) {
+      Common::File file(path, Common::File::Mode::Read);
+      if (file.IsInvalid()) {
+        return std::string();
+      }
+      const auto data = file.ReadWholeBuffer();
+      if (data.empty()) {
+        return std::string();
+      }
+      return std::string(reinterpret_cast<const char*>(data.data()), data.size());
+    };
+    SysFileInjectRenameNoReplaceFaultForTests(EINVAL, EOPNOTSUPP);
+    const bool fault_new_name_ok =
+        FileSystem::KernelRename("/savedata0/utimes-no-atomic-primitive/source.dat",
+                                 "/savedata0/utimes-no-atomic-primitive/renamed.dat") == OK &&
+        !std::filesystem::exists(fault_dir / "source.dat") &&
+        read_fault_contents(fault_dir / "renamed.dat") == "new-name" &&
+        has_rename_recovery_artifact(fault_dir) == false;
+    const bool fault_overwrite_ok =
+        FileSystem::KernelRename("/savedata0/utimes-no-atomic-primitive/renamed.dat",
+                                 "/savedata0/utimes-no-atomic-primitive/destination.dat") == OK &&
+        !std::filesystem::exists(fault_dir / "renamed.dat") &&
+        read_fault_contents(fault_dir / "destination.dat") == "new-name" &&
+        has_rename_recovery_artifact(fault_dir) == false;
+    SysFileInjectRenameNoReplaceFaultForTests(0, 0);
+    Check(fault_new_name_ok && fault_overwrite_ok,
+          "renames work when the host supports neither no-replace rename nor hard links");
+    std::filesystem::remove_all(fault_dir);
   }
 
   // A longer symlink spelling of the same backing directory must not decide mount
