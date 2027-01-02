@@ -2145,10 +2145,23 @@ static bool RetireRenameNoReplaceDuplicateTemps(
 		uint64_t            link_count   = 0;
 		bool                is_directory = false;
 		sys_file_identity_t entry_identity {};
-		if (!RenameRecoveryEntryLinkCount(entry_path, link_count, is_directory) ||
-		    is_directory || link_count < 2 ||
-		    !SysFileGetEntryIdentity(entry_path, entry_identity) ||
-		    !SameRenameIdentity(entry_identity, identity, false)) {
+		if (!RenameRecoveryEntryLinkCount(entry_path, link_count, is_directory)) {
+			// The entry state cannot be queried; keep the bound temp so a later scan can
+			// classify this duplicate instead of retiring the bound link while it remains.
+			ok = false;
+			continue;
+		}
+		if (is_directory || link_count < 2) {
+			// Confirmed directory or single link: not a retirable duplicate.
+			continue;
+		}
+		if (!SysFileGetEntryIdentity(entry_path, entry_identity)) {
+			// The entry identity cannot be queried; keep the bound temp for a later scan.
+			ok = false;
+			continue;
+		}
+		if (!SameRenameIdentity(entry_identity, identity, false)) {
+			// Confirmed foreign entry: never remove it.
 			continue;
 		}
 		sys_file_identity_t bound_identity {};
