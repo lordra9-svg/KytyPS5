@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/renameRecovery.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "kernel/fileSystem.h"
@@ -409,6 +410,48 @@ static std::filesystem::path save_param_path(const std::filesystem::path& direct
 	return directory / "sce_sys" / "param.bin";
 }
 
+static bool rename_recovery_metadata_is_complete(const std::filesystem::path& path) {
+	std::error_code status_error;
+	if (!std::filesystem::is_regular_file(path, status_error) || status_error) {
+		return false;
+	}
+	Common::File file;
+	if (!file.Open(path, Common::File::Mode::Read)) {
+		return false;
+	}
+	const auto size = file.Size();
+	if (size > Common::kRenameRecoveryMaxSize) {
+		file.Close();
+		return false;
+	}
+	std::string contents(static_cast<size_t>(size), '\0');
+	uint32_t    bytes_read = 0;
+	if (size > 0) {
+		file.Read(contents.data(), static_cast<uint32_t>(size), &bytes_read);
+	}
+	file.Close();
+	if (bytes_read != size) {
+		return false;
+	}
+	return Common::ParseRenamePointer(contents).has_value() ||
+	       Common::ParseRenameRecoveryMetadata(contents).has_value();
+}
+
+static bool is_hidden_rename_recovery_file(const std::filesystem::path& path) {
+	const auto name = Common::PathToString(path.filename());
+	if (!Common::IsRenameRecoveryName(name)) {
+		return false;
+	}
+	if (Common::IsRenameTempName(name)) {
+		return true;
+	}
+	const auto meta_path =
+	    Common::IsRenameMetaName(name)
+	        ? path
+	        : path.parent_path() / Common::PathFromUtf8(name + std::string(".meta"));
+	return rename_recovery_metadata_is_complete(meta_path);
+}
+
 static int64_t newest_save_time(const std::filesystem::path& directory) {
 	int64_t mtime = 0;
 	std::error_code error;
@@ -417,6 +460,13 @@ static int64_t newest_save_time(const std::filesystem::path& directory) {
 	     end;
 	     it != end; it.increment(error)) {
 		if (error) {
+			error.clear();
+			continue;
+		}
+		if (is_hidden_rename_recovery_file(it->path())) {
+			// Hidden recovery entries (including a captured recovery directory) never
+			// contribute save times and must not be descended into.
+			it.disable_recursion_pending();
 			error.clear();
 			continue;
 		}
@@ -623,7 +673,11 @@ int KYTY_SYSV_ABI SaveDataDirNameSearch(const SaveDataDirNameSearchCond* cond,
 	std::vector<Found> dir_list;
 
 	if (Common::File::IsDirectoryExisting(root)) {
-		for (const auto& entry: Common::File::GetDirEntries(root)) {
+		const auto entries = Common::File::GetDirEntries(root);
+		if (!entries) {
+			return SAVE_DATA_ERROR_INTERNAL;
+		}
+		for (const auto& entry: *entries) {
 			if (!entry.is_file && entry.name != "." && entry.name != ".." &&
 			    !entry.name.starts_with("sce_") && valid_path_component(entry.name) &&
 			    Common::File::IsFileExisting(save_param_path(root / entry.name))) {

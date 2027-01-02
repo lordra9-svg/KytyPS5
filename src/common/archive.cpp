@@ -1,5 +1,6 @@
 #include "common/archive.h"
 
+#include "common/platform/sysFileIO.h"
 #include "common/stringUtils.h"
 
 #include <algorithm>
@@ -32,18 +33,38 @@ public:
 		bool     is_file;
 	};
 
+	explicit ArchiveReader(std::optional<sys_file_identity_t> identity)
+	    : m_identity(identity) {}
 	virtual ~ArchiveReader()                                                       = default;
-	virtual std::optional<Entry>        Find(std::string_view member)              = 0;
-	virtual std::vector<File::DirEntry> List(std::string_view member)              = 0;
-	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) = 0;
+	virtual std::optional<Entry>                        Find(std::string_view member) = 0;
+	virtual std::optional<std::vector<File::DirEntry>>  List(std::string_view member) = 0;
+	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data)     = 0;
+	virtual std::optional<File::Times>                  GetTimes() const { return {}; }
+
+	[[nodiscard]] bool MatchesIdentity(const sys_file_identity_t& identity) const {
+		return m_identity && m_identity->device == identity.device &&
+		       m_identity->inode == identity.inode;
+	}
+
+private:
+	std::optional<sys_file_identity_t> m_identity;
 };
 
 namespace {
 
 class ZArchiveReaderBackend final: public ArchiveReader {
 public:
-	explicit ZArchiveReaderBackend(std::unique_ptr<ZArchiveReader> reader)
-	    : m_reader(std::move(reader)) {}
+	ZArchiveReaderBackend(std::unique_ptr<ZArchiveReader>       reader,
+	                      std::optional<sys_file_identity_t> identity,
+	                      sys_file_t*                        host_handle)
+	    : ArchiveReader(identity), m_reader(std::move(reader)), m_host_handle(host_handle) {}
+	~ZArchiveReaderBackend() override {
+		m_reader.reset();
+		if (m_host_handle != nullptr) {
+			SysFileClose(m_host_handle);
+			m_host_handle = nullptr;
+		}
+	}
 
 	std::optional<Entry> Find(std::string_view member) override {
 		const auto node = m_reader->LookUp(member);
@@ -53,7 +74,7 @@ public:
 		return Entry {node, m_reader->GetFileSize(node), m_reader->IsFile(node)};
 	}
 
-	std::vector<File::DirEntry> List(std::string_view member) override {
+	std::optional<std::vector<File::DirEntry>> List(std::string_view member) override {
 		const auto node = m_reader->LookUp(member);
 		if (!m_reader->IsDirectory(node)) {
 			return {};
@@ -66,9 +87,10 @@ public:
 		result.reserve(count);
 		for (uint32_t index = 0; index < count; ++index) {
 			ZArchiveReader::DirEntry entry {};
-			if (m_reader->GetDirEntry(node, index, entry)) {
-				result.push_back({std::string(entry.name), entry.isFile});
+			if (!m_reader->GetDirEntry(node, index, entry)) {
+				return {};
 			}
+			result.push_back({std::string(entry.name), entry.isFile});
 		}
 		return result;
 	}
@@ -78,13 +100,69 @@ public:
 		return m_reader->ReadFromFile(static_cast<ZArchiveNodeHandle>(id), offset, size, data);
 	}
 
+	std::optional<File::Times> GetTimes() const override {
+		if (m_host_handle == nullptr) {
+			return {};
+		}
+		SysFileTimeStruct access {};
+		SysFileTimeStruct write {};
+		SysFileGetLastAccessAndWriteTimeUtc(*m_host_handle, access, write);
+		if (access.is_invalid || write.is_invalid) {
+			return {};
+		}
+		return File::Times {SysFileTimeToNs(access), SysFileTimeToNs(write)};
+	}
+
 private:
 	std::unique_ptr<ZArchiveReader> m_reader;
+	sys_file_t*                     m_host_handle = nullptr;
 };
 
 std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
-	auto reader = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
-	return reader ? std::make_shared<ZArchiveReaderBackend>(std::move(reader)) : nullptr;
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		// Keep a host handle open beside the archive reader so member times follow the retained
+		// generation even after the host pathname is replaced or removed.
+		sys_file_t* host_handle = SysFileOpenR(path);
+		auto        reader      = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
+		if (!reader) {
+			if (host_handle != nullptr) {
+				SysFileClose(host_handle);
+			}
+			return nullptr;
+		}
+		std::optional<sys_file_identity_t> identity;
+		uint64_t                           device = 0;
+		uint64_t                           inode  = 0;
+		const bool reader_has_identity = reader->GetFileIdentity(&device, &inode);
+		if (reader_has_identity) {
+			identity = sys_file_identity_t {device, inode};
+		}
+		bool host_identity_confirmed = false;
+		if (host_handle != nullptr && reader_has_identity) {
+			sys_file_identity_t host_identity {};
+			if (SysFileGetIdentity(*host_handle, host_identity)) {
+				if (host_identity.device != identity->device ||
+				    host_identity.inode != identity->inode) {
+					SysFileClose(host_handle);
+					host_handle = nullptr;
+					if (attempt == 0) {
+						reader.reset();
+						continue;
+					}
+				} else {
+					host_identity_confirmed = true;
+				}
+			}
+		}
+		if (!host_identity_confirmed && host_handle != nullptr) {
+			// Retain the host handle only when its identity matches the reader; otherwise keep
+			// the archive readable but do not publish unconfirmed member times.
+			SysFileClose(host_handle);
+			host_handle = nullptr;
+		}
+		return std::make_shared<ZArchiveReaderBackend>(std::move(reader), identity, host_handle);
+	}
+	return nullptr;
 }
 
 struct ArchiveFormat {
@@ -333,11 +411,16 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 	if (error) {
 		return {};
 	}
+	sys_file_identity_t current_identity {};
+	const bool          has_identity = SysFileGetIdentity(archive, current_identity);
 	{
 		std::lock_guard lock(g_readers_mutex);
 		if (auto it = g_readers.find(key); it != g_readers.end()) {
 			if (auto reader = it->second.lock()) {
-				return reader;
+				if (!has_identity || reader->MatchesIdentity(current_identity)) {
+					return reader;
+				}
+				g_readers.erase(it);
 			}
 		}
 	}
@@ -350,10 +433,21 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 	std::erase_if(g_readers, [](const auto& entry) { return entry.second.expired(); });
 	auto& cached = g_readers[key];
 	if (auto existing = cached.lock()) {
-		return existing;
+		if (!has_identity || existing->MatchesIdentity(current_identity)) {
+			return existing;
+		}
 	}
 	cached = reader;
 	return reader;
+}
+
+bool ArchiveReaderMatchesIdentity(const std::shared_ptr<ArchiveReader>& reader,
+                                  const sys_file_identity_t&         identity) {
+	return reader != nullptr && reader->MatchesIdentity(identity);
+}
+
+std::optional<File::Times> GetArchiveReaderTimes(const std::shared_ptr<ArchiveReader>& reader) {
+	return reader != nullptr ? reader->GetTimes() : std::nullopt;
 }
 
 std::optional<File::Info> GetArchiveInfo(const std::filesystem::path& path) {
@@ -368,29 +462,61 @@ std::optional<File::Info> GetArchiveInfo(const std::filesystem::path& path) {
 	return {};
 }
 
-std::vector<File::DirEntry> GetArchiveDirEntries(const std::filesystem::path& path) {
+std::optional<File::Info> GetArchiveInfo(const std::shared_ptr<ArchiveReader>& reader,
+                                         const std::filesystem::path& path) {
 	const auto parsed = ParsePath(path);
-	if (parsed) {
-		if (auto reader = OpenArchive(parsed->archive)) {
-			return reader->List(parsed->member);
-		}
+	if (!parsed || !reader) {
+		return {};
+	}
+	if (auto entry = reader->Find(parsed->member)) {
+		return File::Info {entry->is_file, entry->size};
 	}
 	return {};
 }
 
-std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path) {
-	auto parsed = ParsePath(path);
+std::optional<std::vector<File::DirEntry>> GetArchiveDirEntries(
+    const std::filesystem::path& path) {
+	const auto parsed = ParsePath(path);
 	if (!parsed) {
 		return {};
 	}
-	auto       reader = OpenArchive(parsed->archive);
-	const auto entry  = reader ? reader->Find(parsed->member) : std::nullopt;
+	auto reader = OpenArchive(parsed->archive);
+	if (!reader) {
+		return {};
+	}
+	return reader->List(parsed->member);
+}
+
+std::optional<std::vector<File::DirEntry>> GetArchiveDirEntries(
+    const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path) {
+	const auto parsed = ParsePath(path);
+	if (!parsed || !reader) {
+		return {};
+	}
+	return reader->List(parsed->member);
+}
+
+std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path) {
+	const auto parsed = ParsePath(path);
+	if (!parsed) {
+		return {};
+	}
+	return OpenArchiveFile(OpenArchive(parsed->archive), path);
+}
+
+std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::shared_ptr<ArchiveReader>& reader,
+                                             const std::filesystem::path&         path) {
+	const auto parsed = ParsePath(path);
+	if (!parsed || !reader) {
+		return {};
+	}
+	const auto entry = reader->Find(parsed->member);
 	if (!entry || !entry->is_file) {
 		return {};
 	}
-	auto p     = std::make_unique<ArchiveFile::Private>();
-	p->reader  = std::move(reader);
-	p->entry   = *entry;
+	auto p    = std::make_unique<ArchiveFile::Private>();
+	p->reader = reader;
+	p->entry  = *entry;
 	return std::unique_ptr<ArchiveFile>(new ArchiveFile(std::move(p)));
 }
 

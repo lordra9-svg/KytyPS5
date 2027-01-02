@@ -23,6 +23,8 @@ namespace Common {
 
 // SUBSYSTEM_DEFINE(File);
 
+class ArchiveReader;
+
 class File {
 public:
 	enum class Mode { Read, Write, ReadWrite };
@@ -48,6 +50,12 @@ public:
 
 	bool Create(const std::filesystem::path& name);
 	bool Open(const std::filesystem::path& name, Mode mode);
+	bool Open(const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& name,
+	          Mode mode);
+	// Opens a directory handle so its times can be queried after the pathname changes.
+	bool OpenDirectory(const std::filesystem::path& name);
+	bool OpenDirectory(const std::shared_ptr<ArchiveReader>& reader,
+	                   const std::filesystem::path&         name);
 
 	void Close();
 
@@ -86,8 +94,14 @@ public:
 	static bool CreateDirectories(const std::filesystem::path& path);
 	static bool DeleteFile(const std::filesystem::path& name);
 
-	static std::vector<DirEntry> GetDirEntries(const std::filesystem::path& path);
+	static std::optional<std::vector<DirEntry>> GetDirEntries(const std::filesystem::path& path);
+	std::optional<std::vector<DirEntry>> GetDirEntries() const;
 	static bool RenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
+	static bool RenameFileNoReplace(const std::filesystem::path& src,
+	                                const std::filesystem::path& dst,
+	                                bool* atomic_primitive_unsupported = nullptr);
+	static bool RenameFileReplace(const std::filesystem::path& src,
+	                              const std::filesystem::path& dst);
 
 	KYTY_CLASS_NO_COPY(File);
 

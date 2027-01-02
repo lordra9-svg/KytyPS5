@@ -7,7 +7,10 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
+
+struct sys_file_identity_t;
 
 namespace Common {
 
@@ -30,6 +33,8 @@ private:
 	std::unique_ptr<Private> m_p;
 
 	friend std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
+	friend std::unique_ptr<ArchiveFile> OpenArchiveFile(
+	    const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path);
 };
 
 // Virtual paths use "archive.ext!/member" and retain native host-path encoding.
@@ -38,9 +43,20 @@ private:
 [[nodiscard]] bool                        IsSupportedArchive(const std::filesystem::path& path);
 [[nodiscard]] bool                        IsArchivePath(const std::filesystem::path& path);
 [[nodiscard]] std::optional<File::Info>   GetArchiveInfo(const std::filesystem::path& path);
-[[nodiscard]] std::vector<File::DirEntry> GetArchiveDirEntries(const std::filesystem::path& path);
+[[nodiscard]] std::optional<File::Info>   GetArchiveInfo(
+    const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path);
+[[nodiscard]] std::optional<std::vector<File::DirEntry>> GetArchiveDirEntries(
+    const std::filesystem::path& path);
+[[nodiscard]] std::optional<std::vector<File::DirEntry>> GetArchiveDirEntries(
+    const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path);
+[[nodiscard]] bool ArchiveReaderMatchesIdentity(const std::shared_ptr<ArchiveReader>& reader,
+                                                const sys_file_identity_t&         identity);
+[[nodiscard]] std::optional<File::Times>   GetArchiveReaderTimes(
+    const std::shared_ptr<ArchiveReader>& reader);
 [[nodiscard]] std::filesystem::path       GetArchiveHostPath(const std::filesystem::path& path);
 [[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
+[[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(
+    const std::shared_ptr<ArchiveReader>& reader, const std::filesystem::path& path);
 
 // Retain this handle while a mount or metadata scan is active to reuse the index and block cache.
 // Accepts either a host archive filename or a virtual path inside the archive.

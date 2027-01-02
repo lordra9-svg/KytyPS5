@@ -751,6 +751,62 @@ void TestSearchSortKeys() {
 	CHECK(search(SaveDataSortKey::Blocks, SaveDataSortOrder::Ascent) == "alpha bravo charlie");
 }
 
+void TestSaveMtimeIgnoresRecoveryMetadata() {
+	Reset("RECMETA");
+	const auto name = DirName("slot");
+	struct SaveDataMount3 mount {};
+	mount.user_id    = 1;
+	mount.dir_name   = &name;
+	mount.mount_mode = 4;
+	mount.blocks     = 48;
+	SaveDataMountResult mounted {};
+	CHECK(SaveDataMount3(&mount, &mounted) == OK);
+	const fs::path saved = "_SaveData/RECMETA/slot";
+	fs::create_directories(saved / "nested");
+	std::ofstream(saved / "nested/payload.bin") << "payload";
+	SaveDataParam loaded {};
+	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
+	const int64_t baseline_mtime = loaded.mtime;
+	CHECK(baseline_mtime > 0);
+
+	const auto future = fs::file_time_type::clock::now() + std::chrono::hours(48);
+	const auto write_future_file = [](const fs::path& path, const std::string& contents,
+	                                  fs::file_time_type mtime) {
+		std::ofstream(path, std::ios::binary) << contents;
+		fs::last_write_time(path, mtime);
+	};
+	const auto recovery_metadata = [](const std::string& destination,
+	                                  const std::string& source) {
+		return "kyty-rename-v2\nstate=staged\ntransaction=1\nsource_identity=1\n"
+		       "source_device=1\nsource_inode=2\ndestination_length=" +
+		       std::to_string(destination.size()) + "\nsource_length=" +
+		       std::to_string(source.size()) + "\n" + destination + source;
+	};
+	write_future_file(saved / ".kyty-rename-0.meta",
+	                  recovery_metadata("destination.bin", "source.bin"), future);
+	write_future_file(saved / ".kyty-rename-0", "backup", future);
+	write_future_file(saved / ".kyty-rename-src-0.meta",
+	                  "kyty-rename-pointer-v1\n1\n.kyty-rename-0.meta", future);
+	write_future_file(saved / "nested/.kyty-rename-0.meta.tmp-0", "temp", future);
+	write_future_file(saved / "nested/.kyty-rename-0.meta",
+	                  recovery_metadata("nested.bin", "nested-source.bin"), future);
+	write_future_file(saved / "nested/.kyty-rename-0", "nested backup", future);
+
+	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
+	CHECK(loaded.mtime == baseline_mtime);
+
+	write_future_file(saved / ".kyty-rename-bad.meta", "kyty-rename-v2\n", future);
+	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
+	CHECK(loaded.mtime > baseline_mtime);
+	const int64_t malformed_mtime = loaded.mtime;
+
+	const auto visible = saved / ".kyty-rename-visible.meta";
+	write_future_file(visible, "not kernel recovery metadata", future + std::chrono::hours(1));
+	CHECK(SaveDataGetParam(&mounted.mount_point, 0, &loaded, sizeof(loaded), nullptr) == OK);
+	CHECK(loaded.mtime > malformed_mtime);
+	CHECK(SaveDataUmount2(0, &mounted.mount_point) == OK);
+}
+
 void RunChild(const fs::path& executable, const char* mode) {
 #ifdef _WIN32
 	CHECK(_spawnl(_P_WAIT, executable.string().c_str(), executable.string().c_str(), mode,
@@ -799,6 +855,7 @@ int main(int argc, char** argv) {
 	TestSaveAllocations();
 	TestClassicSaveParams();
 	TestSearchSortKeys();
+	TestSaveMtimeIgnoresRecoveryMetadata();
 	CHECK(SaveDataTerminate() == OK);
 	fs::current_path(previous);
 	fs::remove_all(temp);
