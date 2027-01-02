@@ -1443,6 +1443,19 @@ void TestUtimes() {
   const auto legacy_dir_identity_record = parse_dir_identity("");
   const auto valid_dir_identity_record =
       parse_dir_identity("dir_identity=1\ndir_device=14\ndir_inode=15\n");
+  const auto native_binding_root_path = mount_root.lexically_normal();
+  const auto native_binding_root = Common::PathToString(native_binding_root_path);
+  const auto native_binding_separator =
+      static_cast<char>(std::filesystem::path::preferred_separator);
+  const auto valid_native_binding = Common::PathToString(
+      (native_binding_root_path / "dir" / "file").lexically_normal());
+  const auto non_normalized_native_binding =
+      Common::PathToString(native_binding_root_path / "dir" / ".." / "file");
+  const std::string nul_native_binding =
+      native_binding_root + native_binding_separator + std::string("file\0extra", 10);
+  const std::string too_long_native_binding =
+      native_binding_root + native_binding_separator +
+      std::string(Common::kRenameNoReplaceTempBindingMaxSize, 'a');
   Check(legacy_dir_identity_record && !legacy_dir_identity_record->dir_identity_known &&
             legacy_dir_identity_record->dir_identity.device == 0 &&
             legacy_dir_identity_record->dir_identity.inode == 0 &&
@@ -1455,14 +1468,13 @@ void TestUtimes() {
             !parse_dir_identity("dir_device=14\ndir_inode=15\n") &&
             !parse_dir_identity("dir_identity=2\ndir_device=14\ndir_inode=15\n") &&
             !parse_dir_identity("dir_identity=1\ndir_device=x\ndir_inode=15\n") &&
-            Common::IsValidRenameNoReplaceTempBindingDestination("/tmp/dir/file") &&
+            Common::IsValidRenameNoReplaceTempBindingDestination(valid_native_binding) &&
             !Common::IsValidRenameNoReplaceTempBindingDestination("") &&
             !Common::IsValidRenameNoReplaceTempBindingDestination("relative/file") &&
-            !Common::IsValidRenameNoReplaceTempBindingDestination("/tmp/dir/../file") &&
             !Common::IsValidRenameNoReplaceTempBindingDestination(
-                std::string("/tmp/file\0extra", 15)) &&
-            !Common::IsValidRenameNoReplaceTempBindingDestination(
-                "/" + std::string(Common::kRenameNoReplaceTempBindingMaxSize, 'a')),
+                non_normalized_native_binding) &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(nul_native_binding) &&
+            !Common::IsValidRenameNoReplaceTempBindingDestination(too_long_native_binding),
         "optional metadata directory identity parses as a complete group and legacy records "
         "remain valid");
   const auto parse_invalid_utf8_metadata = [](const std::string& destination,

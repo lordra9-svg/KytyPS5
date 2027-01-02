@@ -1241,7 +1241,16 @@ static RenameBackupClaimResult ClaimRenameBackup(const std::filesystem::path& ba
 		}
 		if (!Common::File::RenameFileNoReplace(backup_path, candidate)) {
 			if (PathEntryExists(candidate) && PathEntryExists(backup_path)) {
-				continue;
+				// A link fallback can leave both the candidate and the canonical backup
+				// present after the claim name was recorded. Selecting another candidate
+				// would overwrite that claim and strand this hidden link as an untracked
+				// entry; keep the recorded claim and fail so recovery replays from it.
+				LOGF("\tRenameRecovery: partial backup claim for %s left %s and %s; "
+				     "retaining recorded claim\n",
+				     Common::PathToString(backup_path).c_str(),
+				     Common::PathToString(candidate).c_str(),
+				     Common::PathToString(backup_path).c_str());
+				return RenameBackupClaimResult::Failed;
 			}
 			LOGF("\tRenameRecovery: failed to isolate backup %s\n",
 			     Common::PathToString(backup_path).c_str());
@@ -1632,6 +1641,12 @@ static void ReconcileRenameRecoveryFileInternal(
 		return SyncRenameDirectory(directory) &&
 		       (!cross_directory || SyncRenameDirectory(source_directory));
 	};
+	const auto sync_rollback_directories = [&]() {
+		// A rollback moves the installed file back to source_path, so make the source
+		// directory durable before the destination directory that gets the old backup.
+		return (!cross_directory || SyncRenameDirectory(source_directory)) &&
+		       SyncRenameDirectory(directory);
+	};
 	const auto forward_cleanup_allowed = [&]() {
 		return !cross_directory ||
 		       g_mount_points->IsRecoveryPathWritable(source_directory) ==
@@ -1806,7 +1821,7 @@ static void ReconcileRenameRecoveryFileInternal(
 		                                   record->state == RenameRecoveryState::Installing;
 		if (rolling_back || check_forward_source) {
 			if ((check_forward_source && !forward_cleanup_allowed()) ||
-			    !sync_recovery_directories()) {
+			    !(rolling_back ? sync_rollback_directories() : sync_recovery_directories())) {
 				report_unresolved();
 				return;
 			}
@@ -1858,7 +1873,7 @@ static void ReconcileRenameRecoveryFileInternal(
 			return;
 		}
 		if (sync_source_directories) {
-			if (!forward_cleanup_allowed() || !sync_recovery_directories()) {
+			if (!forward_cleanup_allowed() || !sync_rollback_directories()) {
 				report_unresolved();
 				return;
 			}
@@ -1889,9 +1904,15 @@ static void ReconcileRenameRecoveryFileInternal(
 			return;
 		}
 		if (!dest_exists) {
+			// Make the returned source name durable before restoring the old destination
+			// backup; a crash between directory syncs must not lose the moved file.
+			if (!SyncRenameDirectory(source_directory)) {
+				report_unresolved();
+				return;
+			}
 			if (RestoreOwnedBackup(effective_backup_path, destination,
 			                       effective_backup_identity, isolate_backup) &&
-			    sync_recovery_directories()) {
+			    sync_rollback_directories()) {
 				std::error_code remove_error;
 				std::filesystem::remove(meta_path, remove_error);
 			}
@@ -1971,7 +1992,7 @@ static void ReconcileRenameRecoveryFileInternal(
 				report_unresolved();
 				return;
 			}
-			if (sync_recovery_directories()) {
+			if (sync_rollback_directories()) {
 				std::error_code remove_error;
 				std::filesystem::remove(meta_path, remove_error);
 			}
@@ -2008,6 +2029,12 @@ static void ReconcileRenameRecoveryFileInternal(
 				return;
 			}
 		}
+		if (!SyncRenameDirectory(source_directory)) {
+			RestoreClaimedBackupName(claimed_backup, backup_path, pinned_backup,
+			                         effective_backup_identity);
+			report_unresolved();
+			return;
+		}
 		if (!MovePinnedEntryNoReplace(claimed_backup, destination, effective_backup_identity,
 		                              pinned_backup)) {
 			if (PinnedEntryStillAtPath(pinned_backup, claimed_backup,
@@ -2018,7 +2045,7 @@ static void ReconcileRenameRecoveryFileInternal(
 			report_unresolved();
 			return;
 		}
-		if (sync_recovery_directories()) {
+		if (sync_rollback_directories()) {
 			std::error_code remove_error;
 			std::filesystem::remove(meta_path, remove_error);
 		}
